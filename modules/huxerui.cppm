@@ -656,5 +656,6 @@ export namespace huxerui {
     using huxerui::WindowRequestResult;
     using huxerui::WindowTitleBar;
     using huxerui::WindowTitleBarMetrics;
+    using huxerui::WorkerExecutor;
     using huxerui::WorkerSequence;
 }  // namespace huxerui
