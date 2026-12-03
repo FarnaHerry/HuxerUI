@@ -6,7 +6,6 @@
 #include <huxerui/clipboard.h>
 #include <huxerui/color.h>
 #include <huxerui/data.h>
-#include <huxerui/effects.h>
 #include <huxerui/environment.h>
 #include <huxerui/event.h>
 #include <huxerui/external_texture.h>

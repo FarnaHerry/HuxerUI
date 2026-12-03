@@ -5,8 +5,11 @@
 #import <CoreImage/CoreImage.h>
 #import <CoreText/CoreText.h>
 #import <ImageIO/ImageIO.h>
+#import <Metal/Metal.h>
+#import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <concepts>
@@ -27,8 +30,6 @@
 #include "graphics/bitmap_internal.h"
 #include "graphics/path_internal.h"
 #include "graphics/paint_internal.h"
-#include "graphics/effects_internal.h"
-#include "graphics/geometry_internal.h"
 #include "resources/resource_internal.h"
 #include "graphics/shadow_internal.h"
 #include "text/text_internal.h"
@@ -71,54 +72,6 @@ public:
 private:
   T value_ = nullptr;
 };
-
-constexpr CGBitmapInfo backdrop_bitmap_info = static_cast<CGBitmapInfo>(
-    static_cast<std::uint32_t>(kCGImageAlphaPremultipliedFirst) |
-    static_cast<std::uint32_t>(kCGBitmapByteOrder32Little)
-);
-
-CFRef<CGContextRef> CreateBackdropBitmap(std::size_t width, std::size_t height) {
-  if (height == 0 || width == 0 || width > maximum_backdrop_capture_pixels / height) {
-    throw std::runtime_error("HuxerUI Apple backdrop capture exceeds its pixel budget");
-  }
-  CFRef<CGColorSpaceRef> color_space(CGColorSpaceCreateWithName(kCGColorSpaceSRGB));
-  if (color_space.Get() == nullptr) {
-    throw std::runtime_error("HuxerUI could not create an Apple backdrop color space");
-  }
-  CFRef<CGContextRef> context(CGBitmapContextCreate(nullptr, width, height, 8, width * 4, color_space.Get(),
-      backdrop_bitmap_info));
-  if (context.Get() == nullptr) {
-    throw std::runtime_error("HuxerUI could not allocate an Apple backdrop bitmap");
-  }
-  return context;
-}
-
-CGRect ResolveBackdropViewport(CGContextRef context, CGRect viewport) {
-  if (!CGRectIsNull(viewport)) {
-    return viewport;
-  }
-  const std::size_t width = CGBitmapContextGetWidth(context);
-  const std::size_t height = CGBitmapContextGetHeight(context);
-  if (width > 0 && height > 0) {
-    return CGContextConvertRectToUserSpace(context, CGRectMake(0.0, 0.0, width, height));
-  }
-  throw std::logic_error("HuxerUI Apple backdrop drawing requires the complete viewport");
-}
-
-void DrawBackdropDeviceImage(CGContextRef context, CGImageRef image, CGFloat opacity, CGBlendMode blend_mode,
-    CGPoint origin = CGPointZero) {
-  const CGAffineTransform transform = CGContextGetCTM(context);
-  if (std::abs(transform.a * transform.d - transform.b * transform.c) <= 0.000001) {
-    return;
-  }
-  CGContextSaveGState(context);
-  CGContextConcatCTM(context, CGAffineTransformInvert(transform));
-  CGContextSetAlpha(context, opacity);
-  CGContextSetBlendMode(context, blend_mode);
-  CGContextSetInterpolationQuality(context, kCGInterpolationNone);
-  CGContextDrawImage(context, CGRectMake(origin.x, origin.y, CGImageGetWidth(image), CGImageGetHeight(image)), image);
-  CGContextRestoreGState(context);
-}
 
 CFRef<CGImageRef> DecodeImage(const ImageAsset& image) {
   const auto bytes = image.EncodedBytes();
@@ -768,6 +721,288 @@ void ClipCurrentPath(CGContextRef context, PathFillRule fill_rule) {
   }
 }
 
+inline CGContextRef CreateBackdropContext(std::size_t width, std::size_t height) {
+  CGColorSpaceRef color_space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+  if (color_space == nullptr) return nullptr;
+  CGContextRef context = CGBitmapContextCreate(nullptr, width, height, 8, 0, color_space,
+      kCGBitmapByteOrder32Big | static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedLast));
+  CGColorSpaceRelease(color_space);
+  return context;
+}
+
+inline void UseBackdropPixels(CGContextRef context, CGFloat height) {
+  CGContextConcatCTM(context, CGAffineTransformInvert(CGContextGetCTM(context)));
+  CGContextTranslateCTM(context, 0, height);
+  CGContextScaleCTM(context, 1, -1);
+}
+
+class MetalBackdrop {
+public:
+  CGImageRef Filter(CGContextRef context, const BackdropBatch& batch, CGRect& pixel_bounds) {
+    auto* data = static_cast<const std::byte*>(CGBitmapContextGetData(context));
+    if (data == nullptr) {
+      return nullptr;
+    }
+    if (device_ == nil) {
+      device_ = MTLCreateSystemDefaultDevice();
+      queue_ = [device_ newCommandQueue];
+      if (queue_ == nil) return nullptr;
+    }
+
+    const auto& anchor = batch.front();
+    const auto& sampling = BackdropAccess::Sampling(anchor.command->filter);
+    const CGAffineTransform ctm = CGContextGetCTM(context);
+    const CGFloat height = CGBitmapContextGetHeight(context);
+    const auto native_transform = [](const Transform2D& transform) {
+      return CGAffineTransformMake(transform.m11, transform.m12, transform.m21, transform.m22,
+                                   transform.translate_x, transform.translate_y);
+    };
+    // Remove the first draw's transform from the current CTM so each draw can use the same root mapping.
+    const auto root_ctm = CGAffineTransformConcat(CGAffineTransformInvert(native_transform(anchor.transform)), ctm);
+    const auto to_backing = CGAffineTransformConcat(root_ctm, CGAffineTransformMake(1, 0, 0, -1, 0, height));
+    const auto to_pixels = [&](const BackdropDraw& draw) {
+      return CGAffineTransformConcat(native_transform(draw.transform), to_backing);
+    };
+    const CGRect extent = CGRectMake(0, 0, CGBitmapContextGetWidth(context), height);
+    CGRect requested = CGRectNull;
+    for (const auto& draw : batch) {
+      const Rect samples = BackdropAccess::SampleBounds(*draw.command);
+      const auto bounds = CGRectMake(samples.x, samples.y, samples.width, samples.height);
+      requested = CGRectUnion(requested, CGRectApplyAffineTransform(bounds, to_pixels(draw)));
+    }
+    pixel_bounds = CGRectIntersection(extent, CGRectIntegral(CGRectInset(requested, -1, -1)));
+    if (CGRectIsEmpty(pixel_bounds) || CGRectIsNull(pixel_bounds)) {
+      return nullptr;
+    }
+    const auto w = static_cast<NSUInteger>(pixel_bounds.size.width);
+    const auto h = static_cast<NSUInteger>(pixel_bounds.size.height);
+    const auto left = static_cast<NSUInteger>(pixel_bounds.origin.x);
+    const auto top = static_cast<NSUInteger>(pixel_bounds.origin.y);
+    if (!PrepareTextures(w, h)) return nullptr;
+
+    id<MTLComputePipelineState> shader = PipelineFor(BackdropAccess::Shader(anchor.command->filter));
+    if (shader == nil && sampling.blur_sigma == 0.0F) return nullptr;
+
+    CGContextFlush(context);
+    const auto stride = CGBitmapContextGetBytesPerRow(context);
+    const MTLRegion region = MTLRegionMake2D(0, 0, w, h);
+    [sharp_ replaceRegion:region mipmapLevel:0 withBytes:data + top * stride + left * 4 bytesPerRow:stride];
+
+    id<MTLCommandBuffer> work = [queue_ commandBuffer];
+    id<MTLTexture> blurred = sharp_;
+    if (sampling.blur_sigma > 0.0F) {
+      const auto scale = std::max(std::hypot(ctm.a, ctm.b), std::hypot(ctm.c, ctm.d));
+      const float sigma = static_cast<float>(std::min<double>(sampling.blur_sigma * scale, std::max(w, h)));
+      MPSImageGaussianBlur* gaussian = [[MPSImageGaussianBlur alloc] initWithDevice:device_ sigma:sigma];
+      gaussian.edgeMode = MPSImageEdgeModeClamp;
+      [gaussian encodeToCommandBuffer:work sourceTexture:sharp_ destinationTexture:blurred_];
+      blurred = blurred_;
+    }
+
+    id<MTLTexture> output = blurred;
+    if (shader != nil) {
+      std::vector<simd_float4> geometry;
+      geometry.reserve(batch.size() * 7);
+      const auto parameter_count = BackdropAccess::Parameters(anchor.command->filter).size();
+      std::vector<float> parameters;
+      parameters.reserve(batch.size() * parameter_count);
+      NSUInteger max_width = 0;
+      NSUInteger max_height = 0;
+      for (const auto& draw : batch) {
+        const auto* command = draw.command;
+        const auto pixel_transform = to_pixels(draw);
+        const auto inverse = CGAffineTransformInvert(pixel_transform);
+        const Rect& rect = command->rect;
+        const auto& radii = command->corner_radii;
+        const auto& outsets = BackdropAccess::Sampling(command->filter).outsets;
+        const CGPoint origin = CGPointApplyAffineTransform(CGPointMake(rect.x, rect.y), pixel_transform);
+        auto area = CGRectApplyAffineTransform(CGRectMake(rect.x, rect.y, rect.width, rect.height), pixel_transform);
+        // Parallel draws share the output texture. Match the clipped write bounds used by the batch planner.
+        if (draw.clip) {
+          const auto& clip = *draw.clip;
+          area = CGRectIntersection(area, CGRectApplyAffineTransform(
+              CGRectMake(clip.x, clip.y, clip.width, clip.height), to_backing));
+        }
+        const auto tile = CGRectIntersection(CGRectIntegral(area), pixel_bounds);
+        const CGRect local = CGRectIsEmpty(tile)
+            ? CGRectZero
+            : CGRectOffset(tile, -static_cast<CGFloat>(left), -static_cast<CGFloat>(top));
+        max_width = std::max(max_width, static_cast<NSUInteger>(local.size.width));
+        max_height = std::max(max_height, static_cast<NSUInteger>(local.size.height));
+        geometry.push_back(simd_make_float4(
+            static_cast<float>(pixel_transform.a), static_cast<float>(pixel_transform.b),
+            static_cast<float>(pixel_transform.c), static_cast<float>(pixel_transform.d)));
+        geometry.push_back(simd_make_float4(static_cast<float>(inverse.a), static_cast<float>(inverse.b),
+                            static_cast<float>(inverse.c), static_cast<float>(inverse.d)));
+        geometry.push_back(simd_make_float4(static_cast<float>(origin.x - left), static_cast<float>(origin.y - top),
+                            rect.width, rect.height));
+        geometry.push_back(simd_make_float4(radii.top_left, radii.top_right, radii.bottom_right, radii.bottom_left));
+        geometry.push_back(simd_make_float4(
+            -outsets.left, -outsets.top, rect.width + outsets.right, rect.height + outsets.bottom));
+        geometry.push_back(simd_make_float4(static_cast<float>(w), static_cast<float>(h), 0.0F, 0.0F));
+        geometry.push_back(simd_make_float4(static_cast<float>(local.origin.x), static_cast<float>(local.origin.y),
+                            static_cast<float>(local.size.width), static_cast<float>(local.size.height)));
+        const auto values = BackdropAccess::Parameters(command->filter);
+        parameters.insert(parameters.end(), values.begin(), values.end());
+      }
+      if (max_width == 0 || max_height == 0) return nullptr;
+      if (parameters.empty()) parameters.push_back(0.0F);
+      const auto parameter_stride = static_cast<std::uint32_t>(parameter_count);
+      id<MTLComputeCommandEncoder> encoder = [work computeCommandEncoder];
+      [encoder setComputePipelineState:shader];
+      [encoder setTexture:sharp_ atIndex:0];
+      [encoder setTexture:blurred atIndex:1];
+      [encoder setTexture:filtered_ atIndex:2];
+      const auto set_buffer = [&](const void* data, std::size_t size, NSUInteger index) {
+        if (size <= 4096) {
+          [encoder setBytes:data length:size atIndex:index];
+        } else {
+          id<MTLBuffer> buffer = [device_ newBufferWithBytes:data length:size options:MTLResourceStorageModeShared];
+          [encoder setBuffer:buffer offset:0 atIndex:index];
+        }
+      };
+      set_buffer(geometry.data(), geometry.size() * sizeof(simd_float4), 0);
+      set_buffer(parameters.data(), parameters.size() * sizeof(float), 1);
+      [encoder setBytes:&parameter_stride length:sizeof(parameter_stride) atIndex:2];
+      const NSUInteger lanes = shader.threadExecutionWidth;
+      const NSUInteger rows = std::max<NSUInteger>(shader.maxTotalThreadsPerThreadgroup / lanes, 1);
+      [encoder dispatchThreads:MTLSizeMake(max_width, max_height, batch.size())
+         threadsPerThreadgroup:MTLSizeMake(lanes, rows, 1)];
+      [encoder endEncoding];
+      output = filtered_;
+    }
+
+    if (!device_.hasUnifiedMemory) {
+      id<MTLBlitCommandEncoder> blit = [work blitCommandEncoder];
+      [blit synchronizeResource:output];
+      [blit endEncoding];
+    }
+    [work commit];
+    [work waitUntilCompleted];
+    if (work.status != MTLCommandBufferStatusCompleted) {
+      return nullptr;
+    }
+
+    NSMutableData* bytes = [NSMutableData dataWithLength:w * h * 4];
+    [output getBytes:bytes.mutableBytes bytesPerRow:w * 4 fromRegion:region mipmapLevel:0];
+    CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)bytes);
+    CGColorSpaceRef color_space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGImageRef image = CGImageCreate(w, h, 8, 32, w * 4, color_space,
+        kCGBitmapByteOrder32Big | static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedLast),
+        provider, nullptr, false, kCGRenderingIntentDefault);
+    CGColorSpaceRelease(color_space);
+    CGDataProviderRelease(provider);
+    return image;
+  }
+
+private:
+  bool PrepareTextures(NSUInteger width, NSUInteger height) {
+    if (sharp_.width == width && sharp_.height == height && blurred_ != nil && filtered_ != nil) {
+      return true;
+    }
+    MTLTextureDescriptor* descriptor =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                           width:width height:height mipmapped:NO];
+    descriptor.storageMode = MTLStorageModeShared;
+    if (!device_.hasUnifiedMemory) descriptor.storageMode = MTLStorageModeManaged;
+    descriptor.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    sharp_ = [device_ newTextureWithDescriptor:descriptor];
+    blurred_ = [device_ newTextureWithDescriptor:descriptor];
+    filtered_ = [device_ newTextureWithDescriptor:descriptor];
+    return sharp_ != nil && blurred_ != nil && filtered_ != nil;
+  }
+
+  id<MTLComputePipelineState> PipelineFor(const BackdropShader* shader) {
+    if (shader == nullptr) return nil;
+    for (const auto& entry : pipelines_) {
+      if (entry.first == *shader) return entry.second;
+    }
+    const auto code = BackdropAccess::Source(*shader, BackdropShader::Language::Metal);
+    id<MTLComputePipelineState> pipeline = nil;
+    if (!code.empty()) {
+      constexpr std::string_view prelude = R"(
+#include <metal_stdlib>
+using namespace metal;
+struct HuxerUIBackdropInput {
+  float2 position;
+  float2 size;
+  float4 corner_radii;
+  texture2d<float> sharp;
+  texture2d<float> blurred;
+  constant const float4* geometry;
+  constant const float* parameters;
+};
+float huxerui_parameter(HuxerUIBackdropInput input, uint index) {
+  return input.parameters[index];
+}
+float2 huxerui_sample_uv(HuxerUIBackdropInput input, float2 position) {
+  const float4 forward = input.geometry[0];
+  const float4 rect = input.geometry[2];
+  const float4 bounds = input.geometry[4];
+  const float2 clipped = clamp(position, bounds.xy, bounds.zw);
+  return (float2x2(forward.xy, forward.zw) * clipped + rect.xy) / input.geometry[5].xy;
+}
+float4 huxerui_sample_backdrop(HuxerUIBackdropInput input, float2 position) {
+  constexpr sampler options(coord::normalized, address::clamp_to_edge, filter::linear);
+  return input.sharp.sample(options, huxerui_sample_uv(input, position));
+}
+float4 huxerui_sample_blurred_backdrop(HuxerUIBackdropInput input, float2 position) {
+  constexpr sampler options(coord::normalized, address::clamp_to_edge, filter::linear);
+  return input.blurred.sample(options, huxerui_sample_uv(input, position));
+}
+)";
+      constexpr std::string_view kernel = R"(
+kernel void hui_backdrop(texture2d<float> sharp [[texture(0)]], texture2d<float> blurred [[texture(1)]],
+                         texture2d<float, access::write> out [[texture(2)]], constant float4* geometry [[buffer(0)]],
+                         constant float* parameters [[buffer(1)]], constant uint& stride [[buffer(2)]],
+                         uint3 index [[thread_position_in_grid]]) {
+  geometry += index.z * 7;
+  parameters += index.z * stride;
+  const float4 tile = geometry[6];
+  if (any(index.xy >= uint2(tile.zw))) return;
+  const uint2 p = uint2(tile.xy) + index.xy;
+  const float4 inverse = geometry[1];
+  const float4 rect = geometry[2];
+  const float2 position = float2x2(inverse.xy, inverse.zw) * (float2(p) + 0.5 - rect.xy);
+  HuxerUIBackdropInput input{position, rect.zw, geometry[3], sharp, blurred, geometry, parameters};
+  out.write(huxerui_backdrop(input), p);
+}
+)";
+      std::string source(prelude);
+      source.append(code).append(kernel);
+      NSString* text = [[NSString alloc] initWithBytes:source.data()
+                                              length:source.size()
+                                            encoding:NSUTF8StringEncoding];
+      NSError* error = nil;
+      if (text != nil) {
+        id<MTLLibrary> library = [device_ newLibraryWithSource:text options:nil error:&error];
+        id<MTLFunction> entry = [library newFunctionWithName:@"hui_backdrop"];
+        if (entry != nil) {
+          pipeline = [device_ newComputePipelineStateWithFunction:entry error:&error];
+        }
+      }
+      if (pipeline == nil) {
+        std::fprintf(stderr, "HuxerUI could not compile a Metal backdrop shader: %s\n",
+                     error == nil ? "invalid source" : error.localizedDescription.UTF8String);
+      }
+    }
+    if (pipelines_.size() == 64) pipelines_.erase(pipelines_.begin());
+    pipelines_.emplace_back(*shader, pipeline);
+    return pipeline;
+  }
+
+  id<MTLDevice> device_ = nil;
+  id<MTLCommandQueue> queue_ = nil;
+
+  // Reuse the scratch textures while batches have the same capture size.
+  id<MTLTexture> sharp_ = nil;
+  id<MTLTexture> blurred_ = nil;
+  id<MTLTexture> filtered_ = nil;
+
+  // A nil entry caches an unavailable Metal shader or a failed compilation.
+  std::vector<std::pair<BackdropShader, id<MTLComputePipelineState>>> pipelines_;
+};
+
 } // namespace
 
 Bitmap CopyCGImagePixels(CGImageRef image, float scale) {
@@ -834,9 +1069,6 @@ Task<Bytes> EncodeBitmap(Bitmap bitmap, ImageEncodeOptions options) {
 }
 
 struct AppKitRenderer::Impl {
-  bool backdrop_frame = false;
-  std::size_t backdrop_group_bytes = 0;
-
   struct CachedImage {
     std::uint64_t identity = 0;
     std::size_t byte_size = 0;
@@ -1319,6 +1551,7 @@ struct AppKitRenderer::Impl {
   __strong CIContext* external_texture_context = nil;
   std::vector<MetalImageContext> metal_image_contexts;
   std::vector<CachedExternalTexture> external_textures;
+  MetalBackdrop backdrop;
 };
 
 class MacTextLayout final : public TextLayoutBackend {
@@ -1770,6 +2003,13 @@ struct AppKitRenderer::CommandRange {
   std::size_t first = 0;
   std::size_t end = 0;
   std::size_t cursor = 0;
+  std::vector<BackdropBatch> batches{};
+  std::size_t batch_index = 0;
+  std::size_t backdrop_index = 0;
+
+  // All draws in the current batch share one filtered image positioned in backing pixels.
+  CFRef<CGImageRef> filtered{};
+  CGRect filtered_bounds{};
 };
 
 void AppKitRenderer::RenderSequence(const PaintSequence& sequence, CGContextRef context, CommandRange* range) {
@@ -1784,10 +2024,14 @@ void AppKitRenderer::RenderSequence(const PaintSequence& sequence, CGContextRef 
     if (!selected) {
       continue;
     }
-    std::visit([this, context, &sequence, &command](const auto& value) {
-      if constexpr (std::same_as<std::remove_cvref_t<decltype(value)>, DrawTextCommand>) {
-        const auto* prepared = InternalAccess::TextLayoutForPaint(sequence, command);
-        RenderCommand(context, value, prepared);
+    std::visit([this, context, &sequence, &command, range](const auto& value) {
+      using Command = std::remove_cvref_t<decltype(value)>;
+      if constexpr (std::same_as<Command, DrawTextCommand>) {
+        RenderCommand(context, value, InternalAccess::TextLayoutForPaint(sequence, command));
+      } else if constexpr (std::same_as<Command, DrawBackdropCommand>) {
+        if (range != nullptr) {
+          RenderBackdrop(context, value, *range);
+        }
       } else {
         RenderCommand(context, value);
       }
@@ -1795,10 +2039,31 @@ void AppKitRenderer::RenderSequence(const PaintSequence& sequence, CGContextRef 
   }
 }
 
-void AppKitRenderer::RenderSceneNode(const RenderNode& node, CGContextRef context, CommandRange* range) {
+void AppKitRenderer::RenderSceneNode(
+    const RenderNode& node, CGContextRef context, CommandRange* range, bool apply_opacity) {
   const float opacity = std::clamp(node.opacity, 0.0F, 1.0F);
   if (!node.visible || opacity <= 0.0F) {
     return;
+  }
+
+  // A transparent group has its own backdrop. Quartz transparency layers cannot expose their pixels.
+  if (apply_opacity && opacity < 1.0F && RenderSceneHasBackdrop(&node) && CGBitmapContextGetData(context)) {
+    const auto width = CGBitmapContextGetWidth(context);
+    const auto height = CGBitmapContextGetHeight(context);
+    CFRef<CGContextRef> group{CreateBackdropContext(width, height)};
+    if (group.Get()) {
+      CGContextConcatCTM(group.Get(), CGContextGetCTM(context));
+      CGContextClipToRect(group.Get(), CGContextGetClipBoundingBox(context));
+      RenderSceneNode(node, group.Get(), range, false);
+      const CFRef<CGImageRef> image{CGBitmapContextCreateImage(group.Get())};
+      CGContextSaveGState(context);
+      UseBackdropPixels(context, height);
+      DrawCGImage(context, image.Get(), {static_cast<float>(width), static_cast<float>(height)},
+                  {0, 0, static_cast<float>(width), static_cast<float>(height)},
+                  {0, 0, static_cast<float>(width), static_cast<float>(height)}, ImageSampling::Nearest, opacity);
+      CGContextRestoreGState(context);
+      return;
+    }
   }
 
   Transform2D transform = node.transform;
@@ -1809,20 +2074,8 @@ void AppKitRenderer::RenderSceneNode(const RenderNode& node, CGContextRef contex
     RenderCommand(context, PushTransformCommand{transform});
   }
 
-  const bool translucent = opacity < 1.0F;
-  CFRef<CGContextRef> isolated_group;
-  CGContextRef group_parent_context = nullptr;
-  if (translucent && impl_->backdrop_frame) {
-    const std::size_t bytes = CGBitmapContextGetBytesPerRow(context) * CGBitmapContextGetHeight(context);
-    if (bytes > maximum_backdrop_group_bytes - impl_->backdrop_group_bytes) {
-      throw std::runtime_error("HuxerUI Apple backdrop groups exceed their memory budget");
-    }
-    isolated_group = CreateBackdropBitmap(CGBitmapContextGetWidth(context), CGBitmapContextGetHeight(context));
-    impl_->backdrop_group_bytes += bytes;
-    CGContextConcatCTM(isolated_group.Get(), CGContextGetCTM(context));
-    group_parent_context = context;
-    context = isolated_group.Get();
-  } else if (translucent) {
+  const bool translucent = apply_opacity && opacity < 1.0F;
+  if (translucent) {
     CGContextSaveGState(context);
     CGContextSetAlpha(context, opacity);
     CGContextBeginTransparencyLayer(context, nullptr);
@@ -1848,98 +2101,13 @@ void AppKitRenderer::RenderSceneNode(const RenderNode& node, CGContextRef contex
     RenderCommand(context, PopClipCommand{});
   }
   RenderSequence(node.foreground, context, range);
-  if (group_parent_context != nullptr) {
-    CFRef<CGImageRef> image(CGBitmapContextCreateImage(context));
-    if (image.Get() == nullptr) {
-      throw std::runtime_error("HuxerUI could not snapshot an Apple backdrop opacity group");
-    }
-    context = group_parent_context;
-    DrawBackdropDeviceImage(context, image.Get(), opacity, kCGBlendModeNormal);
-    CGContextFlush(context);
-    impl_->backdrop_group_bytes -= CGBitmapContextGetBytesPerRow(isolated_group.Get()) *
-                                   CGBitmapContextGetHeight(isolated_group.Get());
-  } else if (translucent) {
+  if (translucent) {
     CGContextEndTransparencyLayer(context);
     CGContextRestoreGState(context);
   }
   if (transformed) {
     RenderCommand(context, PopTransformCommand{});
   }
-}
-
-void AppKitRenderer::RenderCommand(CGContextRef context, const DrawBackdropCommand& command) {
-  const std::size_t width = CGBitmapContextGetWidth(context);
-  const std::size_t height = CGBitmapContextGetHeight(context);
-  const std::size_t stride = CGBitmapContextGetBytesPerRow(context);
-  const auto* data = static_cast<const std::uint8_t*>(CGBitmapContextGetData(context));
-  if (data == nullptr || width == 0 || height == 0) {
-    throw std::logic_error("HuxerUI Apple backdrop replay requires a bitmap target");
-  }
-  const CGAffineTransform transform = CGContextGetCTM(context);
-  if (std::abs(transform.a * transform.d - transform.b * transform.c) <= 0.000001) {
-    return;
-  }
-  CGContextFlush(context);
-  // Bitmap rows start at the image top, while the Core Graphics device origin is at the bottom.
-  const Transform2D local_to_pixel{
-      static_cast<float>(transform.a), static_cast<float>(-transform.b),
-      static_cast<float>(transform.c), static_cast<float>(-transform.d),
-      static_cast<float>(transform.tx), static_cast<float>(height - transform.ty)
-  };
-  const auto inverse = InverseTransform(local_to_pixel);
-  if (!inverse) {
-    return;
-  }
-  const Rect sampling = TransformBounds(local_to_pixel, BackdropSamplingBounds(command));
-  if (!std::isfinite(sampling.x) || !std::isfinite(sampling.y) || !std::isfinite(sampling.width) ||
-      !std::isfinite(sampling.height) || !std::isfinite(sampling.x + sampling.width) ||
-      !std::isfinite(sampling.y + sampling.height)) {
-    throw std::invalid_argument("HuxerUI Apple backdrop sampling bounds must remain finite");
-  }
-  const auto lower = [](float value, std::size_t extent) {
-    return static_cast<std::size_t>(std::clamp(std::floor(static_cast<double>(value) - 3.0), 0.0,
-        static_cast<double>(extent)));
-  };
-  const auto upper = [](float value, std::size_t extent) {
-    return static_cast<std::size_t>(std::clamp(std::ceil(static_cast<double>(value) + 3.0), 0.0,
-        static_cast<double>(extent)));
-  };
-  const std::size_t left = lower(sampling.x, width);
-  const std::size_t top = lower(sampling.y, height);
-  const std::size_t right = upper(sampling.x + sampling.width, width);
-  const std::size_t bottom = upper(sampling.y + sampling.height, height);
-  if (right <= left || bottom <= top) {
-    return;
-  }
-  const std::size_t capture_width = right - left;
-  const std::size_t capture_height = bottom - top;
-  const std::size_t capture_stride = capture_width * 4;
-  std::vector<std::uint8_t> capture(capture_stride * capture_height);
-  for (std::size_t row = top; row < bottom; ++row) {
-    std::copy_n(data + row * stride + left * 4, capture_stride,
-        capture.data() + (row - top) * capture_stride);
-  }
-  const Transform2D pixel_to_local = ComposeTransform(*inverse, TranslationTransform(
-      {static_cast<float>(left), static_cast<float>(top)}));
-  const BackdropPixels pixels = ApplyBackdropEffect(
-      capture, capture_width, capture_height, capture_stride, pixel_to_local, command
-  );
-  CFRef<CFDataRef> image_data(CFDataCreate(kCFAllocatorDefault, pixels.bgra.data(), pixels.bgra.size()));
-  if (image_data.Get() == nullptr) {
-    throw std::runtime_error("HuxerUI could not allocate Apple backdrop image data");
-  }
-  CFRef<CGDataProviderRef> provider(CGDataProviderCreateWithCFData(image_data.Get()));
-  CFRef<CGColorSpaceRef> color_space(CGColorSpaceCreateWithName(kCGColorSpaceSRGB));
-  if (provider.Get() == nullptr || color_space.Get() == nullptr) {
-    throw std::runtime_error("HuxerUI could not create the Apple backdrop image source");
-  }
-  CFRef<CGImageRef> image(CGImageCreate(capture_width, capture_height, 8, 32, pixels.stride, color_space.Get(),
-      backdrop_bitmap_info, provider.Get(), nullptr, false,
-      kCGRenderingIntentDefault));
-  if (image.Get() == nullptr) {
-    throw std::runtime_error("HuxerUI could not create an Apple backdrop effect image");
-  }
-  DrawBackdropDeviceImage(context, image.Get(), 1.0, kCGBlendModeCopy, CGPointMake(left, height - bottom));
 }
 
 void AppKitRenderer::RenderCommand(CGContextRef context, const DrawRectCommand& command) {
@@ -2171,6 +2339,37 @@ void AppKitRenderer::RenderCommand(CGContextRef context, const DrawShadowCommand
   CGPathRelease(caster_path);
 }
 
+void AppKitRenderer::RenderBackdrop(CGContextRef context, const DrawBackdropCommand& command, CommandRange& range) {
+  if (range.batch_index == range.batches.size()) {
+    return;
+  }
+  const auto& batch = range.batches[range.batch_index];
+  if (batch[range.backdrop_index].command_index != range.cursor - 1) {
+    return;
+  }
+  if (range.backdrop_index == 0) {
+    range.filtered = CFRef<CGImageRef>{impl_->backdrop.Filter(context, batch, range.filtered_bounds)};
+  }
+  // Draw at the original position so each consumer keeps its individual clip and transform.
+  if (range.filtered.Get() != nullptr) {
+    const CGRect output = range.filtered_bounds;
+    const float width = static_cast<float>(output.size.width);
+    const float height = static_cast<float>(output.size.height);
+    RenderCommand(context, PushPathClipCommand{Path::RoundedRect(command.rect, command.corner_radii)});
+    UseBackdropPixels(context, CGBitmapContextGetHeight(context));
+    CGContextSetBlendMode(context, kCGBlendModeCopy);
+    DrawCGImage(context, range.filtered.Get(), {width, height}, {0, 0, width, height},
+                {static_cast<float>(output.origin.x), static_cast<float>(output.origin.y), width, height},
+                ImageSampling::Nearest, 1.0F);
+    RenderCommand(context, PopClipCommand{});
+  }
+  if (++range.backdrop_index == batch.size()) {
+    range.filtered = CFRef<CGImageRef>{};
+    range.backdrop_index = 0;
+    ++range.batch_index;
+  }
+}
+
 void AppKitRenderer::RenderCommand(CGContextRef context, const FillPathCommand& command) {
   if (command.path.IsEmpty()) {
     return;
@@ -2308,84 +2507,8 @@ void AppKitRenderer::SetTransparentSurface(bool transparent) noexcept {
   transparent_surface_ = transparent;
 }
 
-void AppKitRenderer::Draw(CGContextRef context, CGRect dirty_rect, const RenderFrame* frame, CGRect viewport) {
-  impl_->PruneExternalTextures();
-  if (frame != nullptr) {
-    ValidateBackdropScene(frame->scene);
-  }
-  CGContextSaveGState(context);
-  CGContextClipToRect(context, dirty_rect);
-  if (frame != nullptr && RenderSceneHasBackdropEffects(frame->scene.root)) {
-    try {
-      DrawBackdropFrame(context, viewport, *frame, nullptr, true);
-    } catch (...) {
-      CGContextRestoreGState(context);
-      throw;
-    }
-    CGContextRestoreGState(context);
-    return;
-  }
-  if (transparent_surface_) {
-    // A transparent window surface must erase stale content instead of painting the opaque fallback.
-    CGContextClearRect(context, dirty_rect);
-  } else {
-    SetFillColor(context, Color::Rgb(247, 248, 250));
-    CGContextFillRect(context, dirty_rect);
-  }
-  if (frame != nullptr && frame->scene.root != nullptr) {
-    RenderSceneNode(*frame->scene.root, context, nullptr);
-  }
-  CGContextRestoreGState(context);
-}
-
-void AppKitRenderer::DrawBackdropFrame(CGContextRef context, CGRect viewport, const RenderFrame& frame,
-    CommandRange* range, bool draw_background) {
-  viewport = ResolveBackdropViewport(context, viewport);
-  const CGAffineTransform native_transform = CGContextGetCTM(context);
-  const CGFloat scale_x = std::hypot(native_transform.a, native_transform.b);
-  const CGFloat scale_y = std::hypot(native_transform.c, native_transform.d);
-  const double pixel_width = std::ceil(viewport.size.width * scale_x);
-  const double pixel_height = std::ceil(viewport.size.height * scale_y);
-  if (!std::isfinite(pixel_width) || !std::isfinite(pixel_height) || pixel_width <= 0.0 || pixel_height <= 0.0 ||
-      pixel_width > maximum_backdrop_capture_pixels || pixel_height > maximum_backdrop_capture_pixels ||
-      pixel_width * pixel_height > maximum_backdrop_capture_pixels) {
-    throw std::runtime_error("HuxerUI Apple backdrop viewport exceeds its pixel budget");
-  }
-  const auto width = static_cast<std::size_t>(pixel_width);
-  const auto height = static_cast<std::size_t>(pixel_height);
-  CFRef<CGContextRef> bitmap = CreateBackdropBitmap(width, height);
-  CGContextConcatCTM(bitmap.Get(), CGAffineTransformMake(scale_x, 0.0, 0.0, -scale_y,
-      -viewport.origin.x * scale_x, height + viewport.origin.y * scale_y));
-  const Rect bitmap_rect{static_cast<float>(viewport.origin.x), static_cast<float>(viewport.origin.y),
-      static_cast<float>(width / scale_x), static_cast<float>(height / scale_y)};
-  if (draw_background) {
-    if (transparent_surface_) {
-      CGContextClearRect(bitmap.Get(), CGRectMake(bitmap_rect.x, bitmap_rect.y, bitmap_rect.width, bitmap_rect.height));
-    } else {
-      SetFillColor(bitmap.Get(), Color::Rgb(247, 248, 250));
-      CGContextFillRect(bitmap.Get(), CGRectMake(bitmap_rect.x, bitmap_rect.y, bitmap_rect.width, bitmap_rect.height));
-    }
-  }
-  impl_->backdrop_frame = true;
-  impl_->backdrop_group_bytes = CGBitmapContextGetBytesPerRow(bitmap.Get()) * height;
-  try {
-    if (frame.scene.root != nullptr) {
-      RenderSceneNode(*frame.scene.root, bitmap.Get(), range);
-    }
-  } catch (...) {
-    impl_->backdrop_frame = false;
-    impl_->backdrop_group_bytes = 0;
-    throw;
-  }
-  impl_->backdrop_frame = false;
-  impl_->backdrop_group_bytes = 0;
-  CFRef<CGImageRef> image(CGBitmapContextCreateImage(bitmap.Get()));
-  if (image.Get() == nullptr) {
-    throw std::runtime_error("HuxerUI could not snapshot the Apple backdrop frame");
-  }
-  const Size intrinsic_size{static_cast<float>(width), static_cast<float>(height)};
-  DrawCGImage(context, image.Get(), intrinsic_size, {0.0F, 0.0F, intrinsic_size.width, intrinsic_size.height},
-      bitmap_rect, ImageSampling::Nearest, 1.0F);
+void AppKitRenderer::Draw(CGContextRef context, CGRect dirty_rect, const RenderFrame* frame) {
+  DrawSlice(context, dirty_rect, frame, 0, std::numeric_limits<std::size_t>::max(), true, dirty_rect);
 }
 
 void AppKitRenderer::DrawSlice(
@@ -2398,22 +2521,48 @@ void AppKitRenderer::DrawSlice(
     CGRect viewport
 ) {
   impl_->PruneExternalTextures();
-  if (frame != nullptr) {
-    ValidateBackdropSceneSlice(frame->scene, first_command, command_count);
+  if (frame != nullptr && command_count > 0 && RenderSceneHasBackdrop(frame->scene.root)) {
+    // AppKit's implicit backing scale is part of the user-to-device transform.
+    const auto transform = CGContextGetUserSpaceToDeviceSpaceTransform(context);
+    const auto scale = std::max(std::hypot(transform.a, transform.b), std::hypot(transform.c, transform.d));
+    const auto width = std::ceil(viewport.size.width * scale);
+    const auto height = std::ceil(viewport.size.height * scale);
+    auto batches = scale > 0 ? PlanBackdropBatches(*frame->scene.root, first_command, command_count, 1.0F / scale)
+                             : std::vector<BackdropBatch>{};
+    if (!batches.empty() && width > 0 && height > 0 && width <= 16384 && height <= 16384) {
+      const CFRef<CGContextRef> surface{CreateBackdropContext(static_cast<std::size_t>(width),
+                                                            static_cast<std::size_t>(height))};
+      if (surface.Get()) {
+        CGContextTranslateCTM(surface.Get(), 0, height);
+        CGContextScaleCTM(surface.Get(), scale, -scale);
+        if (draw_background) {
+          if (transparent_surface_) {
+            CGContextClearRect(surface.Get(), viewport);
+          } else {
+            SetFillColor(surface.Get(), Color::Rgb(247, 248, 250));
+            CGContextFillRect(surface.Get(), viewport);
+          }
+        }
+        CommandRange range{first_command, first_command + command_count, 0, std::move(batches)};
+        RenderSceneNode(*frame->scene.root, surface.Get(), &range);
+        const CFRef<CGImageRef> image{CGBitmapContextCreateImage(surface.Get())};
+        const float logical_width = static_cast<float>(width / scale);
+        const float logical_height = static_cast<float>(height / scale);
+        CGContextSaveGState(context);
+        CGContextClipToRect(context, dirty_rect);
+        if (transparent_surface_) {
+          CGContextClearRect(context, dirty_rect);
+        }
+        DrawCGImage(context, image.Get(), {logical_width, logical_height},
+                    {0, 0, logical_width, logical_height}, {0, 0, logical_width, logical_height},
+                    ImageSampling::Nearest, 1.0F);
+        CGContextRestoreGState(context);
+        return;
+      }
+    }
   }
   CGContextSaveGState(context);
   CGContextClipToRect(context, dirty_rect);
-  if (frame != nullptr && RenderSceneHasBackdropEffects(frame->scene.root)) {
-    CommandRange range{first_command, first_command + command_count, 0};
-    try {
-      DrawBackdropFrame(context, viewport, *frame, &range, draw_background);
-    } catch (...) {
-      CGContextRestoreGState(context);
-      throw;
-    }
-    CGContextRestoreGState(context);
-    return;
-  }
   if (draw_background) {
     if (transparent_surface_) {
       // A transparent window surface must erase stale content instead of painting the opaque fallback.

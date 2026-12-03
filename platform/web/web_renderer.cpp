@@ -23,7 +23,6 @@
 
 #include "graphics/bitmap_internal.h"
 #include "graphics/path_internal.h"
-#include "graphics/effects_internal.h"
 #include "graphics/paint_internal.h"
 #include "resources/resource_internal.h"
 #include "graphics/shadow_internal.h"
@@ -40,6 +39,271 @@ namespace {
 using emscripten::val;
 
 // clang-format off
+EM_JS(emscripten::EM_VAL, CreateWebBackdrop, (), {
+  const canvas = document.createElement("canvas");
+  const capture = document.createElement("canvas");
+  const captureContext = capture.getContext("2d");
+  if (!captureContext) return Emval.toHandle(null);
+  const blur = document.createElement("canvas");
+  const blurContext = blur.getContext("2d");
+
+  let gl, sharp, blurred, maxWidth, maxHeight;
+  const programs = new Map();
+
+  function shaderContextReady() {
+    if (gl !== undefined) return gl !== null && !gl.isContextLost();
+    gl = canvas.getContext("webgl2", { alpha: true, premultipliedAlpha: true, preserveDrawingBuffer: true });
+    if (!gl) return false;
+    [maxWidth, maxHeight] = gl.getParameter(gl.MAX_VIEWPORT_DIMS);
+    sharp = gl.createTexture();
+    blurred = gl.createTexture();
+    gl.disable(gl.DITHER);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+    gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE);
+    for (const texture of [sharp, blurred]) {
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    }
+    const points = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, points);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    gl.enableVertexAttribArray(0);
+    return true;
+  }
+
+  function compile(stage, source) {
+    const shader = gl.createShader(stage);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+      const message = gl.getShaderInfoLog(shader);
+      gl.deleteShader(shader);
+      throw new Error(message);
+    }
+    return shader;
+  }
+
+  function programFor(code, count, es300) {
+    const key = (es300 ? "300:" : "100:") + count + ":" + code;
+    if (programs.has(key)) return programs.get(key);
+    const version = es300 ? "#version 300 es\n" : "#version 100\n";
+    const sample = es300 ? "texture" : "texture2D";
+    const vertex = compile(gl.VERTEX_SHADER, version +
+        (es300 ? "in" : "attribute") + " vec2 point; void main(){gl_Position=vec4(point,0.,1.);}");
+    let fragment;
+    let program;
+    let result = null;
+    try {
+      fragment = compile(gl.FRAGMENT_SHADER, version + `
+precision highp float;
+struct HuxerUIBackdropInput { vec2 position; vec2 size; vec4 corner_radii; };
+uniform sampler2D sharp, blurred;
+uniform vec2 capture_origin, capture_size, effect_size, offset;
+uniform vec4 effect_radii, bounds;
+uniform mat2 to_device, to_local;
+uniform float args[` + Math.max(1, count) + `];
+` + (es300 ? "out vec4 result;" : "") + `
+` + "\n#define huxerui_parameter(sample_data, index) args[index]\n" + `
+vec2 huxerui_sample_uv(vec2 position) {
+  return (to_device * clamp(position, bounds.xy, bounds.zw) + offset - capture_origin) / capture_size;
+}
+vec4 huxerui_sample_backdrop(HuxerUIBackdropInput sample_data, vec2 position) {
+  return ` + sample + `(sharp, huxerui_sample_uv(position));
+}
+vec4 huxerui_sample_blurred_backdrop(HuxerUIBackdropInput sample_data, vec2 position) {
+  return ` + sample + `(blurred, huxerui_sample_uv(position));
+}
+` + code + `
+void main() {
+  vec2 device = capture_origin + vec2(gl_FragCoord.x, capture_size.y - gl_FragCoord.y);
+  vec2 position = to_local * (device - offset);
+  HuxerUIBackdropInput sample_data = HuxerUIBackdropInput(position, effect_size, effect_radii);
+  ` + (es300 ? "result" : "gl_FragColor") + ` = huxerui_backdrop(sample_data);
+}
+`);
+      program = gl.createProgram();
+      gl.attachShader(program, vertex);
+      gl.attachShader(program, fragment);
+      gl.bindAttribLocation(program, 0, "point");
+      gl.linkProgram(program);
+      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+      const uniforms = {};
+      for (const name of ["sharp", "blurred", "capture_origin", "capture_size", "effect_size", "offset",
+                          "effect_radii", "bounds", "to_device", "to_local", "args[0]"]) {
+        uniforms[name] = gl.getUniformLocation(program, name);
+      }
+      result = { program, uniforms };
+    } catch (error) {
+      if (program) gl.deleteProgram(program);
+      console.error("HuxerUI could not compile a Web backdrop shader", error);
+    } finally {
+      gl.deleteShader(vertex);
+      if (fragment) gl.deleteShader(fragment);
+    }
+    if (programs.size >= 64) {
+      const [oldKey, old] = programs.entries().next().value;
+      if (old) gl.deleteProgram(old.program);
+      programs.delete(oldKey);
+    }
+    programs.set(key, result);
+    return result;
+  }
+
+  let lastError;
+
+  // The batch's destination and sampled extent are in device pixels. The WebGL canvas may be larger.
+  let output;
+  let outputLeft;
+  let outputTop;
+  let outputWidth;
+  let outputHeight;
+
+  const state = {
+    capture(context, code, es300, data, count, sigma) {
+      output = null;
+      const canBlur = sigma > 0 && blurContext && typeof blurContext.filter === "string";
+      if (!canBlur && (!code || gl === null)) return;
+      const stride = 22 + count;
+      const matrix = index => new DOMMatrix(Array.from(data.subarray(index + 16, index + 22)));
+      const root = context.getTransform().multiply(matrix(0).inverse());
+      const transforms = [];
+      let left = context.canvas.width, top = context.canvas.height, right = 0, bottom = 0;
+      for (let i = 0; i < data.length; i += stride) {
+        const transform = root.multiply(matrix(i));
+        transforms.push(transform);
+        const [x, y, width, height] = data.subarray(i + 8, i + 12);
+        const corners = [transform.transformPoint({x, y}),
+                         transform.transformPoint({x: x + width, y}),
+                         transform.transformPoint({x, y: y + height}),
+                         transform.transformPoint({x: x + width, y: y + height})];
+        left = Math.min(left, Math.max(0, Math.floor(Math.min(...corners.map(p => p.x))) - 1));
+        top = Math.min(top, Math.max(0, Math.floor(Math.min(...corners.map(p => p.y))) - 1));
+        right = Math.max(right, Math.min(context.canvas.width, Math.ceil(Math.max(...corners.map(p => p.x))) + 1));
+        bottom = Math.max(bottom, Math.min(context.canvas.height, Math.ceil(Math.max(...corners.map(p => p.y))) + 1));
+      }
+      const w = right - left, h = bottom - top;
+      if (!(w > 0 && h > 0)) return;
+
+      try {
+        if (capture.width !== w || capture.height !== h) {
+          capture.width = w;
+          capture.height = h;
+        }
+        captureContext.globalCompositeOperation = "copy";
+        captureContext.drawImage(context.canvas, left, top, w, h, 0, 0, w, h);
+
+        let blurredInput = capture;
+        if (canBlur) {
+          if (blur.width !== w || blur.height !== h) { blur.width = w; blur.height = h; }
+          blurContext.globalCompositeOperation = "copy";
+          const transform = transforms[0];
+          blurContext.filter = "blur(" + sigma * Math.max(Math.hypot(transform.a, transform.b),
+                                                         Math.hypot(transform.c, transform.d)) + "px)";
+          blurContext.drawImage(capture, 0, 0);
+          blurredInput = blur;
+        }
+
+        // Keep the Canvas 2D blur when the optional shader cannot run.
+        output = blurredInput === capture ? null : blurredInput;
+        outputLeft = left;
+        outputTop = top;
+        outputWidth = w;
+        outputHeight = h;
+        if (!code || !shaderContextReady() || w > maxWidth || h > maxHeight) return;
+        const program = programFor(code, count, es300);
+        if (!program) return;
+
+        // Resizing a WebGL canvas recreates its drawing buffer. Reuse it across different batch sizes.
+        if (w > canvas.width || h > canvas.height) {
+          const { width, height } = canvas;
+          if (w > width) canvas.width = w;
+          if (h > height) canvas.height = h;
+          if (gl.drawingBufferWidth !== canvas.width || gl.drawingBufferHeight !== canvas.height) {
+            if (w > width) canvas.width = width;
+            if (h > height) canvas.height = height;
+            return;
+          }
+        }
+
+        const upload = (unit, texture, pixels) => {
+          gl.activeTexture(gl.TEXTURE0 + unit);
+          gl.bindTexture(gl.TEXTURE_2D, texture);
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+        };
+        upload(0, sharp, capture);
+        if (blurredInput !== capture) upload(1, blurred, blurredInput);
+        gl.viewport(0, 0, w, h);
+        gl.useProgram(program.program);
+        const u = program.uniforms;
+        gl.uniform1i(u.sharp, 0);
+        gl.uniform1i(u.blurred, blurredInput === capture ? 0 : 1);
+        gl.uniform2f(u.capture_origin, left, top);
+        gl.uniform2f(u.capture_size, w, h);
+        gl.enable(gl.SCISSOR_TEST);
+        // Clear only the active region so pixels left unwritten by this batch cannot expose an earlier batch.
+        gl.scissor(0, 0, w, h);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        for (let i = 0; i < data.length; i += stride) {
+          const transform = transforms[i / stride];
+          const inverse = transform.inverse();
+          if (!Number.isFinite(inverse.a)) continue;
+          const [x, y, width, height] = data.subarray(i, i + 4);
+          const origin = transform.transformPoint({x,y});
+          const corners = [origin, transform.transformPoint({x: x + width,y}),
+                            transform.transformPoint({x,y: y + height}),
+                            transform.transformPoint({x: x + width, y: y + height})];
+          const x0 = Math.max(0, Math.floor(Math.min(...corners.map(p => p.x))) - left);
+          const y0 = Math.max(0, Math.floor(Math.min(...corners.map(p => p.y))) - top);
+          const x1 = Math.min(w, Math.ceil(Math.max(...corners.map(p => p.x))) - left);
+          const y1 = Math.min(h, Math.ceil(Math.max(...corners.map(p => p.y))) - top);
+          if (x1 <= x0 || y1 <= y0) continue;
+          gl.scissor(x0, h - y1, x1 - x0, y1 - y0);
+          gl.uniform2f(u.effect_size, width, height);
+          gl.uniform2f(u.offset, origin.x, origin.y);
+          gl.uniform4fv(u.effect_radii, data.subarray(i + 4, i + 8));
+          const outsets = data.subarray(i + 12, i + 16);
+          gl.uniform4f(u.bounds, -outsets[3], -outsets[0], width + outsets[1], height + outsets[2]);
+          gl.uniformMatrix2fv(u.to_device, false, [transform.a, transform.b, transform.c, transform.d]);
+          gl.uniformMatrix2fv(u.to_local, false, [inverse.a, inverse.b, inverse.c, inverse.d]);
+          if (count) gl.uniform1fv(u["args[0]"], data.subarray(i + 22, i + stride));
+          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        }
+        gl.disable(gl.SCISSOR_TEST);
+        if (gl.getError() === gl.NO_ERROR) output = canvas;
+      } catch (error) {
+        if (gl) gl.disable(gl.SCISSOR_TEST);
+        if (lastError !== String(error)) {
+          lastError = String(error);
+          console.error("HuxerUI could not render a Web backdrop", error);
+        }
+      }
+    },
+
+    draw(context, rect, radii) {
+      if (!output) return;
+      context.save();
+      try {
+        context.beginPath();
+        context.roundRect(rect[0], rect[1], rect[2], rect[3], Array.from(radii));
+        context.clip();
+        context.setTransform(1, 0, 0, 1, 0, 0);
+        context.globalAlpha = 1;
+        context.globalCompositeOperation = "copy";
+        // WebGL renders into the lower-left of the backing canvas. Canvas 2D source coordinates start at the top.
+        context.drawImage(output, 0, output.height - outputHeight, outputWidth, outputHeight,
+                          outputLeft, outputTop, outputWidth, outputHeight);
+      } finally {
+        context.restore();
+      }
+    },
+  };
+  return Emval.toHandle(state);
+});
+
 EM_JS(bool, PrepareWebFont, (const char* name, const void* data, std::size_t size), {
   const family = UTF8ToString(name);
   const fonts = Module.huxerUIFontFaces ||= new Map();
@@ -244,19 +508,6 @@ EM_JS(emscripten::EM_VAL, GetWebImage, (std::uintptr_t session_id, std::uint64_t
     session.images.set(image_id, image);
   }
   return Emval.toHandle(image || null);
-});
-
-EM_JS(emscripten::EM_VAL, CaptureWebBackdrop,
-      (emscripten::EM_VAL context_handle, int left, int top, int width, int height), {
-  const context = Emval.toValue(context_handle);
-  try {
-    if (context.isContextLost && context.isContextLost()) {
-      return Emval.toHandle({error: "HuxerUI Web backdrop Canvas context is lost"});
-    }
-    return Emval.toHandle({image: context.getImageData(left, top, width, height)});
-  } catch (error) {
-    return Emval.toHandle({error: "HuxerUI Web backdrop capture failed: " + String(error.message || error)});
-  }
 });
 // clang-format on
 
@@ -1199,6 +1450,9 @@ struct WebRenderer::CommandRange {
   std::size_t first = 0;
   std::size_t end = 0;
   std::size_t cursor = 0;
+  std::vector<BackdropBatch> batches{};
+  std::size_t batch_index = 0;
+  std::size_t draw_index = 0;
 };
 
 void WebRenderer::RenderSequence(const PaintSequence& sequence, CommandRange* range) {
@@ -1213,10 +1467,12 @@ void WebRenderer::RenderSequence(const PaintSequence& sequence, CommandRange* ra
     if (!selected) {
       continue;
     }
-    std::visit([this, &sequence, &command](const auto& value) {
+    std::visit([this, &sequence, &command, range](const auto& value) {
       if constexpr (std::same_as<std::remove_cvref_t<decltype(value)>, DrawTextCommand>) {
         const auto* prepared = InternalAccess::TextLayoutForPaint(sequence, command);
         RenderCommand(value, prepared);
+      } else if constexpr (std::same_as<std::remove_cvref_t<decltype(value)>, DrawBackdropCommand>) {
+        if (range != nullptr) RenderBackdrop(value, *range);
       } else {
         RenderCommand(value);
       }
@@ -1224,81 +1480,62 @@ void WebRenderer::RenderSequence(const PaintSequence& sequence, CommandRange* ra
   }
 }
 
-void WebRenderer::RenderSceneNode(const RenderNode& node, CommandRange* range) {
+void WebRenderer::RenderSceneNode(const RenderNode& node, CommandRange* range, bool apply_opacity) {
   const float opacity = std::clamp(node.opacity, 0.0F, 1.0F);
   if (!node.visible || opacity <= 0.0F) {
     return;
   }
 
-  val parent_context = context_;
+  if (apply_opacity && opacity < 1.0F && range != nullptr && !range->batches.empty() &&
+      RenderSceneHasBackdrop(&node)) {
+    val canvas = val::global("document").call<val>("createElement", std::string("canvas"));
+    canvas.set("width", context_["canvas"]["width"]);
+    canvas.set("height", context_["canvas"]["height"]);
+    val parent = context_;
+    context_ = canvas.call<val>("getContext", std::string("2d"));
+    try {
+      context_.call<void>("setTransform", parent.call<val>("getTransform"));
+      RenderSceneNode(node, range, false);
+    } catch (...) {
+      context_ = std::move(parent);
+      throw;
+    }
+    context_ = std::move(parent);
+    context_.call<void>("save");
+    context_.call<void>("setTransform", 1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+    context_.set("globalAlpha", context_["globalAlpha"].as<double>() * opacity);
+    context_.call<void>("drawImage", canvas, 0.0, 0.0);
+    context_.call<void>("restore");
+    return;
+  }
+
   context_.call<void>("save");
   Transform2D transform = node.transform;
   transform.translate_x += node.offset.x;
   transform.translate_y += node.offset.y;
   ApplyTransform(context_, transform);
-  const bool isolated = backdrop_drawing_ && opacity < 1.0F;
-  val group_canvas = val::undefined();
-  std::size_t group_bytes = 0;
-  try {
-    if (isolated) {
-      const std::size_t width = context_["canvas"]["width"].as<std::size_t>();
-      const std::size_t height = context_["canvas"]["height"].as<std::size_t>();
-      if (height == 0 || width > maximum_backdrop_capture_pixels / height) {
-        throw std::runtime_error("HuxerUI Web backdrop Canvas budget exceeded");
-      }
-      group_bytes = width * height * 4;
-      if (backdrop_bytes_ > maximum_backdrop_group_bytes - group_bytes) {
-        group_bytes = 0;
-        throw std::runtime_error("HuxerUI Web backdrop Canvas budget exceeded");
-      }
-      backdrop_bytes_ += group_bytes;
-      group_canvas = val::global("document").call<val>("createElement", std::string("canvas"));
-      group_canvas.set("width", width);
-      group_canvas.set("height", height);
-      context_ = group_canvas.call<val>("getContext", std::string("2d"));
-      if (context_.isNull() || context_.isUndefined()) {
-        throw std::runtime_error("HuxerUI Web backdrop group Canvas 2D context is unavailable");
-      }
-      // The parent applies inherited clips after filtering the complete isolated prefix.
-      context_.call<void>("setTransform", parent_context.call<val>("getTransform"));
-    } else {
-      context_.set("globalAlpha", context_["globalAlpha"].as<double>() * opacity);
-    }
-    RenderSequence(node.content, range);
-    for (const RenderClip& clip : node.child_clips) {
-      std::visit([this](const auto& command) { RenderCommand(command); }, clip);
-    }
-    if (!node.children_transform.IsIdentity()) {
-      RenderCommand(PushTransformCommand{node.children_transform});
-    }
-    for (const RenderNode* child : node.children) {
-      if (child != nullptr) {
-        RenderSceneNode(*child, range);
-      }
-    }
-    if (!node.children_transform.IsIdentity()) {
-      RenderCommand(PopTransformCommand{});
-    }
-    for (std::size_t index = 0; index < node.child_clips.size(); ++index) {
-      RenderCommand(PopClipCommand{});
-    }
-    RenderSequence(node.foreground, range);
-    if (isolated) {
-      context_ = parent_context;
-      context_.call<void>("save");
-      context_.call<void>("setTransform", 1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
-      context_.set("globalAlpha", context_["globalAlpha"].as<double>() * opacity);
-      context_.call<void>("drawImage", group_canvas, 0.0, 0.0);
-      context_.call<void>("restore");
-    }
-    context_.call<void>("restore");
-    backdrop_bytes_ -= group_bytes;
-  } catch (...) {
-    context_ = parent_context;
-    context_.call<void>("restore");
-    backdrop_bytes_ -= group_bytes;
-    throw;
+  context_.set("globalAlpha", context_["globalAlpha"].as<double>() * (apply_opacity ? opacity : 1.0F));
+
+  RenderSequence(node.content, range);
+  for (const RenderClip& clip : node.child_clips) {
+    std::visit([this](const auto& command) { RenderCommand(command); }, clip);
   }
+  if (!node.children_transform.IsIdentity()) {
+    RenderCommand(PushTransformCommand{node.children_transform});
+  }
+  for (const RenderNode* child : node.children) {
+    if (child != nullptr) {
+      RenderSceneNode(*child, range);
+    }
+  }
+  if (!node.children_transform.IsIdentity()) {
+    RenderCommand(PopTransformCommand{});
+  }
+  for (std::size_t index = 0; index < node.child_clips.size(); ++index) {
+    RenderCommand(PopClipCommand{});
+  }
+  RenderSequence(node.foreground, range);
+  context_.call<void>("restore");
 }
 
 void WebRenderer::RenderCommand(const DrawRectCommand& command) {
@@ -1559,6 +1796,61 @@ void WebRenderer::RenderCommand(const DrawShadowCommand& command) {
   );
 }
 
+void WebRenderer::RenderBackdrop(const DrawBackdropCommand& command, CommandRange& range) {
+  if (range.batch_index >= range.batches.size()) return;
+  const auto& batch = range.batches[range.batch_index];
+  if (batch[range.draw_index].command_index != range.cursor - 1) return;
+  if (backdrop_.isUndefined()) {
+    backdrop_ = val::take_ownership(CreateWebBackdrop());
+  }
+  if (!backdrop_.isNull()) {
+    if (range.draw_index == 0) {
+      const auto& filter = command.filter;
+      std::string_view source;
+      bool es300 = false;
+      if (const auto* shader = BackdropAccess::Shader(filter)) {
+        source = BackdropAccess::Source(*shader, BackdropShader::Language::GlslEs300);
+        es300 = !source.empty();
+        if (!es300) source = BackdropAccess::Source(*shader, BackdropShader::Language::GlslEs100);
+      }
+      const auto count = BackdropAccess::Parameters(filter).size();
+      std::vector<float> data;
+      // The JavaScript capture reads 22 geometry floats per draw, followed by that draw's shader parameters.
+      data.reserve(batch.size() * (22 + count));
+      for (const auto& draw : batch) {
+        const auto& effect = *draw.command;
+        const auto& rect = effect.rect;
+        const auto& radii = effect.corner_radii;
+        const auto sample = BackdropAccess::SampleBounds(effect);
+        const auto& outsets = BackdropAccess::Sampling(effect.filter).outsets;
+        const auto& t = draw.transform;
+        data.insert(data.end(), {
+            rect.x, rect.y, rect.width, rect.height,
+            radii.top_left, radii.top_right, radii.bottom_right, radii.bottom_left,
+            sample.x, sample.y, sample.width, sample.height,
+            outsets.top, outsets.right, outsets.bottom, outsets.left,
+            t.m11, t.m12, t.m21, t.m22, t.translate_x, t.translate_y,
+        });
+        const auto parameters = BackdropAccess::Parameters(effect.filter);
+        data.insert(data.end(), parameters.begin(), parameters.end());
+      }
+      backdrop_.call<void>("capture", context_, std::string(source), es300,
+          val(emscripten::typed_memory_view(data.size(), data.data())), count,
+          BackdropAccess::Sampling(filter).blur_sigma);
+    }
+    const auto& rect = command.rect;
+    const auto& radii = command.corner_radii;
+    const float rect_values[]{rect.x, rect.y, rect.width, rect.height};
+    const float radius_values[]{radii.top_left, radii.top_right, radii.bottom_right, radii.bottom_left};
+    backdrop_.call<void>("draw", context_, val(emscripten::typed_memory_view(4, rect_values)),
+                         val(emscripten::typed_memory_view(4, radius_values)));
+  }
+  if (++range.draw_index == batch.size()) {
+    range.draw_index = 0;
+    ++range.batch_index;
+  }
+}
+
 void WebRenderer::RenderCommand(const FillPathCommand& command) {
   if (command.path.IsEmpty()) {
     return;
@@ -1632,102 +1924,6 @@ void WebRenderer::RenderCommand(const PopClipCommand&) {
   context_.call<void>("restore");
 }
 
-void WebRenderer::RenderCommand(const DrawBackdropCommand& command) {
-  const std::size_t target_width = context_["canvas"]["width"].as<std::size_t>();
-  const std::size_t target_height = context_["canvas"]["height"].as<std::size_t>();
-  if (target_width == 0 || target_height == 0) {
-    return;
-  }
-  if (target_width > maximum_backdrop_capture_pixels / target_height) {
-    throw std::runtime_error("HuxerUI Web backdrop capture budget exceeded");
-  }
-  const val transform = context_.call<val>("getTransform");
-  const Transform2D local_to_pixel{transform["a"].as<float>(), transform["b"].as<float>(), transform["c"].as<float>(),
-                                   transform["d"].as<float>(), transform["e"].as<float>(), transform["f"].as<float>()};
-  const auto origin = local_to_pixel.Inverse({0.0F, 0.0F});
-  const auto x = local_to_pixel.Inverse({1.0F, 0.0F});
-  const auto y = local_to_pixel.Inverse({0.0F, 1.0F});
-  if (!origin || !x || !y) {
-    return;
-  }
-  Transform2D pixel_to_local{x->x - origin->x, x->y - origin->y, y->x - origin->x,
-                             y->y - origin->y, origin->x,        origin->y};
-  const Rect sampling = BackdropSamplingBounds(command);
-  const Point corners[] = {{sampling.x, sampling.y},
-                           {sampling.x + sampling.width, sampling.y},
-                           {sampling.x, sampling.y + sampling.height},
-                           {sampling.x + sampling.width, sampling.y + sampling.height}};
-  float left = static_cast<float>(target_width);
-  float top = static_cast<float>(target_height);
-  float right = 0.0F;
-  float bottom = 0.0F;
-  for (const Point corner : corners) {
-    const Point pixel = local_to_pixel.Apply(corner);
-    left = std::min(left, pixel.x);
-    top = std::min(top, pixel.y);
-    right = std::max(right, pixel.x);
-    bottom = std::max(bottom, pixel.y);
-  }
-  const int capture_left =
-      static_cast<int>(std::floor(std::clamp(left - 3.0F, 0.0F, static_cast<float>(target_width))));
-  const int capture_top = static_cast<int>(std::floor(std::clamp(top - 3.0F, 0.0F, static_cast<float>(target_height))));
-  const int capture_right =
-      static_cast<int>(std::ceil(std::clamp(right + 3.0F, 0.0F, static_cast<float>(target_width))));
-  const int capture_bottom =
-      static_cast<int>(std::ceil(std::clamp(bottom + 3.0F, 0.0F, static_cast<float>(target_height))));
-  if (capture_right <= capture_left || capture_bottom <= capture_top) {
-    return;
-  }
-  const std::size_t width = static_cast<std::size_t>(capture_right - capture_left);
-  const std::size_t height = static_cast<std::size_t>(capture_bottom - capture_top);
-  const Point capture_origin =
-      pixel_to_local.Apply({static_cast<float>(capture_left), static_cast<float>(capture_top)});
-  pixel_to_local.translate_x = capture_origin.x;
-  pixel_to_local.translate_y = capture_origin.y;
-  const val captured = val::take_ownership(CaptureWebBackdrop(context_.as_handle(), capture_left, capture_top,
-                                                              static_cast<int>(width), static_cast<int>(height)));
-  if (!captured["error"].isUndefined()) {
-    throw std::runtime_error(captured["error"].as<std::string>());
-  }
-  const val image = captured["image"];
-  std::vector<std::uint8_t> bytes(width * height * 4);
-  val(emscripten::typed_memory_view(bytes.size(), bytes.data())).call<void>("set", image["data"]);
-  for (std::size_t index = 0; index < bytes.size(); index += 4) {
-    const unsigned alpha = bytes[index + 3];
-    std::swap(bytes[index], bytes[index + 2]);
-    for (std::size_t channel = 0; channel < 3; ++channel) {
-      bytes[index + channel] = static_cast<std::uint8_t>(bytes[index + channel] * alpha / 255U);
-    }
-  }
-  BackdropPixels filtered = ApplyBackdropEffect(bytes, width, height, width * 4, pixel_to_local, command);
-  for (std::size_t index = 0; index < filtered.bgra.size(); index += 4) {
-    const unsigned alpha = filtered.bgra[index + 3];
-    for (std::size_t channel = 0; channel < 3; ++channel) {
-      filtered.bgra[index + channel] =
-          static_cast<std::uint8_t>(alpha == 0 ? 0 : std::min(255U, filtered.bgra[index + channel] * 255U / alpha));
-    }
-    std::swap(filtered.bgra[index], filtered.bgra[index + 2]);
-  }
-  image["data"].call<void>("set", val(emscripten::typed_memory_view(filtered.bgra.size(), filtered.bgra.data())));
-  val optical_canvas = val::global("document").call<val>("createElement", std::string("canvas"));
-  optical_canvas.set("width", width);
-  optical_canvas.set("height", height);
-  val optical_context = optical_canvas.call<val>("getContext", std::string("2d"));
-  if (optical_context.isNull() || optical_context.isUndefined()) {
-    throw std::runtime_error("HuxerUI Web backdrop output Canvas 2D context is unavailable");
-  }
-  optical_context.call<void>("putImageData", image, 0, 0);
-  context_.call<void>("save");
-  context_.call<void>("setTransform", 1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
-  context_.call<void>("beginPath");
-  context_.call<void>("rect", capture_left, capture_top, width, height);
-  context_.call<void>("clip");
-  context_.set("globalAlpha", 1.0);
-  context_.set("globalCompositeOperation", std::string("copy"));
-  context_.call<void>("drawImage", optical_canvas, capture_left, capture_top);
-  context_.call<void>("restore");
-}
-
 void WebRenderer::RenderCommand(const PushTransformCommand& command) {
   context_.call<void>("save");
   ApplyTransform(context_, command.transform);
@@ -1753,7 +1949,6 @@ void WebRenderer::DrawSlice(
     bool draw_background,
     bool force_redraw
 ) {
-  ValidateBackdropSceneSlice(frame.scene, first_command, command_count);
   const std::size_t end = command_count > std::numeric_limits<std::size_t>::max() - first_command
                               ? std::numeric_limits<std::size_t>::max()
                               : first_command + command_count;
@@ -1764,8 +1959,6 @@ void WebRenderer::DrawSlice(
 void WebRenderer::DrawTarget(
     const val& canvas, const RenderFrame& frame, CommandRange* range, bool draw_background, bool force_redraw
 ) {
-  ValidateBackdropScene(frame.scene);
-  const bool has_backdrop = RenderSceneHasBackdropEffects(frame.scene.root);
   val previous_context = context_;
   context_ = canvas.call<val>("getContext", std::string("2d"));
   if (context_.isNull() || context_.isUndefined()) {
@@ -1773,11 +1966,18 @@ void WebRenderer::DrawTarget(
     throw std::runtime_error("HuxerUI Web Canvas 2D context is unavailable");
   }
 
-  const bool full_redraw = force_redraw || frame.damage.full || has_backdrop;
-  if (!full_redraw && frame.damage.rects.empty()) {
+  if (!force_redraw && !frame.damage.full && frame.damage.rects.empty()) {
     context_ = std::move(previous_context);
     return;
   }
+  // Pixels outside a dirty region still include last frame's foreground and cannot serve as the backdrop.
+  CommandRange whole{0, std::numeric_limits<std::size_t>::max(), 0};
+  if (RenderSceneHasBackdrop(frame.scene.root)) {
+    if (range == nullptr) range = &whole;
+    range->batches = PlanBackdropBatches(*frame.scene.root, range->first, range->end - range->first,
+                                         1.0F / display_scale_);
+  }
+  const bool full_redraw = force_redraw || frame.damage.full || (range != nullptr && !range->batches.empty());
   std::vector<Rect> regions = frame.damage.rects;
   if (full_redraw) {
     regions = {{0.0F, 0.0F, viewport_.width, viewport_.height}};
@@ -1789,17 +1989,7 @@ void WebRenderer::DrawTarget(
   }
 
   try {
-    backdrop_drawing_ = has_backdrop;
-    backdrop_bytes_ = 0;
     context_.call<void>("save");
-    if (has_backdrop) {
-      const std::size_t width = canvas["width"].as<std::size_t>();
-      const std::size_t height = canvas["height"].as<std::size_t>();
-      if (height != 0 && width > maximum_backdrop_capture_pixels / height) {
-        throw std::runtime_error("HuxerUI Web backdrop Canvas budget exceeded");
-      }
-      backdrop_bytes_ = width * height * 4;
-    }
     context_.call<void>("setTransform", 1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
     context_.call<void>("beginPath");
     const double display_scale = display_scale_;
@@ -1833,13 +2023,9 @@ void WebRenderer::DrawTarget(
     } catch (...) {
     }
     context_ = std::move(previous_context);
-    backdrop_drawing_ = false;
-    backdrop_bytes_ = 0;
     throw;
   }
   context_ = std::move(previous_context);
-  backdrop_drawing_ = false;
-  backdrop_bytes_ = 0;
 }
 
 namespace {

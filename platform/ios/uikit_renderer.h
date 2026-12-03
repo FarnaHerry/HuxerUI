@@ -43,7 +43,7 @@ public:
       std::size_t first_command,
       std::size_t command_count,
       bool draw_background,
-      CGRect viewport = CGRectNull
+      CGRect viewport
   );
 
 private:
@@ -51,10 +51,7 @@ private:
   struct CommandRange;
 
   void RenderSequence(const PaintSequence& sequence, CGContextRef context, CommandRange* range);
-  void RenderSceneNode(const RenderNode& node, CGContextRef context, CommandRange* range);
-  void DrawBackdropFrame(CGContextRef context, CGRect viewport, const RenderFrame& frame, CommandRange* range,
-      bool draw_background);
-  void RenderCommand(CGContextRef context, const DrawBackdropCommand& command);
+  void RenderSceneNode(const RenderNode& node, CGContextRef context, CommandRange* range, bool apply_opacity = true);
   void RenderCommand(CGContextRef context, const DrawRectCommand& command);
   void RenderCommand(CGContextRef context, const DrawTextCommand& command, const TextLayoutBackend* prepared);
   void RenderCommand(CGContextRef context, const DrawTextRunsCommand& command);
@@ -65,6 +62,7 @@ private:
   void RenderCommand(CGContextRef context, const DrawArcCommand& command);
   void RenderCommand(CGContextRef context, const DrawBorderCommand& command);
   void RenderCommand(CGContextRef context, const DrawShadowCommand& command);
+  void RenderBackdrop(CGContextRef context, const DrawBackdropCommand& command, CommandRange& range);
   void RenderCommand(CGContextRef context, const FillPathCommand& command);
   void RenderCommand(CGContextRef context, const StrokePathCommand& command);
   void RenderCommand(CGContextRef context, const DrawPathShadowCommand& command);

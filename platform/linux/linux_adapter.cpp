@@ -1960,10 +1960,6 @@ private:
     }
     frame_coordinator_.BeginPaint();
     try {
-      renderer_.SetDeviceScale(static_cast<float>(gtk_widget_get_scale_factor(drawing_area_)));
-      renderer_.SetDisplay(gtk_widget_get_display(drawing_area_));
-      renderer_.SetViewport({static_cast<float>(gtk_widget_get_width(drawing_area_)),
-                             static_cast<float>(gtk_widget_get_height(drawing_area_))});
       SnapshotCanvas(snapshot);
     } catch (...) {
       runtime_->ReportFailure(std::current_exception());
@@ -1974,8 +1970,11 @@ private:
   }
 
   void SnapshotCanvas(GtkSnapshot* snapshot) {
-    const auto paint = [this](GtkSnapshot* target) {
-      renderer_.Snapshot(target, *committed_frame_, platform_views_.get());
+    const Size viewport{static_cast<float>(gtk_widget_get_width(drawing_area_)),
+                        static_cast<float>(gtk_widget_get_height(drawing_area_))};
+    const float scale = static_cast<float>(gtk_widget_get_scale_factor(drawing_area_));
+    const auto paint = [this, viewport, scale](GtkSnapshot* target) {
+      renderer_.Snapshot(target, *committed_frame_, platform_views_.get(), viewport, scale);
     };
     if (!aperture_region_) {
       paint(snapshot);

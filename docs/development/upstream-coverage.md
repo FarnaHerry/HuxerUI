@@ -7,11 +7,8 @@ Its purpose is to stop repeated audits and accidental re-submission of behavior 
 
 - Upstream remote: `upstream` (`https://github.com/HuxerUI/HuxerUI.git`).
 - Fork integration branch: `farna/main`.
-- Last merged upstream commit: `b235b074` (`fix(windows): support DWM corner requests with older SDKs`).
-- Fork merge commits: `d5c66a42` (through `bca06f08`), `1aba61cb` (through `c67c42c2`), `6f730fd6` (through `bf186b86`), and `3fa29a3c` (through `b235b074`).
-- Audited upstream HEAD: `c67c42c2`.
-- Last audit date: 2026-11-15.
-- Audited later: `fcb7b302` (iOS SDK link validation), `bf186b86` (runtime dependency scan), and `b235b074` (DWM corner request) were merged after the audit; they changed the staged-versus-host runtime dependency row and moved the DWM corner row to Covered.
+- Last merged upstream commit: `aece3744` (`feat(rendering): add cross-platform backdrop filters (#206)`).
+- Last audit date: 2026-12-03.
 
 Line numbers and commit SHAs in this document are evidence at the baseline.
 Prefer symbol names and focused diff checks when the baseline moves.
@@ -84,6 +81,7 @@ These items should not be resubmitted because an upstream design change owns the
 | Area | Fork evidence | Upstream direction | Action |
 |---|---|---|---|
 | Layer anchor transfer across structural replacement | `bd8fb056` | Upstream `1b227315` unified `FocusTarget` and presentation anchors through `ViewHandle`; anchor lifetime is owned by that handle instead of per-node mount identity. PR [#163](https://github.com/HuxerUI/HuxerUI/pull/163) was closed unmerged. | Do not resubmit. The fork fix was removed during merge `c2f099c1`; `TestAnchoredPresentationFollowsViewHandleAcrossReplacement` covers popup replacement with the unified handle. |
+| Backdrop and liquid-glass materials | `96a0b988` and follow-up fixes | Upstream `aece3744` (#206) adds cross-platform `Backdrop`, `BackdropFilter`, `BackdropShader`, and `DrawBackdropCommand` across all six backends, with liquid-glass moving to a separate library. | Adopted upstream and removed the fork's superseded `effects.h`, `LiquidGlass`, `GlassGroup`, `BackdropBlur`, `BackdropEffect`, `examples/liquid_glass`, component `backdrop_effect` fields, and fork-only glass renderers and tests on 2026-12-03. |
 
 ## Checked and still fork-only
 
@@ -100,7 +98,6 @@ The list is a re-audit shortcut, not a roadmap or a promise to upstream every it
 | Windows application icon resource and handle lifetime | `bcead3fe`, `446a5a90` | Fork-only |
 | Window ownership and modality relationships | `6b34925e` and follow-up fixes | Fork-only capability |
 | Windowless startup (`AppOptions::create_initial_window`) | `a954965f`, `83617e66` | Fork-only capability |
-| Backdrop and liquid-glass materials | `96a0b988` and follow-up fixes | Fork-only capability; do not prepare an upstream PR. The upstream author will own transparency and Gaussian blur centrally later (2026-11-13). |
 | Desktop touchpad paging | `00caf9a0` | Fork-only capability |
 | Immutable shared HTTP request body | `329d75e2` | Fork-only capability |
 | Unchanged-text measurement memo | `794c038`, `TextMeasurementMemo` | Removed in favor of upstream's platform paragraph cache (`ad28dd34`). Do not reintroduce a second cache layer at the mounted node. |
@@ -113,10 +110,7 @@ Linux resize hit testing deliberately leaves the client interior outside its 6-D
 
 ## Deferred to upstream ownership
 
-The upstream author will manage transparency and Gaussian blur centrally.
-The fork's backdrop and liquid-glass materials remain a fork-only capability for local use, but they are not upstream PR candidates and need no fork assistance (2026-11-13).
-
-Pager release thresholds are another interaction difference kept deliberately: the fork uses 450 logical pixels per second and 25% of the pager extent, while upstream uses 600 and 35%.
+Pager release thresholds are kept deliberately: the fork uses 450 logical pixels per second and 25% of the pager extent, while upstream uses 600 and 35%.
 The upstream author confirmed that configurable tuning will be opened later, so keep the fork constants until that capability lands and do not submit a duplicate PR.
 When the upstream API becomes available, replace the constants with explicit per-Pager configuration and leave upstream defaults in place for applications that do not opt in.
 

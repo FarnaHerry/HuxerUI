@@ -5,7 +5,6 @@ huxerui_add_test_suite(huxerui_web_tests HuxerUIWebTests
 )
 target_sources(huxerui_web_tests PRIVATE
         external_texture.cpp
-        renderer.cpp
         test_entry.cpp
         text_input.cpp
         text_layout.cpp

@@ -124,7 +124,7 @@ Accept with focused validation, unsupported-host, disconnected-handle, and reque
 
 Accept with transparent and opaque controls, soft partial-alpha edges, changing silhouettes without trails, external textures, nested clipping, resize, mixed DPI, and device-loss recovery.
 Include a real desktop behind the native window; an offscreen screenshot of transparent pixels does not establish native transparency.
-Coordinate compositing checks with [FG-01 and FG-02](farna-graphics-todo.md#foundation-and-backend-qualification); desktop backdrop capture remains a separate capability.
+Desktop backdrop capture remains a separate capability outside application-internal `DrawBackdrop`.
 
 ### FD-03: Add utility-window and activation policies
 
@@ -250,7 +250,7 @@ Do not add an audio component or generic media host merely to expose platform ac
 - [ ] Evaluate Linux portals/PipeWire and appropriate Windows/Apple acquisition APIs behind platform modules; distinguish a one-shot screenshot from a continuing stream.
 
 Accept with cancellation before the first frame, resize, display/source removal, revoked grants, hidden preview, format/stride changes, and no late frames after shutdown.
-Desktop screenshots and external-window capture are separate from application-internal DrawBackdrop; coordinate with [FG-17](farna-graphics-todo.md#deferred-capabilities).
+Desktop screenshots and external-window capture are separate from application-internal DrawBackdrop.
 
 ### FD-15: Evaluate desktop-state observation only for concrete consumers
 

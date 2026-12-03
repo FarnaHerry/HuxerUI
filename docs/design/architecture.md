@@ -41,7 +41,6 @@ After removing the last owned window through accepted Close, Runtime follows `qu
 `View` and its copy-on-write declaration contain transient input. Reconciliation maps compatible declarations onto mounted nodes and retained extensions. A RecomposeScope owns its State and Lifecycle identity. Keyed movement preserves that identity where reconciliation is compatible. The mounted tree and its owners supply layout, hit testing, paint, and semantics.
 
 `With()` applies ordered modifiers, `On<EventKey>()` binds typed events, `LayoutValue<Key>()` supplies parent-child metadata, and `Key()` supplies sibling identity. Property modifiers change one declaration in order. Retained modifiers reconcile per-node extensions. Each extension uses the controlled `ViewNode` interface for its owning node. Third-party layouts, gestures, input clients, and visuals use the same mechanisms as built-in components.
-Retained extensions also support `PaintBackdrop()` before the owner's shadow and background and `ViewNode::ResolvedCornerRadii()` for optical materials and decorative fusion without changing layout, hit testing, or semantics; see [Backdrop Effects and Glass](backdrop-effects.md).
 
 Environment values are typed and inherited. A Theme is an Environment boundary, and each scope observes the exact values it reads. Window metrics feed layout constraints, while observable viewport classes invalidate only subscribers when a breakpoint is crossed.
 

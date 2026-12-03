@@ -215,5 +215,5 @@ Android, iOS, and Web retain platform-driven attachments without programmatic to
 
 ## Deferred upstream ownership
 
-The upstream author will manage transparency and Gaussian blur centrally.
-The fork's backdrop and liquid-glass materials (`include/huxerui/effects.h`, [Backdrop effects](../design/backdrop-effects.md), and [Glass](../guide/glass.md)) remain fork-only capability for local use, but they are not prepared for upstream PRs and need no fork assistance (2026-11-13).
+Upstream `aece3744` (`feat(rendering): add cross-platform backdrop filters (#206)`) landed cross-platform `Backdrop`, `BackdropFilter`, `BackdropShader`, and `DrawBackdropCommand` across all six rendering backends, with liquid-glass materials moving to an external library.
+The `aece3744` merge into `farna/main` (2026-12-03) adopted upstream's backdrop pipeline and removed the fork's superseded built-in backdrop/liquid-glass stack (`include/huxerui/effects.h`, `LiquidGlass`, `GlassGroup`, `BackdropBlur`, `BackdropEffect`, `examples/liquid_glass`, component `backdrop_effect` theme fields, and fork-only glass renderers, tests, and docs).

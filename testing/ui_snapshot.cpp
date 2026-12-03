@@ -116,6 +116,13 @@ public:
   SnapshotNode Value(std::string name, Rect v) {
     return Fields(std::move(name), {"x", "y", "width", "height"}, v.x, v.y, v.width, v.height);
   }
+  SnapshotNode Value(std::string name, CornerRadii v) {
+    return Fields(std::move(name), {"top_left", "top_right", "bottom_right", "bottom_left"},
+                  v.top_left, v.top_right, v.bottom_right, v.bottom_left);
+  }
+  SnapshotNode Value(std::string name, EdgeInsets v) {
+    return Fields(std::move(name), {"left", "top", "right", "bottom"}, v.left, v.top, v.right, v.bottom);
+  }
   SnapshotNode Value(std::string name, Color v) {
     return Fields(std::move(name), {"red", "green", "blue", "alpha"}, v.red, v.green, v.blue, v.alpha);
   }
@@ -217,24 +224,6 @@ public:
   SnapshotNode Command(const DrawRectCommand& c) {
     return Fields("rect", {"bounds", "brush", "corner_radius"}, c.rect, c.brush, c.corner_radius);
   }
-  SnapshotNode Command(const DrawBackdropCommand& c) {
-    const auto& effect = c.effect;
-    auto result = Fields("backdrop", {"blur_radius", "refraction", "edge_width", "highlight", "light_direction",
-                                      "saturation", "brightness", "fusion_radius", "blur_quality"},
-                         effect.blur_radius, effect.refraction, effect.edge_width, effect.highlight,
-                         effect.light_direction, effect.saturation, effect.brightness, effect.fusion_radius,
-                         effect.blur_quality);
-    SnapshotNode shapes{"shapes"};
-    shapes.sequence = true;
-    for (const auto& shape : c.shapes) {
-      const auto& radii = shape.corner_radii;
-      shapes.children.push_back(Fields("shape", {"bounds", "top_left", "top_right", "bottom_right", "bottom_left"},
-                                       shape.rect, radii.top_left, radii.top_right, radii.bottom_right,
-                                       radii.bottom_left));
-    }
-    result.children.push_back(std::move(shapes));
-    return result;
-  }
   SnapshotNode Command(const DrawTextCommand& c) {
     return Fields("text", {"bounds", "content", "style", "options", "paragraph_offset"}, c.rect, c.text, c.style,
                   c.options, c.paragraph_offset);
@@ -273,6 +262,22 @@ public:
   SnapshotNode Command(const DrawShadowCommand& c) {
     return Fields("shadow", {"bounds", "color", "offset", "blur_radius", "spread", "corner_radius"}, c.rect, c.color,
                   c.offset, c.blur_radius, c.spread, c.corner_radius);
+  }
+  SnapshotNode Command(const DrawBackdropCommand& c) {
+    const auto& sampling = BackdropAccess::Sampling(c.filter);
+    auto result = Fields("backdrop", {"bounds", "corner_radii", "outsets", "blur_sigma"}, c.rect, c.corner_radii,
+                         sampling.outsets, sampling.blur_sigma);
+    SnapshotNode parameters{"parameters"}, sources{"shader-sources"};
+    parameters.sequence = sources.sequence = true;
+    for (float parameter : BackdropAccess::Parameters(c.filter))
+      parameters.children.push_back(Value("item", parameter));
+    if (const auto* shader = BackdropAccess::Shader(c.filter)) {
+      for (const auto& source : BackdropAccess::Sources(*shader))
+        sources.children.push_back(Fields("source", {"language", "code"}, source.language, source.code));
+    }
+    result.children.push_back(std::move(parameters));
+    result.children.push_back(std::move(sources));
+    return result;
   }
   SnapshotNode Command(const FillPathCommand& c) {
     return Fields("fill-path", {"path", "brush", "brush_bounds", "fill_rule"}, c.path, c.brush, c.brush_bounds,

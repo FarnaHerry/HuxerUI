@@ -22,7 +22,6 @@
 
 #include "huxerui_builtin_resources.h"
 #include "indication_internal.h"
-#include "graphics/effects_internal.h"
 #include "runtime/gesture_internal.h"
 #include "runtime/mounted_node_internal.h"
 #include "resources/resource_internal.h"
@@ -109,9 +108,6 @@ void ValidateComboBoxStyle(const ComboBoxStyle& style) {
     throw std::invalid_argument(
         "HuxerUI ComboBox geometry and shadow must be finite with positive popup height and non-negative extents"
     );
-  }
-  if (style.popup_backdrop_effect) {
-    detail::ValidateBackdropEffect(*style.popup_backdrop_effect);
   }
 }
 
@@ -492,9 +488,6 @@ View ComboBoxPopupContent(detail::ComboBoxSuggestionSource source, ComboBoxStyle
           detail::BuiltInSemantics{std::move(semantics)},
           ComboBoxPopupBehavior{.state = state, .scroll_controller = scroll_controller}
       );
-  if (style.popup_backdrop_effect) {
-    result = std::move(result).With(BackdropFilter{*style.popup_backdrop_effect});
-  }
   return result;
 }
 

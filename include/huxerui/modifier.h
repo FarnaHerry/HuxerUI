@@ -244,12 +244,6 @@ public:
     return false;
   }
 
-  /// Records a background-dependent surface before the node's own shadow, fill, border, and content.
-  virtual void PaintBackdrop(const ViewNode& node, PaintContext& context) const {
-    static_cast<void>(node);
-    static_cast<void>(context);
-  }
-
   /// Records node-local paint commands after the background and before the border, content, and descendants.
   virtual void PaintBehindContent(const ViewNode&, PaintContext&) const {}
 
@@ -695,6 +689,21 @@ struct Padding {
   EdgeInsets insets;
 
   bool operator==(const Padding&) const = default;
+};
+
+/// Filters the existing backdrop inside the View's resolved corner shape, before its background fill and content.
+///
+/// @code
+/// panel.With(Backdrop(BackdropFilter::GaussianBlur(8.0F)), CornerRadius(16.0F));
+/// @endcode
+struct Backdrop {
+  /// Returns the modifier descriptor used by View::With().
+  static const detail::ModifierDescriptor& Descriptor();
+
+  /// Filter applied to pixels already composited behind the View.
+  BackdropFilter filter;
+
+  bool operator==(const Backdrop&) const = default;
 };
 
 /// Paints a solid color, gradient, or other VisualFill behind a View's content.

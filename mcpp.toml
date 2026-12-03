@@ -171,7 +171,7 @@ libraries = ["advapi32", "d2d1", "d3d11", "dwrite", "dwmapi", "dxguid", "dxgi",
 sources = ["platform/android/huxerui/src/main/cpp/*.cpp"]
 
 [target.'cfg(env = "android")'.runtime]
-libraries = ["android", "EGL", "GLESv3", "jnigraphics", "dl", "log"]
+libraries = ["android", "EGL", "GLESv2", "log"]
 
 # The Web. Sources mirror cmake/platform/Web.cmake. Exceptions are a property of
 # the whole module graph on this target, so the framework states the

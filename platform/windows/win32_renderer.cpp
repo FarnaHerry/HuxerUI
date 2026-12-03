@@ -6,6 +6,7 @@
 #include <d2d1effects.h>
 #include <d3d11.h>
 #include <d3d11_1.h>
+#include <d3dcompiler.h>
 #if defined(HUXERUI_WINDOWS_7_COMPAT)
 // Expose the SDK declarations for runtime-loaded DirectComposition.
 #pragma push_macro("NTDDI_VERSION")
@@ -22,6 +23,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <concepts>
@@ -42,10 +44,10 @@
 #include <vector>
 
 #include "graphics/bitmap_internal.h"
+#include "graphics/geometry_internal.h"
+#include "runtime/mounted_node_internal.h"
 #include "graphics/path_internal.h"
 #include "graphics/paint_internal.h"
-#include "graphics/effects_internal.h"
-#include "graphics/geometry_internal.h"
 #include "resources/resource_internal.h"
 #include "graphics/shadow_internal.h"
 #include "text/text_internal.h"
@@ -59,6 +61,331 @@ namespace huxerui::detail {
 namespace {
 
 using Microsoft::WRL::ComPtr;
+
+class D3DBackdrop final {
+public:
+  ~D3DBackdrop() {
+    if (compiler_) FreeLibrary(compiler_);
+  }
+
+  ComPtr<ID2D1Bitmap1> Filter(ID2D1DeviceContext& context, ID3D11Device& device, ID2D1Bitmap1& target,
+                             std::span<const BackdropDraw> batch, float scale, Point& origin) {
+    using D2DFormat = D2D1_PIXEL_FORMAT;
+    ComPtr<IDXGISurface> source_surface;
+    ComPtr<ID3D11Texture2D> source;
+    // Submit pending Direct2D draws before D3D copies the capture texture.
+    if (FAILED(context.Flush()) || FAILED(target.GetSurface(source_surface.GetAddressOf())) ||
+        FAILED(source_surface.As(&source)) || !Prepare(device)) {
+      return {};
+    }
+    D3D11_TEXTURE2D_DESC desc{};
+    source->GetDesc(&desc);
+    UINT left = desc.Width, top = desc.Height, right = 0, bottom = 0;
+    const auto to_pixels = Transform2D{scale, 0, 0, scale, 0, 0};
+    for (const auto& draw : batch) {
+      const Rect bounds = TransformBounds(ComposeTransform(to_pixels, draw.transform),
+                                          BackdropAccess::SampleBounds(*draw.command));
+      const auto pixel = [](double value, UINT limit) {
+        return static_cast<UINT>(std::clamp(value, 0.0, double(limit)));
+      };
+      left = std::min(left, pixel(std::floor(bounds.x) - 1, desc.Width));
+      top = std::min(top, pixel(std::floor(bounds.y) - 1, desc.Height));
+      right = std::max(right, pixel(std::ceil(bounds.x + bounds.width) + 1, desc.Width));
+      bottom = std::max(bottom, pixel(std::ceil(bounds.y + bounds.height) + 1, desc.Height));
+    }
+    if (right <= left || bottom <= top) return {};
+    const UINT width = right - left;
+    const UINT height = bottom - top;
+    if (!PrepareTextures(device, width, height, desc.Format)) return {};
+    const D3D11_BOX copy{left, top, 0, right, bottom, 1};
+    deferred_->CopySubresourceRegion(sharp_.texture.Get(), 0, 0, 0, 0, source.Get(), 0, &copy);
+
+    const auto& filter = batch.front().command->filter;
+    const auto& sampling = BackdropAccess::Sampling(filter);
+    Texture* input = &sharp_;
+    if (sampling.blur_sigma > 0.0F) {
+      if (!blur_) {
+        blur_ = PixelShader(device, R"(
+float4 huxerui_backdrop(HuxerUIBackdropInput data) {
+  const float sigma = max(hui_blur.z, 0.01);
+  const float step_size = max(1.0, 3.0 * sigma / 8.0);
+  float4 color = 0.0;
+  float total = 0.0;
+  [unroll] for(int i = -8; i <= 8; ++i) {
+    float offset = i * step_size;
+    float ratio = offset / sigma;
+    float weight = abs(ratio) <= 3.0 ? exp(-0.5 * ratio * ratio) : 0.0;
+    color += weight * huxerui_sample_backdrop(data, data.position + hui_blur.xy * offset);
+    total += weight;
+  }
+  return color / total;
+}
+)", 0);
+      }
+      if (blur_) {
+        const auto matrix = ComposeTransform(to_pixels, batch.front().transform);
+        const float sigma_x = std::min(sampling.blur_sigma * std::hypot(matrix.m11, matrix.m21), float(width));
+        const float sigma_y = std::min(sampling.blur_sigma * std::hypot(matrix.m12, matrix.m22), float(height));
+        Constants geometry = ForTexture(width, height);
+        geometry.blur = {1, 0, sigma_x, 0};
+        const bool horizontal = Draw(device, *blur_.Get(), sharp_, sharp_, first_blur_, geometry, {}, {});
+        geometry.blur = {0, 1, sigma_y, 0};
+        if (horizontal && Draw(device, *blur_.Get(), first_blur_, first_blur_, second_blur_, geometry, {}, {})) {
+          input = &second_blur_;
+        }
+      }
+    }
+
+    Texture* result = input;
+    if (const auto* shader = BackdropAccess::Shader(filter)) {
+      const auto parameter_count = BackdropAccess::Parameters(filter).size();
+      if (ID3D11PixelShader* program = ProgramFor(device, *shader, parameter_count)) {
+        result = &result_;
+        for (const auto& draw : batch) {
+          const auto& cmd = *draw.command;
+          const auto matrix = ComposeTransform(to_pixels, draw.transform);
+          const auto inverse = InverseTransform(matrix);
+          if (!inverse) continue;
+          const Rect output = TransformBounds(matrix, cmd.rect);
+          const auto limit = [](float value, UINT bound) {
+            return static_cast<LONG>(std::clamp(value, 0.0F, float(bound)));
+          };
+          const D3D11_RECT scissor{
+              limit(std::floor(output.x - left), width),
+              limit(std::floor(output.y - top), height),
+              limit(std::ceil(output.x + output.width - left), width),
+              limit(std::ceil(output.y + output.height - top), height),
+          };
+          if (scissor.left >= scissor.right || scissor.top >= scissor.bottom) continue;
+          Constants data = ForTexture(width, height);
+          const Point offset = matrix.Apply({cmd.rect.x, cmd.rect.y});
+          const auto& radii = cmd.corner_radii;
+          const auto& outsets = BackdropAccess::Sampling(cmd.filter).outsets;
+          data.offset_size = {offset.x - left, offset.y - top, cmd.rect.width, cmd.rect.height};
+          data.forward = {matrix.m11, matrix.m12, matrix.m21, matrix.m22};
+          data.backward = {inverse->m11, inverse->m12, inverse->m21, inverse->m22};
+          data.radii = {radii.top_left, radii.top_right, radii.bottom_right, radii.bottom_left};
+          data.bounds = {-outsets.left, -outsets.top, cmd.rect.width + outsets.right, cmd.rect.height + outsets.bottom};
+          if (!Draw(device, *program, sharp_, *input, result_, data, BackdropAccess::Parameters(cmd.filter), scissor)) {
+            result = input;
+            break;
+          }
+        }
+      }
+    }
+    ComPtr<ID3D11CommandList> commands;
+    if (FAILED(deferred_->FinishCommandList(FALSE, commands.GetAddressOf())) || result == &sharp_) return {};
+    ComPtr<ID3D11DeviceContext> immediate;
+    device.GetImmediateContext(immediate.GetAddressOf());
+    immediate->ExecuteCommandList(commands.Get(), TRUE);
+    ComPtr<IDXGISurface> output;
+    ComPtr<ID2D1Bitmap1> bitmap;
+    if (FAILED(result->texture.As(&output))) return {};
+    const D2D1_BITMAP_PROPERTIES1 properties = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_NONE, D2DFormat{desc.Format, D2D1_ALPHA_MODE_PREMULTIPLIED}, 96, 96);
+    if (FAILED(context.CreateBitmapFromDxgiSurface(output.Get(), &properties, bitmap.GetAddressOf()))) return {};
+    origin = {static_cast<float>(left), static_cast<float>(top)};
+    return bitmap;
+  }
+
+private:
+  struct Texture {
+    ComPtr<ID3D11Texture2D> texture;
+    ComPtr<ID3D11RenderTargetView> render_target;
+    ComPtr<ID3D11ShaderResourceView> shader_view;
+  };
+
+  using Vector = std::array<float, 4>;
+
+  struct Constants {
+    Vector offset_size;
+    Vector capture_size;
+    Vector forward;
+    Vector backward;
+    Vector radii;
+    Vector bounds;
+    Vector blur;
+  };
+
+  static Constants ForTexture(UINT width, UINT height) {
+    return {{0, 0, float(width), float(height)}, {float(width), float(height), 0, 0},
+            {1, 0, 0, 1}, {1, 0, 0, 1}, {}, {0, 0, float(width), float(height)}, {}};
+  }
+
+  ComPtr<ID3DBlob> Compile(std::string_view body, const char* profile) {
+    if (!compiler_) {
+      WCHAR directory[MAX_PATH]{};
+      const UINT length = GetSystemDirectoryW(directory, MAX_PATH);
+      if (!length || length >= MAX_PATH) return {};
+      const std::wstring filename = std::wstring(directory, length) + L"\\d3dcompiler_47.dll";
+      compiler_ = LoadLibraryW(filename.c_str());
+      if (!compiler_) return {};
+    }
+    const auto compile = reinterpret_cast<decltype(&D3DCompile)>(GetProcAddress(compiler_, "D3DCompile"));
+    ComPtr<ID3DBlob> bytes;
+    ComPtr<ID3DBlob> diagnostic;
+    if (compile && FAILED(compile(body.data(), body.size(), nullptr, nullptr, nullptr, "main", profile,
+                                  D3DCOMPILE_ENABLE_STRICTNESS, 0, bytes.GetAddressOf(), diagnostic.GetAddressOf()))) {
+      if (diagnostic) OutputDebugStringA(static_cast<const char*>(diagnostic->GetBufferPointer()));
+      return {};
+    }
+    return bytes;
+  }
+
+  bool Prepare(ID3D11Device& device) {
+    if (deferred_) return true;
+    const auto bytes = Compile(R"(
+float4 main(uint index : SV_VertexID) : SV_POSITION {
+  return float4((index & 1) * 2.0 - 1.0, (index >> 1) * 2.0 - 1.0, 0, 1);
+}
+)", "vs_4_0");
+    D3D11_RASTERIZER_DESC raster{};
+    raster.FillMode = D3D11_FILL_SOLID;
+    raster.CullMode = D3D11_CULL_NONE;
+    raster.ScissorEnable = TRUE;
+    raster.DepthClipEnable = TRUE;
+    D3D11_SAMPLER_DESC sampler{};
+    sampler.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+    sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampler.MaxLOD = D3D11_FLOAT32_MAX;
+    return bytes &&
+        SUCCEEDED(device.CreateVertexShader(bytes->GetBufferPointer(), bytes->GetBufferSize(), nullptr,
+                                            vertex_.ReleaseAndGetAddressOf())) &&
+        SUCCEEDED(device.CreateRasterizerState(&raster, raster_.ReleaseAndGetAddressOf())) &&
+        SUCCEEDED(device.CreateSamplerState(&sampler, sampler_.ReleaseAndGetAddressOf())) &&
+        SUCCEEDED(device.CreateDeferredContext(0, deferred_.GetAddressOf()));
+  }
+
+  bool PrepareTextures(ID3D11Device& device, UINT width, UINT height, DXGI_FORMAT format) {
+    if (width == width_ && height == height_ && format == format_) return true;
+    width_ = height_ = 0;
+    const D3D11_TEXTURE2D_DESC desc{
+        width, height, 1, 1, format, {1, 0}, D3D11_USAGE_DEFAULT,
+        D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0,
+    };
+    for (auto* texture : {&sharp_, &first_blur_, &second_blur_, &result_}) {
+      *texture = {};
+      if (FAILED(device.CreateTexture2D(&desc, nullptr, texture->texture.GetAddressOf())) ||
+          FAILED(device.CreateRenderTargetView(texture->texture.Get(), nullptr,
+                                               texture->render_target.GetAddressOf())) ||
+          FAILED(device.CreateShaderResourceView(texture->texture.Get(), nullptr,
+                                                 texture->shader_view.GetAddressOf()))) {
+        return false;
+      }
+    }
+    width_ = width;
+    height_ = height;
+    format_ = format;
+    return true;
+  }
+
+  ComPtr<ID3D11PixelShader> PixelShader(ID3D11Device& device, std::string_view code, std::size_t count) {
+    std::string source = R"(
+Texture2D hui_sharp : register(t0);
+Texture2D hui_blurred : register(t1);
+SamplerState hui_sampler : register(s0);
+cbuffer Geometry : register(b0) {
+  float4 hui_offset_size, hui_capture_size, hui_forward, hui_backward, hui_radii, hui_bounds, hui_blur;
+};
+struct HuxerUIBackdropInput { float2 position; float2 size; float4 corner_radii; };
+)";
+    source += "cbuffer Parameters : register(b1) { float4 hui_parameters[" +
+        std::to_string(std::max<std::size_t>(1, (count + 3) / 4)) + "]; };\n";
+    source += R"(
+float huxerui_parameter(HuxerUIBackdropInput data, uint index) { return hui_parameters[index / 4][index % 4]; }
+float2 hui_map(float2 position, float4 axes) { return position.x * axes.xy + position.y * axes.zw; }
+float2 hui_uv(float2 position) {
+  const float2 p = clamp(position, hui_bounds.xy, hui_bounds.zw);
+  return (hui_map(p, hui_forward) + hui_offset_size.xy) / hui_capture_size.xy;
+}
+float4 huxerui_sample_backdrop(HuxerUIBackdropInput data, float2 position) {
+  return hui_sharp.Sample(hui_sampler, hui_uv(position));
+}
+float4 huxerui_sample_blurred_backdrop(HuxerUIBackdropInput data, float2 position) {
+  return hui_blurred.Sample(hui_sampler, hui_uv(position));
+}
+)";
+    source.append(code);
+    source += R"(
+float4 main(float4 pixel : SV_POSITION) : SV_TARGET {
+  HuxerUIBackdropInput data;
+  data.position = hui_map(pixel.xy - hui_offset_size.xy, hui_backward);
+  data.size = hui_offset_size.zw;
+  data.corner_radii = hui_radii;
+  return huxerui_backdrop(data);
+}
+)";
+    const auto bytes = Compile(source, "ps_4_0");
+    ComPtr<ID3D11PixelShader> shader;
+    if (bytes) {
+      device.CreatePixelShader(bytes->GetBufferPointer(), bytes->GetBufferSize(), nullptr, shader.GetAddressOf());
+    }
+    return shader;
+  }
+
+  ID3D11PixelShader* ProgramFor(ID3D11Device& device, const BackdropShader& shader, std::size_t count) {
+    for (const auto& [key, program] : programs_) {
+      if (key == shader) return program.Get();
+    }
+    const auto code = BackdropAccess::Source(shader, BackdropShader::Language::Hlsl);
+    auto program = code.empty() || count > 16384 ? ComPtr<ID3D11PixelShader>{} : PixelShader(device, code, count);
+    if (programs_.size() == 32) programs_.erase(programs_.begin());
+    return programs_.emplace_back(shader, std::move(program)).second.Get();
+  }
+
+  bool Draw(ID3D11Device& device, ID3D11PixelShader& program, Texture& sharp, Texture& blurred, Texture& output,
+            const Constants& geometry, std::span<const float> parameters, std::optional<D3D11_RECT> scissor) {
+    const auto buffer = [&](const void* source, UINT size) {
+      const D3D11_BUFFER_DESC desc{size, D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+      const D3D11_SUBRESOURCE_DATA init{source, 0, 0};
+      ComPtr<ID3D11Buffer> result;
+      device.CreateBuffer(&desc, &init, result.GetAddressOf());
+      return result;
+    };
+    const auto uniform = buffer(&geometry, sizeof(geometry));
+    std::vector<float> values(std::max<std::size_t>(4, (parameters.size() + 3) / 4 * 4));
+    std::ranges::copy(parameters, values.begin());
+    const auto arguments = buffer(values.data(), static_cast<UINT>(values.size() * sizeof(float)));
+    if (!uniform || !arguments) return false;
+    ID3D11Buffer* constants[]{uniform.Get(), arguments.Get()};
+    ID3D11RenderTargetView* draw_target = output.render_target.Get();
+    ID3D11ShaderResourceView* images[]{sharp.shader_view.Get(), blurred.shader_view.Get()};
+    const D3D11_VIEWPORT viewport{0, 0, float(width_), float(height_), 0, 1};
+    const auto clip = scissor.value_or(D3D11_RECT{0, 0, static_cast<LONG>(width_), static_cast<LONG>(height_)});
+    deferred_->RSSetState(raster_.Get());
+    deferred_->RSSetViewports(1, &viewport);
+    deferred_->RSSetScissorRects(1, &clip);
+    deferred_->OMSetRenderTargets(1, &draw_target, nullptr);
+    deferred_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    deferred_->VSSetShader(vertex_.Get(), nullptr, 0);
+    deferred_->PSSetShader(&program, nullptr, 0);
+    deferred_->PSSetSamplers(0, 1, sampler_.GetAddressOf());
+    deferred_->PSSetConstantBuffers(0, 2, constants);
+    deferred_->PSSetShaderResources(0, 2, images);
+    deferred_->Draw(4, 0);
+    images[0] = images[1] = nullptr;
+    deferred_->PSSetShaderResources(0, 2, images);
+    deferred_->OMSetRenderTargets(0, nullptr, nullptr);
+    return true;
+  }
+
+  HMODULE compiler_ = nullptr;
+  ComPtr<ID3D11DeviceContext> deferred_;
+  ComPtr<ID3D11VertexShader> vertex_;
+  ComPtr<ID3D11PixelShader> blur_;
+  ComPtr<ID3D11RasterizerState> raster_;
+  ComPtr<ID3D11SamplerState> sampler_;
+  std::vector<std::pair<BackdropShader, ComPtr<ID3D11PixelShader>>> programs_;
+
+  // Separate textures let each pass sample the preceding output while writing its own.
+  Texture sharp_;
+  Texture first_blur_;
+  Texture second_blur_;
+  Texture result_;
+  UINT width_ = 0;
+  UINT height_ = 0;
+  DXGI_FORMAT format_ = DXGI_FORMAT_UNKNOWN;
+};
 
 ComPtr<IWICImagingFactory> CreateWicFactory() {
   ComPtr<IWICImagingFactory> factory;
@@ -384,15 +711,6 @@ void ThrowIfFailed(HRESULT result, const char* message) {
   if (FAILED(result)) {
     throw std::runtime_error(message);
   }
-}
-
-struct BackdropDeviceLost {};
-
-void CheckBackdropResult(HRESULT result, const char* message) {
-  if (result == D2DERR_RECREATE_TARGET || result == DXGI_ERROR_DEVICE_REMOVED || result == DXGI_ERROR_DEVICE_RESET) {
-    throw BackdropDeviceLost{};
-  }
-  ThrowIfFailed(result, message);
 }
 
 D2D1_COLOR_F ToD2DColor(Color color) {
@@ -725,8 +1043,20 @@ struct Win32Renderer::Impl {
     bool uses_layer = false;
     ComPtr<ID2D1Layer> layer;
     ComPtr<ID2D1Geometry> geometry;
-    D2D1_RECT_F rect{};
-    D2D1_MATRIX_3X2_F transform = D2D1::Matrix3x2F::Identity();
+  };
+
+  struct BackdropSlice {
+    std::size_t first;
+    std::size_t count;
+    std::size_t cursor = 0;
+    std::vector<BackdropBatch> batches{};
+    std::size_t batch_index = 0;
+    std::size_t draw_index = 0;
+
+    // The current batch shares a filtered bitmap positioned in device pixels.
+    ComPtr<ID2D1Bitmap1> filtered{};
+    Point origin{};
+    bool capture_attempted = false;
   };
 
   struct ShadowMask {
@@ -742,21 +1072,6 @@ struct Win32Renderer::Impl {
     Path path;
     PathFillRule fill_rule = PathFillRule::NonZero;
     ComPtr<ID2D1PathGeometry> geometry;
-  };
-
-  struct PathShadowMask {
-    Path path;
-    PathFillRule fill_rule = PathFillRule::NonZero;
-    float blur_radius = 0.0F;
-    ComPtr<ID2D1CommandList> commands;
-    ComPtr<ID2D1Geometry> exterior_clip;
-  };
-
-  struct CachedGradient {
-    std::vector<GradientStop> stops;
-    ComPtr<ID2D1GradientStopCollection> collection;
-    ComPtr<ID2D1LinearGradientBrush> linear;
-    ComPtr<ID2D1RadialGradientBrush> radial;
   };
 
   struct CachedImage {
@@ -1639,7 +1954,7 @@ struct Win32Renderer::Impl {
     if (!EnsureDeviceResources()) {
       return false;
     }
-    if (!EnsureDirectComposition()) {
+    if (!transparent_surface_ && !EnsureDirectComposition()) {
       throw std::runtime_error("HuxerUI could not initialize DirectComposition for a Windows window");
     }
     RECT client{};
@@ -1759,7 +2074,6 @@ struct Win32Renderer::Impl {
       device_context_->SetTarget(nullptr);
     }
     scene_target_.Reset();
-    active_target_.Reset();
     swap_chain_target_.Reset();
     layered_readback_.Reset();
     layered_bitmap_.reset();
@@ -1767,8 +2081,6 @@ struct Win32Renderer::Impl {
 
   void DiscardShadowResources() noexcept {
     shadow_masks_.clear();
-    path_shadow_masks_.clear();
-    path_shadow_elements_ = 0;
     shadow_effect_.Reset();
     shadow_brush_.Reset();
     shadow_clip_layer_.Reset();
@@ -1827,15 +2139,11 @@ struct Win32Renderer::Impl {
     paragraphs_ = {};
     clip_stack_.clear();
     transform_stack_.clear();
-    active_target_.Reset();
-    backdrop_live_targets_ = 0;
-    backdrop_target_bytes_ = 0;
     DiscardSizeDependentResources();
+    backdrop_.reset();
     DiscardShadowResources();
     ResetExternalTextureResources();
     path_geometries_.clear();
-    gradients_.clear();
-    gradient_stop_count_ = 0;
     images_.clear();
     image_cache_bytes_ = 0;
     brush_.Reset();
@@ -1894,29 +2202,14 @@ struct Win32Renderer::Impl {
     if (paint_rect.left >= paint_rect.right || paint_rect.top >= paint_rect.bottom) {
       return Win32RenderResult::Skipped;
     }
-
-    RECT client{};
-    GetClientRect(window_, &client);
-    ValidateBackdropScene(frame.scene);
-    backdrop_frame_ = RenderSceneHasBackdropEffects(frame.scene.root);
-    const auto client_width = static_cast<std::size_t>(std::max(0L, client.right - client.left));
-    const auto client_height = static_cast<std::size_t>(std::max(0L, client.bottom - client.top));
-    if (backdrop_frame_ && client_height != 0 &&
-        client_width > maximum_backdrop_capture_pixels / client_height) {
-      throw std::runtime_error("HuxerUI Windows backdrop viewport exceeds its pixel budget");
-    }
     if (!EnsureSizeDependentResources()) {
       return Win32RenderResult::Skipped;
     }
 
-    const D2D1_SIZE_U scene_size = scene_target_->GetPixelSize();
-    backdrop_target_bytes_ = static_cast<std::uint64_t>(scene_size.width) * scene_size.height * 4;
-    backdrop_live_targets_ = 1;
-    if (backdrop_frame_ && scene_size.height != 0 &&
-        scene_size.width > maximum_backdrop_capture_pixels / scene_size.height) {
-      throw std::runtime_error("HuxerUI Windows backdrop frame exceeds its pixel budget");
-    }
-    RECT render_rect = force_full_repaint_ || backdrop_frame_ ? client : paint_rect;
+    RECT client{};
+    GetClientRect(window_, &client);
+    const bool has_backdrop = RenderSceneHasBackdrop(frame.scene.root);
+    RECT render_rect = force_full_repaint_ || has_backdrop ? client : paint_rect;
     const Rect paint_bounds = Win32PixelRectToDips(render_rect, DpiScale());
     const Rect client_bounds = Win32PixelRectToDips(client, DpiScale());
     clip_stack_.clear();
@@ -1926,23 +2219,25 @@ struct Win32Renderer::Impl {
       return Win32RenderResult::Retry;
     }
     device_context_->SetTarget(scene_target_.Get());
-    active_target_ = scene_target_;
     device_context_->BeginDraw();
     HRESULT result = S_OK;
     try {
       device_context_->SetTransform(D2D1::Matrix3x2F::Identity());
-      if (!backdrop_frame_) {
-        device_context_->PushAxisAlignedClip(ToD2DRect(paint_bounds), D2D1_ANTIALIAS_MODE_ALIASED);
-      }
-      if (transparent_surface_) {
-        device_context_->Clear(D2D1::ColorF(0.0F, 0.0F, 0.0F, 0.0F));
+      device_context_->PushAxisAlignedClip(ToD2DRect(paint_bounds), D2D1_ANTIALIAS_MODE_ALIASED);
+      if (transparent_surface_ || transparent_background_) {
+        // Clear damaged pixels even when the old drawing has disappeared from the retained scene.
+        device_context_->Clear(D2D1::ColorF(0.0F, 0.0F));
       } else {
         SetBrushColor(Color::Rgb(247, 248, 250));
         device_context_->FillRectangle(ToD2DRect(client_bounds), brush_.Get());
       }
 
       if (frame.scene.root != nullptr) {
-        RenderSceneNode(*frame.scene.root);
+        if (has_backdrop) {
+          RenderBackdropComposition(*frame.scene.root);
+        } else {
+          RenderSceneNode(*frame.scene.root);
+        }
       }
       while (!transform_stack_.empty()) {
         RenderCommand(PopTransformCommand{});
@@ -1951,19 +2246,11 @@ struct Win32Renderer::Impl {
         PopClip();
       }
       device_context_->SetTransform(D2D1::Matrix3x2F::Identity());
-      if (!backdrop_frame_) {
-        device_context_->PopAxisAlignedClip();
-      }
+      device_context_->PopAxisAlignedClip();
       result = device_context_->EndDraw();
-    } catch (const BackdropDeviceLost&) {
-      static_cast<void>(device_context_->EndDraw());
-      static_cast<void>(ReleaseD3D11Textures());
-      DiscardDeviceResources();
-      return Win32RenderResult::Recreate;
     } catch (...) {
       HUXERUI_DISCARD(device_context_->EndDraw());
       HUXERUI_DISCARD(ReleaseD3D11Textures());
-      DiscardDeviceResources();
       throw;
     }
     const HRESULT release_result = ReleaseD3D11Textures();
@@ -1976,6 +2263,7 @@ struct Win32Renderer::Impl {
 
     if (transparent_surface_) {
       // User32 needs the alpha bitmap for cross-process hit testing; DirectComposition alone supplies no such mask.
+      const D2D1_SIZE_U scene_size = scene_target_->GetPixelSize();
       device_context_->SetTarget(nullptr);
       ThrowIfFailed(layered_readback_->CopyFromBitmap(nullptr, scene_target_.Get(), nullptr),
           "HuxerUI could not copy the Windows transparent frame");
@@ -2031,8 +2319,110 @@ struct Win32Renderer::Impl {
     return Win32RenderResult::Presented;
   }
 
+  template<class Draw>
+  bool DrawBackdropSurface(float opacity, bool background, Draw draw) {
+    const D2D1_SIZE_U size = scene_target_->GetPixelSize();
+    const D3D11_TEXTURE2D_DESC texture_desc{
+        size.width, size.height, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT,
+        D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0,
+    };
+    const auto props = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET,
+        D2D1::PixelFormat(texture_desc.Format, D2D1_ALPHA_MODE_PREMULTIPLIED), dpi_, dpi_);
+    ComPtr<ID3D11Texture2D> texture;
+    ComPtr<IDXGISurface> dxgi;
+    ComPtr<ID2D1DeviceContext> layer;
+    ComPtr<ID2D1Bitmap1> bitmap;
+    if (FAILED(d3d_device_->CreateTexture2D(&texture_desc, nullptr, texture.GetAddressOf())) ||
+        FAILED(texture.As(&dxgi)) ||
+        FAILED(d2d_device_->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, layer.GetAddressOf())) ||
+        FAILED(layer->CreateBitmapFromDxgiSurface(dxgi.Get(), &props, bitmap.GetAddressOf()))) {
+      return false;
+    }
+    layer->SetDpi(dpi_, dpi_);
+    auto saved = std::move(device_context_);
+    auto clip = std::move(clip_stack_);
+    auto transforms = std::move(transform_stack_);
+    auto* previous_target = backdrop_target_;
+    auto* previous_context = saved.Get();
+    D2D1_MATRIX_3X2_F transform;
+    previous_context->GetTransform(&transform);
+    device_context_ = std::move(layer);
+    backdrop_target_ = bitmap.Get();
+    device_context_->SetTarget(bitmap.Get());
+    device_context_->BeginDraw();
+    device_context_->Clear(background ? D2D1::ColorF(247.0F / 255, 248.0F / 255, 250.0F / 255) :
+                                       D2D1::ColorF(0.0F, 0.0F));
+    device_context_->SetTransform(transform);
+    HRESULT result = S_OK;
+    const auto restore = [&] {
+      device_context_ = std::move(saved);
+      clip_stack_ = std::move(clip);
+      transform_stack_ = std::move(transforms);
+      backdrop_target_ = previous_target;
+    };
+    try {
+      draw();
+      while (!clip_stack_.empty()) PopClip();
+      result = device_context_->EndDraw();
+      device_context_->SetTarget(nullptr);
+    } catch (...) {
+      HUXERUI_DISCARD(device_context_->EndDraw());
+      restore();
+      throw;
+    }
+    restore();
+    if (FAILED(result)) return false;
+    device_context_->SetTransform(D2D1::Matrix3x2F::Identity());
+    device_context_->DrawBitmap(bitmap.Get(), nullptr, opacity, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+    device_context_->SetTransform(transform);
+    return true;
+  }
+
+  void RenderBackdropComposition(const RenderNode& node) {
+    const auto composition = BuildRenderComposition({&node});
+    for (const auto& layer : composition.layers) {
+      if (const auto* placement = std::get_if<PlatformViewPlacement>(&layer)) {
+        if (placement->visible) {
+          const auto rect = placement->clip ? placement->world_bounds.Intersection(*placement->clip)
+                                            : placement->world_bounds;
+          ClearPlatformView(rect);
+        }
+        continue;
+      }
+      const auto& slice = std::get<RenderSlice>(layer);
+      BackdropSlice paint{slice.first_command, slice.command_count, 0,
+                          PlanBackdropBatches(node, slice.first_command, slice.command_count, 1.0F / DpiScale())};
+      backdrop_slice_ = &paint;
+      try {
+        if (paint.batches.empty() ||
+            !DrawBackdropSurface(1.0F, !slice.preceding_platform_view && !transparent_background_,
+                                 [&] { RenderSceneNode(node); })) {
+          paint.cursor = 0;
+          paint.batches.clear();
+          RenderSceneNode(node);
+        }
+        backdrop_slice_ = nullptr;
+      } catch (...) {
+        backdrop_slice_ = nullptr;
+        throw;
+      }
+    }
+  }
+
   void RenderSequence(const PaintSequence& sequence) {
     for (const PaintCommand& command : sequence.Commands()) {
+      if (backdrop_slice_ != nullptr) {
+        if (std::holds_alternative<PlacePlatformViewCommand>(command)) continue;
+        const auto index = backdrop_slice_->cursor++;
+        const bool stack_command = std::holds_alternative<PushClipCommand>(command) ||
+            std::holds_alternative<PushPathClipCommand>(command) || std::holds_alternative<PopClipCommand>(command) ||
+            std::holds_alternative<PushTransformCommand>(command) ||
+            std::holds_alternative<PopTransformCommand>(command);
+        if (!stack_command &&
+            (index < backdrop_slice_->first || index - backdrop_slice_->first >= backdrop_slice_->count)) {
+          continue;
+        }
+      }
       std::visit([this, &sequence, &command](const auto& value) {
         if constexpr (std::same_as<std::remove_cvref_t<decltype(value)>, DrawTextCommand>) {
           const auto* prepared = InternalAccess::TextLayoutForPaint(sequence, command);
@@ -2044,55 +2434,17 @@ struct Win32Renderer::Impl {
     }
   }
 
-  void SuspendClips() {
-    for (auto entry = clip_stack_.rbegin(); entry != clip_stack_.rend(); ++entry) {
-      if (entry->uses_layer) {
-        device_context_->PopLayer();
-      } else {
-        device_context_->PopAxisAlignedClip();
-      }
-    }
-  }
-
-  void ResumeClips() {
-    D2D1_MATRIX_3X2_F transform;
-    device_context_->GetTransform(&transform);
-    for (const ClipState& entry : clip_stack_) {
-      device_context_->SetTransform(entry.transform);
-      if (entry.uses_layer) {
-        device_context_->PushLayer(
-            D2D1::LayerParameters(D2D1::InfiniteRect(), entry.geometry.Get()), entry.layer.Get()
-        );
-      } else {
-        device_context_->PushAxisAlignedClip(entry.rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-      }
-    }
-    device_context_->SetTransform(transform);
-  }
-
-  ComPtr<ID2D1Bitmap1> CreateBackdropTarget() {
-    const D2D1_SIZE_U size = scene_target_->GetPixelSize();
-    if (size.height == 0 || size.width == 0 || size.width > maximum_backdrop_capture_pixels / size.height) {
-      throw std::runtime_error("HuxerUI Windows backdrop group exceeds its pixel budget");
-    }
-    if (backdrop_target_bytes_ > maximum_backdrop_group_bytes / (backdrop_live_targets_ + 1)) {
-      throw std::runtime_error("HuxerUI Windows backdrop groups exceed their memory budget");
-    }
-    ComPtr<ID2D1Bitmap1> target;
-    const auto properties = D2D1::BitmapProperties1(
-        D2D1_BITMAP_OPTIONS_TARGET,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), dpi_, dpi_
-    );
-    CheckBackdropResult(device_context_->CreateBitmap(size, nullptr, 0, &properties, target.GetAddressOf()),
-        "HuxerUI could not create a Windows backdrop group target");
-    ++backdrop_live_targets_;
-    return target;
-  }
-
-  void RenderSceneNode(const RenderNode& node) {
+  void RenderSceneNode(const RenderNode& node, bool apply_opacity = true) {
     const float opacity = std::clamp(node.opacity, 0.0F, 1.0F);
     if (!node.visible || opacity <= 0.0F) {
       return;
+    }
+
+    if (apply_opacity && opacity < 1.0F && backdrop_slice_ != nullptr && backdrop_target_ != nullptr &&
+        RenderSceneHasBackdrop(&node)) {
+      const auto before = backdrop_slice_->cursor;
+      if (DrawBackdropSurface(opacity, false, [&] { RenderSceneNode(node, false); })) return;
+      if (backdrop_slice_->cursor != before) return;
     }
 
     Transform2D transform = node.transform;
@@ -2104,19 +2456,7 @@ struct Win32Renderer::Impl {
     }
 
     ComPtr<ID2D1Layer> opacity_layer;
-    ComPtr<ID2D1Bitmap1> parent_target;
-    ComPtr<ID2D1Bitmap1> group_target;
-    std::vector<ClipState> parent_clips;
-    if (opacity < 1.0F && backdrop_frame_) {
-      group_target = CreateBackdropTarget();
-      parent_target = active_target_;
-      SuspendClips();
-      parent_clips = std::move(clip_stack_);
-      clip_stack_.clear();
-      device_context_->SetTarget(group_target.Get());
-      active_target_ = group_target;
-      device_context_->Clear(D2D1::ColorF(0.0F, 0.0F, 0.0F, 0.0F));
-    } else if (opacity < 1.0F) {
+    if (apply_opacity && opacity < 1.0F) {
       ThrowIfFailed(
           device_context_->CreateLayer(nullptr, opacity_layer.GetAddressOf()),
           "HuxerUI could not create a Direct2D opacity layer"
@@ -2156,21 +2496,6 @@ struct Win32Renderer::Impl {
     if (opacity_layer != nullptr) {
       device_context_->PopLayer();
     }
-    if (group_target != nullptr) {
-      SuspendClips();
-      CheckBackdropResult(device_context_->Flush(), "HuxerUI could not finish a Windows backdrop group");
-      device_context_->SetTarget(parent_target.Get());
-      active_target_ = parent_target;
-      clip_stack_ = std::move(parent_clips);
-      ResumeClips();
-      D2D1_MATRIX_3X2_F current;
-      device_context_->GetTransform(&current);
-      device_context_->SetTransform(D2D1::Matrix3x2F::Identity());
-      device_context_->DrawBitmap(group_target.Get(), nullptr, opacity);
-      device_context_->SetTransform(current);
-      CheckBackdropResult(device_context_->Flush(), "HuxerUI could not composite a Windows backdrop group");
-      --backdrop_live_targets_;
-    }
     if (transformed) {
       RenderCommand(PopTransformCommand{});
     }
@@ -2188,140 +2513,6 @@ struct Win32Renderer::Impl {
     if (brush) {
       FillBrushRect(command.rect, command.corner_radius, brush.Get());
     }
-  }
-
-  void RenderCommand(const DrawBackdropCommand& command) {
-    const D2D1_SIZE_U size = active_target_->GetPixelSize();
-    if (size.width == 0 || size.height == 0 || command.shapes.empty()) {
-      return;
-    }
-    D2D1::Matrix3x2F local_to_world;
-    device_context_->GetTransform(&local_to_world);
-    const float dip_to_pixel = DpiScale();
-    const Transform2D local_to_pixel{
-        local_to_world._11 * dip_to_pixel, local_to_world._12 * dip_to_pixel,
-        local_to_world._21 * dip_to_pixel, local_to_world._22 * dip_to_pixel,
-        local_to_world._31 * dip_to_pixel, local_to_world._32 * dip_to_pixel
-    };
-    const auto inverse = InverseTransform(local_to_pixel);
-    if (!inverse) {
-      return;
-    }
-    const Rect sampling = TransformBounds(local_to_pixel, BackdropSamplingBounds(command));
-    if (!std::isfinite(sampling.x) || !std::isfinite(sampling.y) || !std::isfinite(sampling.width) ||
-        !std::isfinite(sampling.height) || !std::isfinite(sampling.x + sampling.width) ||
-        !std::isfinite(sampling.y + sampling.height)) {
-      throw std::invalid_argument("HuxerUI Windows backdrop sampling bounds must remain finite");
-    }
-    const auto lower = [](float value, UINT32 extent) {
-      return static_cast<UINT32>(std::clamp(std::floor(static_cast<double>(value) - 3.0), 0.0,
-          static_cast<double>(extent)));
-    };
-    const auto upper = [](float value, UINT32 extent) {
-      return static_cast<UINT32>(std::clamp(std::ceil(static_cast<double>(value) + 3.0), 0.0,
-          static_cast<double>(extent)));
-    };
-    const D2D1_RECT_U capture_rect{lower(sampling.x, size.width), lower(sampling.y, size.height),
-        upper(sampling.x + sampling.width, size.width), upper(sampling.y + sampling.height, size.height)};
-    const D2D1_SIZE_U capture_size{
-        capture_rect.right - capture_rect.left, capture_rect.bottom - capture_rect.top
-    };
-    if (capture_size.width == 0 || capture_size.height == 0) {
-      return;
-    }
-    if (capture_size.width > maximum_backdrop_capture_pixels / capture_size.height) {
-      throw std::runtime_error("HuxerUI Windows backdrop capture exceeds its pixel budget");
-    }
-    const float pixel_to_dip = 1.0F / DpiScale();
-    const Transform2D pixel_to_local = ComposeTransform(*inverse, TranslationTransform(
-        {static_cast<float>(capture_rect.left), static_cast<float>(capture_rect.top)}));
-    ComPtr<ID2D1Bitmap1> readback;
-    const auto readback_properties = D2D1::BitmapProperties1(
-        D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), dpi_, dpi_
-    );
-    CheckBackdropResult(device_context_->CreateBitmap(capture_size, nullptr, 0, &readback_properties,
-                            readback.GetAddressOf()),
-        "HuxerUI could not allocate Windows backdrop capture");
-    // Submit clipping layers before capturing the prefix. A separate mask preserves clip coverage during replacement.
-    SuspendClips();
-    const HRESULT flush_result = device_context_->Flush();
-    const HRESULT copy_result = SUCCEEDED(flush_result)
-        ? readback->CopyFromBitmap(nullptr, active_target_.Get(), &capture_rect) : flush_result;
-    CheckBackdropResult(copy_result, "HuxerUI could not capture the Windows backdrop prefix");
-    ComPtr<ID2D1Bitmap1> clip_readback;
-    if (!clip_stack_.empty()) {
-      const ComPtr<ID2D1Bitmap1> mask_target = CreateBackdropTarget();
-      device_context_->SetTarget(mask_target.Get());
-      device_context_->Clear(D2D1::ColorF(0.0F, 0.0F, 0.0F, 0.0F));
-      ResumeClips();
-      D2D1_MATRIX_3X2_F current;
-      device_context_->GetTransform(&current);
-      device_context_->SetTransform(D2D1::Matrix3x2F::Identity());
-      SetBrushColor(Color::White());
-      device_context_->FillRectangle(ToD2DRect({0.0F, 0.0F, size.width * pixel_to_dip, size.height * pixel_to_dip}),
-          brush_.Get());
-      device_context_->SetTransform(current);
-      SuspendClips();
-      CheckBackdropResult(device_context_->Flush(), "HuxerUI could not render Windows backdrop clip coverage");
-      CheckBackdropResult(device_context_->CreateBitmap(capture_size, nullptr, 0, &readback_properties,
-                              clip_readback.GetAddressOf()),
-          "HuxerUI could not allocate Windows backdrop clip capture");
-      CheckBackdropResult(clip_readback->CopyFromBitmap(nullptr, mask_target.Get(), &capture_rect),
-          "HuxerUI could not capture Windows backdrop clip coverage");
-      device_context_->SetTarget(active_target_.Get());
-      --backdrop_live_targets_;
-    }
-    D2D1_MAPPED_RECT mapped{};
-    CheckBackdropResult(readback->Map(D2D1_MAP_OPTIONS_READ, &mapped), "HuxerUI could not map the Windows backdrop");
-    BackdropPixels pixels;
-    try {
-      pixels = ApplyBackdropEffect(
-          std::span<const std::uint8_t>(mapped.bits, static_cast<std::size_t>(mapped.pitch) * capture_size.height),
-          capture_size.width, capture_size.height, mapped.pitch, pixel_to_local, command
-      );
-      if (clip_readback != nullptr) {
-        D2D1_MAPPED_RECT mask{};
-        CheckBackdropResult(clip_readback->Map(D2D1_MAP_OPTIONS_READ, &mask),
-            "HuxerUI could not map Windows backdrop clip coverage");
-        for (std::size_t y = 0; y < capture_size.height; ++y) {
-          for (std::size_t x = 0; x < capture_size.width; ++x) {
-            const unsigned coverage = mask.bits[y * mask.pitch + x * 4 + 3];
-            for (std::size_t channel = 0; channel < 4; ++channel) {
-              const unsigned original = mapped.bits[y * mapped.pitch + x * 4 + channel];
-              auto& output = pixels.bgra[y * pixels.stride + x * 4 + channel];
-              output = static_cast<std::uint8_t>((original * (255 - coverage) + output * coverage + 127) / 255);
-            }
-          }
-        }
-        CheckBackdropResult(clip_readback->Unmap(), "HuxerUI could not unmap Windows backdrop clip coverage");
-      }
-    } catch (...) {
-      static_cast<void>(readback->Unmap());
-      throw;
-    }
-    CheckBackdropResult(readback->Unmap(), "HuxerUI could not unmap the Windows backdrop");
-    ComPtr<ID2D1Bitmap1> filtered;
-    const auto properties = D2D1::BitmapProperties1(
-        D2D1_BITMAP_OPTIONS_NONE,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), dpi_, dpi_
-    );
-    CheckBackdropResult(device_context_->CreateBitmap(capture_size, pixels.bgra.data(),
-                            static_cast<UINT32>(pixels.stride),
-                      &properties, filtered.GetAddressOf()),
-        "HuxerUI could not upload the Windows backdrop effect");
-    D2D1_MATRIX_3X2_F current;
-    device_context_->GetTransform(&current);
-    device_context_->SetTransform(D2D1::Matrix3x2F::Identity());
-    const D2D1_POINT_2F origin{capture_rect.left * pixel_to_dip, capture_rect.top * pixel_to_dip};
-    device_context_->PushAxisAlignedClip(
-        D2D1::RectF(origin.x, origin.y, capture_rect.right * pixel_to_dip, capture_rect.bottom * pixel_to_dip),
-        D2D1_ANTIALIAS_MODE_ALIASED);
-    device_context_->DrawImage(filtered.Get(), &origin, nullptr, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-        D2D1_COMPOSITE_MODE_SOURCE_COPY);
-    device_context_->PopAxisAlignedClip();
-    device_context_->SetTransform(current);
-    ResumeClips();
   }
 
   void RenderCommand(const DrawTextCommand& command, const TextLayoutBackend* prepared) {
@@ -2506,72 +2697,38 @@ struct Win32Renderer::Impl {
   }
 
   ComPtr<ID2D1LinearGradientBrush> CreateLinearGradientBrush(Rect rect, const LinearGradient& value) {
-    CachedGradient* cached = GradientFor(value.stops);
-    ComPtr<ID2D1LinearGradientBrush> gradient = cached ? cached->linear : nullptr;
-    if (!gradient) {
-      const auto stops = cached ? cached->collection : CreateGradientStops(value.stops);
-      if (!stops || FAILED(device_context_->CreateLinearGradientBrush(
-                        D2D1::LinearGradientBrushProperties(D2D1::Point2F(value.start.x, value.start.y),
-                                                            D2D1::Point2F(value.end.x, value.end.y)),
-                        stops.Get(), gradient.GetAddressOf()))) {
-        return {};
-      }
-      if (cached) {
-        cached->linear = gradient;
-      }
+    const ComPtr<ID2D1GradientStopCollection> stops = CreateGradientStops(value.stops);
+    if (!stops) {
+      return {};
     }
-    gradient->SetStartPoint(D2D1::Point2F(value.start.x, value.start.y));
-    gradient->SetEndPoint(D2D1::Point2F(value.end.x, value.end.y));
+    ComPtr<ID2D1LinearGradientBrush> gradient;
+    if (FAILED(device_context_->CreateLinearGradientBrush(
+            D2D1::LinearGradientBrushProperties(
+                D2D1::Point2F(value.start.x, value.start.y), D2D1::Point2F(value.end.x, value.end.y)
+            ),
+            stops.Get(),
+            gradient.GetAddressOf()))) {
+      return {};
+    }
     gradient->SetTransform(ToD2DTransform(ResolveGradientTransform(rect, value)));
     return gradient;
   }
 
   ComPtr<ID2D1RadialGradientBrush> CreateRadialGradientBrush(Rect rect, const RadialGradient& value) {
-    CachedGradient* cached = GradientFor(value.stops);
-    ComPtr<ID2D1RadialGradientBrush> gradient = cached ? cached->radial : nullptr;
-    if (!gradient) {
-      const auto stops = cached ? cached->collection : CreateGradientStops(value.stops);
-      if (!stops || FAILED(device_context_->CreateRadialGradientBrush(
-                        D2D1::RadialGradientBrushProperties(D2D1::Point2F(value.center.x, value.center.y),
-                                                            D2D1::Point2F(), value.radius.width, value.radius.width),
-                        stops.Get(), gradient.GetAddressOf()))) {
-        return {};
-      }
-      if (cached) {
-        cached->radial = gradient;
-      }
+    const ComPtr<ID2D1GradientStopCollection> stops = CreateGradientStops(value.stops);
+    if (!stops) {
+      return {};
     }
-    gradient->SetCenter(D2D1::Point2F(value.center.x, value.center.y));
-    gradient->SetRadiusX(value.radius.width);
-    gradient->SetRadiusY(value.radius.width);
+    ComPtr<ID2D1RadialGradientBrush> gradient;
+    if (FAILED(device_context_->CreateRadialGradientBrush(
+            D2D1::RadialGradientBrushProperties(
+                D2D1::Point2F(value.center.x, value.center.y), D2D1::Point2F(), value.radius.width, value.radius.width
+            ),
+            stops.Get(), gradient.GetAddressOf()))) {
+      return {};
+    }
     gradient->SetTransform(ToD2DTransform(ResolveGradientTransform(rect, value)));
     return gradient;
-  }
-
-  CachedGradient* GradientFor(const std::vector<GradientStop>& stops) {
-    const auto existing = std::find_if(gradients_.begin(), gradients_.end(),
-                                       [&](const CachedGradient& entry) { return entry.stops == stops; });
-    if (existing != gradients_.end()) {
-      std::rotate(existing, existing + 1, gradients_.end());
-      return &gradients_.back();
-    }
-    constexpr std::size_t maximum_gradients = 64;
-    constexpr std::size_t maximum_gradient_stops = 4096;
-    if (stops.size() > maximum_gradient_stops) {
-      return nullptr;
-    }
-    auto collection = CreateGradientStops(stops);
-    if (!collection) {
-      return nullptr;
-    }
-    while (!gradients_.empty() &&
-           (gradients_.size() >= maximum_gradients || gradient_stop_count_ + stops.size() > maximum_gradient_stops)) {
-      gradient_stop_count_ -= gradients_.front().stops.size();
-      gradients_.erase(gradients_.begin());
-    }
-    gradients_.push_back({stops, std::move(collection), {}, {}});
-    gradient_stop_count_ += stops.size();
-    return &gradients_.back();
   }
 
   ComPtr<ID2D1Brush> CreateBrush(Rect bounds, const Brush& brush) {
@@ -3141,6 +3298,48 @@ struct Win32Renderer::Impl {
     shadow_effect_->SetInput(0, nullptr);
   }
 
+  void RenderCommand(const DrawBackdropCommand& command) {
+    if (backdrop_slice_ == nullptr || backdrop_target_ == nullptr) return;
+    auto& slice = *backdrop_slice_;
+    if (slice.batch_index >= slice.batches.size()) return;
+    const auto& batch = slice.batches[slice.batch_index];
+    if (batch[slice.draw_index].command_index != slice.cursor - 1) return;
+    // A Direct2D clip layer can hold pending paint. Wait for the first readable draw in this batch.
+    if (!slice.capture_attempted &&
+        !std::ranges::any_of(clip_stack_, [](const ClipState& clip) { return clip.uses_layer; })) {
+      slice.capture_attempted = true;
+      if (!backdrop_) backdrop_ = std::make_unique<D3DBackdrop>();
+      const auto remaining = std::span<const BackdropDraw>{batch}.subspan(slice.draw_index);
+      slice.filtered = backdrop_->Filter(*device_context_.Get(), *d3d_device_.Get(), *backdrop_target_,
+                                         remaining, DpiScale(), slice.origin);
+    }
+    if (slice.filtered) {
+      D2D1_MATRIX_3X2_F previous;
+      device_context_->GetTransform(&previous);
+      const auto mask = PushPathClipCommand{Path::RoundedRect(command.rect, command.corner_radii)};
+      const auto size = slice.filtered->GetSize();
+      const auto scale = DpiScale();
+      const auto x = slice.origin.x / scale;
+      const auto y = slice.origin.y / scale;
+      const auto destination = D2D1::RectF(x, y, x + size.width / scale, y + size.height / scale);
+      const auto blend = device_context_->GetPrimitiveBlend();
+      // Keep COPY active through PopClip so the masked result replaces color and alpha together.
+      device_context_->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+      RenderCommand(mask);
+      device_context_->SetTransform(D2D1::Matrix3x2F::Identity());
+      device_context_->DrawBitmap(slice.filtered.Get(), &destination, 1.0F, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+      device_context_->SetTransform(previous);
+      PopClip();
+      device_context_->SetPrimitiveBlend(blend);
+    }
+    if (++slice.draw_index == batch.size()) {
+      slice.filtered.Reset();
+      slice.capture_attempted = false;
+      slice.draw_index = 0;
+      ++slice.batch_index;
+    }
+  }
+
   void RenderCommand(const FillPathCommand& command) {
     if (command.path.IsEmpty()) {
       return;
@@ -3187,12 +3386,47 @@ struct Win32Renderer::Impl {
       return;
     }
 
-    const PathShadowMask mask = PathShadowMaskFor(command, geometry.Get());
-    if (!mask.commands) {
+    ComPtr<ID2D1CommandList> commands;
+    if (FAILED(shadow_context_->CreateCommandList(commands.GetAddressOf()))) {
+      return;
+    }
+    shadow_context_->SetTarget(commands.Get());
+    shadow_context_->BeginDraw();
+    shadow_context_->SetTransform(D2D1::Matrix3x2F::Identity());
+    shadow_context_->FillGeometry(geometry.Get(), shadow_brush_.Get());
+    const HRESULT draw_result = shadow_context_->EndDraw();
+    shadow_context_->SetTarget(nullptr);
+    if (FAILED(draw_result) || FAILED(commands->Close())) {
       return;
     }
 
-    shadow_effect_->SetInput(0, mask.commands.Get());
+    const Rect bounds = command.path.Bounds();
+    ComPtr<ID2D1RectangleGeometry> outer;
+    ComPtr<ID2D1PathGeometry> exterior;
+    ComPtr<ID2D1GeometrySink> exterior_sink;
+    if (FAILED(d2d_factory_->CreateRectangleGeometry(
+            D2D1::RectF(
+                bounds.x - command.blur_radius,
+                bounds.y - command.blur_radius,
+                bounds.x + bounds.width + command.blur_radius,
+                bounds.y + bounds.height + command.blur_radius
+            ),
+            outer.GetAddressOf()
+        )) ||
+        FAILED(d2d_factory_->CreatePathGeometry(exterior.GetAddressOf())) ||
+        FAILED(exterior->Open(exterior_sink.GetAddressOf())) ||
+        FAILED(outer->CombineWithGeometry(
+            geometry.Get(),
+            D2D1_COMBINE_MODE_EXCLUDE,
+            nullptr,
+            D2D1_DEFAULT_FLATTENING_TOLERANCE,
+            exterior_sink.Get()
+        )) ||
+        FAILED(exterior_sink->Close())) {
+      return;
+    }
+
+    shadow_effect_->SetInput(0, commands.Get());
     if (FAILED(shadow_effect_->SetValue(D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, command.blur_radius / 3.0F)) ||
         FAILED(shadow_effect_->SetValue(
             D2D1_SHADOW_PROP_COLOR,
@@ -3207,7 +3441,7 @@ struct Win32Renderer::Impl {
     device_context_->PushLayer(
         D2D1::LayerParameters1(
             D2D1::InfiniteRect(),
-            mask.exterior_clip.Get(),
+            exterior.Get(),
             D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
             D2D1::Matrix3x2F::Identity(),
             1.0F,
@@ -3220,63 +3454,6 @@ struct Win32Renderer::Impl {
     device_context_->PopLayer();
     device_context_->SetTransform(previous);
     shadow_effect_->SetInput(0, nullptr);
-  }
-
-  PathShadowMask PathShadowMaskFor(const DrawPathShadowCommand& command, ID2D1Geometry* geometry) {
-    const auto existing = std::find_if(path_shadow_masks_.begin(), path_shadow_masks_.end(), [&](const auto& entry) {
-      return entry.fill_rule == command.fill_rule && entry.blur_radius == command.blur_radius &&
-             entry.path == command.path;
-    });
-    if (existing != path_shadow_masks_.end()) {
-      std::rotate(existing, existing + 1, path_shadow_masks_.end());
-      return path_shadow_masks_.back();
-    }
-
-    ComPtr<ID2D1CommandList> commands;
-    if (FAILED(shadow_context_->CreateCommandList(commands.GetAddressOf()))) {
-      return {};
-    }
-    shadow_context_->SetTarget(commands.Get());
-    shadow_context_->BeginDraw();
-    shadow_context_->SetTransform(D2D1::Matrix3x2F::Identity());
-    shadow_context_->FillGeometry(geometry, shadow_brush_.Get());
-    const HRESULT draw_result = shadow_context_->EndDraw();
-    shadow_context_->SetTarget(nullptr);
-    if (FAILED(draw_result) || FAILED(commands->Close())) {
-      return {};
-    }
-
-    const Rect bounds = command.path.Bounds();
-    ComPtr<ID2D1RectangleGeometry> outer;
-    ComPtr<ID2D1PathGeometry> exterior;
-    ComPtr<ID2D1GeometrySink> exterior_sink;
-    if (FAILED(d2d_factory_->CreateRectangleGeometry(
-            D2D1::RectF(bounds.x - command.blur_radius, bounds.y - command.blur_radius,
-                        bounds.x + bounds.width + command.blur_radius, bounds.y + bounds.height + command.blur_radius),
-            outer.GetAddressOf())) ||
-        FAILED(d2d_factory_->CreatePathGeometry(exterior.GetAddressOf())) ||
-        FAILED(exterior->Open(exterior_sink.GetAddressOf())) ||
-        FAILED(outer->CombineWithGeometry(geometry, D2D1_COMBINE_MODE_EXCLUDE, nullptr,
-                                          D2D1_DEFAULT_FLATTENING_TOLERANCE, exterior_sink.Get())) ||
-        FAILED(exterior_sink->Close())) {
-      return {};
-    }
-
-    // Color and offset are applied during replay; changing either can reuse the same immutable mask.
-    PathShadowMask mask{command.path, command.fill_rule, command.blur_radius, commands, exterior};
-    constexpr std::size_t maximum_path_shadow_masks = 32;
-    constexpr std::size_t maximum_path_shadow_elements = 32768;
-    const std::size_t elements = InternalAccess::Elements(command.path).size();
-    if (elements <= maximum_path_shadow_elements) {
-      while (!path_shadow_masks_.empty() && (path_shadow_masks_.size() >= maximum_path_shadow_masks ||
-                                             path_shadow_elements_ + elements > maximum_path_shadow_elements)) {
-        path_shadow_elements_ -= InternalAccess::Elements(path_shadow_masks_.front().path).size();
-        path_shadow_masks_.erase(path_shadow_masks_.begin());
-      }
-      path_shadow_masks_.push_back(mask);
-      path_shadow_elements_ += elements;
-    }
-    return mask;
   }
 
   ShadowMask* ShadowMaskFor(const ResolvedShadow& shadow, float blur_radius) {
@@ -3373,12 +3550,9 @@ struct Win32Renderer::Impl {
   }
 
   void RenderCommand(const PushClipCommand& command) {
-    ClipState state;
-    state.rect = ToD2DRect(command.rect);
-    device_context_->GetTransform(&state.transform);
     if (command.corner_radius <= 0.0F) {
       device_context_->PushAxisAlignedClip(ToD2DRect(command.rect), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-      clip_stack_.push_back(std::move(state));
+      clip_stack_.push_back({});
       return;
     }
 
@@ -3390,17 +3564,18 @@ struct Win32Renderer::Impl {
             geometry.GetAddressOf()
         ))) {
       device_context_->PushAxisAlignedClip(ToD2DRect(command.rect), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-      clip_stack_.push_back(std::move(state));
+      clip_stack_.push_back({});
       return;
     }
     ComPtr<ID2D1Layer> layer;
     if (FAILED(device_context_->CreateLayer(nullptr, layer.GetAddressOf()))) {
       device_context_->PushAxisAlignedClip(ToD2DRect(command.rect), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-      clip_stack_.push_back(std::move(state));
+      clip_stack_.push_back({});
       return;
     }
 
     device_context_->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), geometry.Get()), layer.Get());
+    ClipState state;
     state.uses_layer = true;
     state.layer = std::move(layer);
     state.geometry = std::move(geometry);
@@ -3408,16 +3583,15 @@ struct Win32Renderer::Impl {
   }
 
   void RenderCommand(const PushPathClipCommand& command) {
-    ClipState state;
-    device_context_->GetTransform(&state.transform);
     ComPtr<ID2D1PathGeometry> geometry = PathGeometryFor(command.path, command.fill_rule);
     ComPtr<ID2D1Layer> layer;
     if (!geometry || FAILED(device_context_->CreateLayer(nullptr, layer.GetAddressOf()))) {
       device_context_->PushAxisAlignedClip(D2D1::RectF(0.0F, 0.0F, 0.0F, 0.0F), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-      clip_stack_.push_back(std::move(state));
+      clip_stack_.push_back({});
       return;
     }
     device_context_->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), geometry.Get()), layer.Get());
+    ClipState state;
     state.uses_layer = true;
     state.layer = std::move(layer);
     state.geometry = std::move(geometry);
@@ -3452,6 +3626,10 @@ struct Win32Renderer::Impl {
   }
 
   void RenderCommand(const PlacePlatformViewCommand& command) {
+    ClearPlatformView(command.Bounds());
+  }
+
+  void ClearPlatformView(Rect rect) {
     if (!platform_composition_) {
       throw std::logic_error("HuxerUI Windows PlatformView requires DirectComposition");
     }
@@ -3460,7 +3638,7 @@ struct Win32Renderer::Impl {
     device_context_->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
     device_context_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
     brush_->SetColor(D2D1::ColorF(0.0F, 0.0F));
-    device_context_->FillRectangle(ToD2DRect(command.Bounds()), brush_.Get());
+    device_context_->FillRectangle(ToD2DRect(rect), brush_.Get());
     device_context_->SetAntialiasMode(previous_antialias);
     device_context_->SetPrimitiveBlend(previous);
   }
@@ -3477,17 +3655,18 @@ struct Win32Renderer::Impl {
     clip_stack_.pop_back();
   }
 
+  // The filter cache follows the graphics device. The slice and target are borrowed during replay.
+  std::unique_ptr<D3DBackdrop> backdrop_;
+  BackdropSlice* backdrop_slice_ = nullptr;
+  ID2D1Bitmap1* backdrop_target_ = nullptr;
+
   HWND window_ = nullptr;
   float dpi_ = kDipsPerInch;
   bool force_full_repaint_ = true;
   bool supports_dirty_present_ = false;
-  bool platform_composition_ = false;
+  bool transparent_background_ = false;
   bool transparent_surface_ = false;
-  ComPtr<ID2D1Bitmap1> layered_readback_;
-  std::unique_ptr<LayeredBitmap> layered_bitmap_;
-  bool backdrop_frame_ = false;
-  std::size_t backdrop_live_targets_ = 0;
-  std::uint64_t backdrop_target_bytes_ = 0;
+  bool platform_composition_ = false;
   ComPtr<ID2D1Factory1> d2d_factory_;
   ComPtr<IDWriteFactory> write_factory_;
   std::unordered_map<std::uint64_t, std::shared_ptr<Win32FontCollection>> custom_fonts_;
@@ -3502,16 +3681,13 @@ struct Win32Renderer::Impl {
   ComPtr<IDCompositionVisual> composition_visual_;
   ComPtr<ID2D1Bitmap1> swap_chain_target_;
   ComPtr<ID2D1Bitmap1> scene_target_;
-  ComPtr<ID2D1Bitmap1> active_target_;
+  ComPtr<ID2D1Bitmap1> layered_readback_;
+  std::unique_ptr<LayeredBitmap> layered_bitmap_;
   ComPtr<ID2D1SolidColorBrush> brush_;
   ComPtr<ID2D1SolidColorBrush> shadow_brush_;
   ComPtr<ID2D1Effect> shadow_effect_;
   ComPtr<ID2D1Layer> shadow_clip_layer_;
   std::vector<ShadowMask> shadow_masks_;
-  std::vector<PathShadowMask> path_shadow_masks_;
-  std::size_t path_shadow_elements_ = 0;
-  std::vector<CachedGradient> gradients_;
-  std::size_t gradient_stop_count_ = 0;
   std::vector<CachedPathGeometry> path_geometries_;
   std::vector<CachedImage> images_;
   std::size_t image_cache_bytes_ = 0;
@@ -3557,10 +3733,10 @@ std::vector<std::uint32_t> Win32Renderer::ReadPixels() {
   return pixels;
 }
 
-void Win32Renderer::Initialize(bool transparent) {
+void Win32Renderer::Initialize(bool transparent_background) {
   impl_->InitializeFactories();
-  impl_->transparent_surface_ = transparent;
-  impl_->platform_composition_ = transparent;
+  impl_->transparent_background_ = transparent_background;
+  impl_->platform_composition_ = transparent_background;
 }
 
 void Win32Renderer::SetTransparentSurface(bool transparent) {
@@ -3573,8 +3749,9 @@ void Win32Renderer::Discard() noexcept {
   impl_->DiscardDeviceResources();
   impl_->pixel_textures_.clear();
   impl_->d3d11_textures_.clear();
-  impl_->platform_composition_ = false;
+  impl_->transparent_background_ = false;
   impl_->transparent_surface_ = false;
+  impl_->platform_composition_ = false;
   impl_->paragraph_locale_.clear();
   impl_->text_runs_.clear();
   impl_->font_metrics_.clear();
@@ -3614,8 +3791,6 @@ void Win32Renderer::DpiChanged(HWND window, float dpi) {
   if (impl_->shadow_context_) {
     impl_->shadow_context_->SetDpi(dpi, dpi);
     impl_->shadow_masks_.clear();
-    impl_->path_shadow_masks_.clear();
-    impl_->path_shadow_elements_ = 0;
   }
   impl_->DiscardSizeDependentResources();
   impl_->force_full_repaint_ = true;

@@ -10,10 +10,12 @@
 #include <pango/pangofc-fontmap.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -22,22 +24,23 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
 
+#include <epoxy/gl.h>
+
 #include "graphics/bitmap_internal.h"
 #include "graphics/external_texture_internal.h"
-#include "graphics/backdrop_plane_internal.h"
-#include "graphics/effects_internal.h"
-#include "graphics/geometry_internal.h"
 #include "linux_external_texture_internal.h"
-#include "linux_gl_effects_internal.h"
 #include "linux_platform_view.h"
+#include "graphics/geometry_internal.h"
 #include "graphics/path_internal.h"
 #include "graphics/paint_internal.h"
+#include "runtime/mounted_node_internal.h"
 #include "resources/resource_internal.h"
 #include "graphics/shadow_internal.h"
 #include "text/text_internal.h"
@@ -863,6 +866,416 @@ Task<Bytes> EncodeBitmap(Bitmap bitmap, ImageEncodeOptions options) {
   }, std::move(bitmap), options);
 }
 
+namespace {
+
+class LinuxBackdrop {
+public:
+  LinuxBackdrop() = default;
+
+  LinuxBackdrop(const LinuxBackdrop&) = delete;
+  LinuxBackdrop& operator=(const LinuxBackdrop&) = delete;
+
+  ~LinuxBackdrop() {
+    if (context_ == nullptr) return;
+    auto* previous = gdk_gl_context_get_current();
+    gdk_gl_context_make_current(context_);
+    for (const auto& program : programs_) glDeleteProgram(program.name);
+    glDeleteProgram(blur_program_);
+    glDeleteFramebuffers(1, &framebuffer_);
+    glDeleteTextures(3, textures_.data());
+    glDeleteBuffers(1, &vertices_);
+    glDeleteVertexArrays(1, &vertex_array_);
+    glDeleteTextures(1, &input_);
+    if (previous != nullptr && previous != context_) {
+      gdk_gl_context_make_current(previous);
+    } else {
+      gdk_gl_context_clear_current();
+    }
+    g_object_unref(context_);
+  }
+
+  cairo_surface_t* Filter(cairo_surface_t* surface, Transform2D to_pixels, const BackdropBatch& batch, Point& origin) {
+    if (cairo_surface_get_type(surface) != CAIRO_SURFACE_TYPE_IMAGE) return nullptr;
+    struct CurrentContext {
+      GdkGLContext* previous = gdk_gl_context_get_current();
+      ~CurrentContext() {
+        if (previous) gdk_gl_context_make_current(previous);
+        else gdk_gl_context_clear_current();
+      }
+    } restore;
+    if (!Prepare()) return nullptr;
+
+    double offset_x = 0;
+    double offset_y = 0;
+    cairo_surface_get_device_offset(surface, &offset_x, &offset_y);
+    to_pixels.translate_x += static_cast<float>(offset_x);
+    to_pixels.translate_y += static_cast<float>(offset_y);
+    const int width = cairo_image_surface_get_width(surface);
+    const int height = cairo_image_surface_get_height(surface);
+    int left = width, top = height, right = 0, bottom = 0;
+    for (const auto& draw : batch) {
+      const auto transform = ComposeTransform(to_pixels, draw.transform);
+      const Rect read = TransformBounds(transform, BackdropAccess::SampleBounds(*draw.command));
+      const auto pixel = [](double value, int limit) {
+        return static_cast<int>(std::clamp(value, 0.0, double(limit)));
+      };
+      left = std::min(left, pixel(std::floor(read.x) - 1, width));
+      top = std::min(top, pixel(std::floor(read.y) - 1, height));
+      right = std::max(right, pixel(std::ceil(read.x + read.width) + 1, width));
+      bottom = std::max(bottom, pixel(std::ceil(read.y + read.height) + 1, height));
+    }
+    if (right <= left || bottom <= top) return nullptr;
+    const int capture_width = right - left, capture_height = bottom - top;
+    const Point capture{static_cast<float>(left), static_cast<float>(top)};
+    pixels_.resize(std::size_t(capture_width) * capture_height * 4);
+    cairo_surface_flush(surface);
+    const int stride = cairo_image_surface_get_stride(surface);
+    const auto* data = cairo_image_surface_get_data(surface);
+    for (int y = 0; y < capture_height; ++y) {
+      const auto* input = reinterpret_cast<const std::uint32_t*>(data + (top + y) * stride) + left;
+      auto* rgba = pixels_.data() + std::size_t(y) * capture_width * 4;
+      for (int x = 0; x < capture_width; ++x) {
+        auto value = input[x];
+        rgba[4 * x] = value >> 16;
+        rgba[4 * x + 1] = value >> 8;
+        rgba[4 * x + 2] = value;
+        rgba[4 * x + 3] = value >> 24;
+      }
+    }
+    if (!Upload(input_, capture_width, capture_height, pixels_.data())) return nullptr;
+    const GLuint output = FilterTexture(input_, capture_width, capture_height, capture, to_pixels, batch);
+    if (!output || output == input_ || !Read(output, capture_width, capture_height, pixels_.data())) {
+      return nullptr;
+    }
+    CairoSurfaceHandle result{cairo_image_surface_create(CAIRO_FORMAT_ARGB32, capture_width, capture_height)};
+    if (cairo_surface_status(result.surface) != CAIRO_STATUS_SUCCESS) return nullptr;
+    const int result_stride = cairo_image_surface_get_stride(result.surface);
+    auto* output_data = cairo_image_surface_get_data(result.surface);
+    for (int y = 0; y < capture_height; ++y) {
+      const auto* rgba = pixels_.data() + std::size_t(y) * capture_width * 4;
+      auto* row = reinterpret_cast<std::uint32_t*>(output_data + y * result_stride);
+      for (int x = 0; x < capture_width; ++x) {
+        row[x] = (std::uint32_t(rgba[4 * x + 3]) << 24) | (std::uint32_t(rgba[4 * x]) << 16) |
+                 (std::uint32_t(rgba[4 * x + 1]) << 8) | rgba[4 * x + 2];
+      }
+    }
+    cairo_surface_mark_dirty(result.surface);
+    origin = {static_cast<float>(left - offset_x), static_cast<float>(top - offset_y)};
+    return cairo_surface_reference(result.surface);
+  }
+
+private:
+  struct Program {
+    BackdropShader shader;
+    GLuint name;
+  };
+
+  bool Prepare() {
+    if (context_) {
+      gdk_gl_context_make_current(context_);
+      return true;
+    }
+    if (failed_) return false;
+    GdkDisplay* display = gdk_display_get_default();
+    if (display == nullptr) return false;
+    GError* error = nullptr;
+    context_ = gdk_display_create_gl_context(display, &error);
+    if (context_) {
+      gdk_gl_context_set_allowed_apis(context_, GDK_GL_API_GL);
+      gdk_gl_context_set_required_version(context_, 3, 2);
+    }
+    if (!context_ || !gdk_gl_context_realize(context_, &error)) {
+      if (context_) g_clear_object(&context_);
+      if (error) {
+        g_warning("HuxerUI could not initialize the Linux backdrop context: %s", error->message);
+        g_error_free(error);
+      }
+      failed_ = true;
+      return false;
+    }
+    gdk_gl_context_make_current(context_);
+    glGenVertexArrays(1, &vertex_array_);
+    glBindVertexArray(vertex_array_);
+    glGenTextures(1, &input_);
+    return true;
+  }
+
+  // Row zero contains the top of the premultiplied sRGB capture.
+  GLuint FilterTexture(GLuint source, int width, int height, Point capture_origin, Transform2D to_pixels,
+                       const BackdropBatch& batch) {
+    if (width <= 0 || height <= 0 || batch.empty() || !PrepareTextures(width, height)) return 0;
+    const auto& filter = batch.front().command->filter;
+    const auto& sampling = BackdropAccess::Sampling(filter);
+    GLuint blurred = source;
+    if (sampling.blur_sigma > 0.0F) {
+      if (!blur_program_) blur_program_ = Compile(BlurShader(), 0);
+      const auto scale = [](float x, float y) { return std::hypot(x, y); };
+      const auto transform = ComposeTransform(to_pixels, batch.front().transform);
+      const float sigma_x = std::min(sampling.blur_sigma * scale(transform.m11, transform.m21),
+                                    static_cast<float>(width));
+      const float sigma_y = std::min(sampling.blur_sigma * scale(transform.m12, transform.m22),
+                                    static_cast<float>(height));
+      if (blur_program_ && DrawBlur(source, textures_[0], width, height, 1.0F, 0.0F, sigma_x) &&
+          DrawBlur(textures_[0], textures_[1], width, height, 0.0F, 1.0F, sigma_y)) {
+        blurred = textures_[1];
+      }
+    }
+
+    const auto* shader = BackdropAccess::Shader(filter);
+    if (shader == nullptr) return blurred;
+    const GLuint program = ProgramFor(*shader, BackdropAccess::Parameters(filter).size());
+    if (!program || !Target(textures_[2], width, height)) return blurred;
+    Use(program);
+    Bind(program, "hui_sharp", source, 0);
+    Bind(program, "hui_blurred", blurred, 1);
+    glUniform2f(glGetUniformLocation(program, "hui_capture_size"), width, height);
+
+    glEnable(GL_SCISSOR_TEST);
+    for (const auto& draw : batch) {
+      const Transform2D matrix = ComposeTransform(to_pixels, draw.transform);
+      const auto inverse = InverseTransform(matrix);
+      if (!inverse.has_value()) continue;
+      const auto& command = *draw.command;
+      const Rect output = TransformBounds(matrix, command.rect);
+      const auto pixel = [](float value, int limit) { return static_cast<int>(std::clamp(value, 0.0F, float(limit))); };
+      const int left = pixel(std::floor(output.x - capture_origin.x), width);
+      const int top = pixel(std::floor(output.y - capture_origin.y), height);
+      const int right = pixel(std::ceil(output.x + output.width - capture_origin.x), width);
+      const int bottom = pixel(std::ceil(output.y + output.height - capture_origin.y), height);
+      if (left >= right || top >= bottom) continue;
+      glScissor(left, top, right - left, bottom - top);
+
+      const auto origin = matrix.Apply({command.rect.x, command.rect.y});
+      const auto& radii = command.corner_radii;
+      const auto& outsets = BackdropAccess::Sampling(command.filter).outsets;
+      glUniform2f(glGetUniformLocation(program, "hui_origin"),
+                  origin.x - capture_origin.x, origin.y - capture_origin.y);
+      glUniform2f(glGetUniformLocation(program, "hui_size"), command.rect.width, command.rect.height);
+      glUniform4f(glGetUniformLocation(program, "hui_radii"), radii.top_left, radii.top_right, radii.bottom_right,
+                  radii.bottom_left);
+      glUniform4f(glGetUniformLocation(program, "hui_bounds"), -outsets.left, -outsets.top,
+                  command.rect.width + outsets.right, command.rect.height + outsets.bottom);
+      const float forward[]{matrix.m11, matrix.m12, matrix.m21, matrix.m22};
+      const float backward[]{inverse->m11, inverse->m12, inverse->m21, inverse->m22};
+      glUniformMatrix2fv(glGetUniformLocation(program, "hui_forward"), 1, GL_FALSE, forward);
+      glUniformMatrix2fv(glGetUniformLocation(program, "hui_backward"), 1, GL_FALSE, backward);
+      const auto parameters = BackdropAccess::Parameters(command.filter);
+      if (!parameters.empty()) {
+        glUniform1fv(glGetUniformLocation(program, "hui_parameters[0]"), parameters.size(), parameters.data());
+      }
+      glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    }
+    glDisable(GL_SCISSOR_TEST);
+    return glGetError() == GL_NO_ERROR ? textures_[2] : blurred;
+  }
+
+  bool Read(GLuint texture, int width, int height, void* rgba) {
+    if (!Target(texture, width, height)) return false;
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    return glGetError() == GL_NO_ERROR;
+  }
+
+  static bool Upload(GLuint texture, int width, int height, const void* rgba) {
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    return glGetError() == GL_NO_ERROR;
+  }
+
+  GLuint ProgramFor(const BackdropShader& shader, std::size_t parameter_count) {
+    for (const auto& item : programs_) {
+      if (item.shader == shader) return item.name;
+    }
+    const auto source = BackdropAccess::Source(shader, BackdropShader::Language::Glsl);
+    const GLuint name = source.empty() ? 0 : Compile(source, parameter_count);
+    if (programs_.size() == 32) {
+      glDeleteProgram(programs_.front().name);
+      programs_.erase(programs_.begin());
+    }
+    programs_.push_back({shader, name});
+    return name;
+  }
+
+  bool PrepareTextures(int width, int height) {
+    if (!framebuffer_) {
+      glGenFramebuffers(1, &framebuffer_);
+      glGenTextures(textures_.size(), textures_.data());
+      glGenBuffers(1, &vertices_);
+      glBindBuffer(GL_ARRAY_BUFFER, vertices_);
+      const float strip[]{-1, -1, 1, -1, -1, 1, 1, 1};
+      glBufferData(GL_ARRAY_BUFFER, sizeof(strip), strip, GL_STATIC_DRAW);
+    }
+    if (width != width_ || height != height_) {
+      width_ = height_ = 0;
+      for (GLuint texture : textures_) {
+        if (!Upload(texture, width, height, nullptr)) return false;
+      }
+      width_ = width;
+      height_ = height;
+    }
+    return true;
+  }
+
+  bool Target(GLuint texture, int width, int height) const {
+    glBindFramebuffer(GL_FRAMEBUFFER, framebuffer_);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+    glViewport(0, 0, width, height);
+    return glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+  }
+
+  void Use(GLuint program) const {
+    glDisable(GL_BLEND);
+    glDisable(GL_DITHER);
+    glUseProgram(program);
+    glBindBuffer(GL_ARRAY_BUFFER, vertices_);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+  }
+
+  static void Bind(GLuint program, const char* name, GLuint texture, GLint unit) {
+    glActiveTexture(GL_TEXTURE0 + unit);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glUniform1i(glGetUniformLocation(program, name), unit);
+  }
+
+  void DrawTexture(GLuint program, GLuint source, int width, int height) const {
+    Use(program);
+    Bind(program, "hui_sharp", source, 0);
+    glUniform2f(glGetUniformLocation(program, "hui_capture_size"), width, height);
+    glUniform2f(glGetUniformLocation(program, "hui_size"), width, height);
+    glUniform4f(glGetUniformLocation(program, "hui_bounds"), 0, 0, width, height);
+    constexpr float identity[]{1, 0, 0, 1};
+    glUniformMatrix2fv(glGetUniformLocation(program, "hui_forward"), 1, GL_FALSE, identity);
+    glUniformMatrix2fv(glGetUniformLocation(program, "hui_backward"), 1, GL_FALSE, identity);
+    glUniform2f(glGetUniformLocation(program, "hui_origin"), 0, 0);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+  }
+
+  bool DrawBlur(GLuint source, GLuint target, int width, int height, float x, float y, float sigma) {
+    if (!Target(target, width, height)) return false;
+    glUseProgram(blur_program_);
+    glUniform2f(glGetUniformLocation(blur_program_, "hui_axis"), x, y);
+    glUniform1f(glGetUniformLocation(blur_program_, "hui_sigma"), sigma);
+    DrawTexture(blur_program_, source, width, height);
+    return glGetError() == GL_NO_ERROR;
+  }
+
+  static std::string_view BlurShader() {
+    return R"(
+uniform vec2 hui_axis;
+uniform float hui_sigma;
+
+vec4 huxerui_backdrop(HuxerUIBackdropInput data) {
+  float sigma = max(hui_sigma, 0.01);
+  float step_size = max(1.0, 3.0 * sigma / 8.0);
+  vec4 color = vec4(0.0);
+  float total = 0.0;
+  for (int i = -8; i <= 8; ++i) {
+    float offset = float(i) * step_size;
+    float ratio = offset / sigma;
+    float weight = abs(ratio) <= 3.0 ? exp(-0.5 * ratio * ratio) : 0.0;
+    color += weight * huxerui_sample_backdrop(data, data.position + hui_axis * offset);
+    total += weight;
+  }
+  return color / total;
+}
+)";
+  }
+
+  static GLuint Compile(std::string_view body, std::size_t parameter_count) {
+    const std::string vertex = "#version 150\n"
+        "in vec2 point; void main() { gl_Position = vec4(point, 0., 1.); }";
+    std::string fragment = R"(#version 150
+out vec4 hui_result;
+struct HuxerUIBackdropInput { vec2 position; vec2 size; vec4 corner_radii; };
+uniform sampler2D hui_sharp, hui_blurred;
+uniform vec2 hui_capture_size, hui_origin, hui_size;
+uniform vec4 hui_radii, hui_bounds;
+uniform mat2 hui_forward, hui_backward;
+)";
+    fragment += "uniform float hui_parameters[" + std::to_string(std::max<std::size_t>(1, parameter_count)) + "];\n";
+    fragment += "#define huxerui_parameter(data, index) hui_parameters[index]\n";
+    fragment += R"(
+vec2 hui_uv(vec2 position) {
+  vec2 point = clamp(position, hui_bounds.xy, hui_bounds.zw);
+  return (hui_forward * point + hui_origin) / hui_capture_size;
+}
+vec4 huxerui_sample_backdrop(HuxerUIBackdropInput data, vec2 position) {
+  return texture(hui_sharp, hui_uv(position));
+}
+vec4 huxerui_sample_blurred_backdrop(HuxerUIBackdropInput data, vec2 position) {
+  return texture(hui_blurred, hui_uv(position));
+}
+)";
+    fragment.append(body);
+    fragment += R"(
+void main() {
+  vec2 position = hui_backward * (gl_FragCoord.xy - hui_origin);
+  HuxerUIBackdropInput data = HuxerUIBackdropInput(position, hui_size, hui_radii);
+  hui_result = huxerui_backdrop(data);
+}
+)";
+    auto compile_stage = [](GLenum kind, const std::string& source) {
+      GLuint shader = glCreateShader(kind);
+      const char* ptr = source.c_str();
+      glShaderSource(shader, 1, &ptr, nullptr);
+      glCompileShader(shader);
+      GLint compiled = 0;
+      glGetShaderiv(shader, GL_COMPILE_STATUS, &compiled);
+      if (compiled == GL_TRUE) return shader;
+      char error[1024]{};
+      glGetShaderInfoLog(shader, sizeof(error), nullptr, error);
+      std::fprintf(stderr, "HuxerUI could not compile a GL backdrop shader: %s\n", error);
+      glDeleteShader(shader);
+      return GLuint{0};
+    };
+    GLuint vs = compile_stage(GL_VERTEX_SHADER, vertex);
+    GLuint fs = compile_stage(GL_FRAGMENT_SHADER, fragment);
+    GLuint program = 0;
+    if (vs && fs) {
+      program = glCreateProgram();
+      glAttachShader(program, vs);
+      glAttachShader(program, fs);
+      glBindAttribLocation(program, 0, "point");
+      glLinkProgram(program);
+      GLint linked = 0;
+      glGetProgramiv(program, GL_LINK_STATUS, &linked);
+      if (linked != GL_TRUE) {
+        char error[1024]{};
+        glGetProgramInfoLog(program, sizeof(error), nullptr, error);
+        std::fprintf(stderr, "HuxerUI could not link a GL backdrop shader: %s\n", error);
+        glDeleteProgram(program);
+        program = 0;
+      }
+    }
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    return program;
+  }
+
+  GdkGLContext* context_ = nullptr;
+  GLuint framebuffer_ = 0;
+  GLuint vertices_ = 0;
+  // Separate targets for the horizontal blur, vertical blur, and custom shader.
+  std::array<GLuint, 3> textures_{};
+  GLuint blur_program_ = 0;
+  int width_ = 0;
+  int height_ = 0;
+  std::vector<Program> programs_;
+  GLuint vertex_array_ = 0;
+  GLuint input_ = 0;
+  // Reused staging storage for pixel transfers between Cairo and GL.
+  std::vector<unsigned char> pixels_;
+  bool failed_ = false;
+};
+
+} // namespace
+
 struct LinuxRenderer::Impl {
   struct SnapshotTexture {
     ::GdkTexture* texture = nullptr;
@@ -940,9 +1353,6 @@ struct LinuxRenderer::Impl {
   }
 
   ~Impl() {
-    if (backdrop_frame != nullptr) {
-      g_object_unref(backdrop_frame);
-    }
     for (CachedImage& image : images) {
       g_object_unref(image.pixbuf);
     }
@@ -970,20 +1380,6 @@ struct LinuxRenderer::Impl {
     text_layouts.clear();
     text_layout_bytes = 0;
   }
-
-  ::GdkTexture* backdrop_frame = nullptr;
-  const RenderNode* backdrop_root = nullptr;
-  std::uint64_t backdrop_revision = 0;
-  Rect backdrop_bounds;
-  float device_scale = 1.0F;
-  float backdrop_scale = 0.0F;
-  std::optional<Size> viewport;
-  // GPU backdrop execution is created on first use on this display; once initialization fails the
-  // renderer stays on the portable CPU processor for its lifetime.
-  ::GdkDisplay* display = nullptr;
-  std::unique_ptr<LinuxBackdropGl> backdrop_gl;
-  bool backdrop_gl_unavailable = false;
-  LinuxBackdropStats backdrop_stats;
 
   GdkPixbuf* ImageFor(const RasterImage& image) {
     const auto identity = RasterImageIdentity(image);
@@ -1209,6 +1605,7 @@ struct LinuxRenderer::Impl {
   PangoContext* context = nullptr;
   std::vector<CachedImage> images;
   std::vector<CachedExternalTexture> external_textures;
+  LinuxBackdrop backdrop;
   std::vector<ShadowMaskEntry> shadow_masks;
   std::vector<PathShadowMaskEntry> path_shadow_masks;
   std::vector<unsigned char> blur_scratch;
@@ -1898,718 +2295,172 @@ GskPath* CreateGskPath(const Path& path) {
   return gsk_path_builder_free_to_path(builder);
 }
 
-Rect BackdropSceneBounds(const RenderNode& node, Transform2D parent = {}) {
-  if (!node.visible || node.opacity <= 0.0F) {
-    return {};
-  }
-  const Transform2D own = ComposeTransform(parent, ComposeTransform(TranslationTransform(node.offset), node.transform));
-  Rect bounds = UnionRect(TransformBounds(own, node.content.Bounds()), TransformBounds(own, node.foreground.Bounds()));
-  const Transform2D children = ComposeTransform(own, node.children_transform);
-  for (const RenderNode* child : node.children) {
-    if (child) {
-      bounds = UnionRect(bounds, BackdropSceneBounds(*child, children));
+struct RasterRange {
+  std::size_t first;
+  std::size_t end;
+};
+
+std::vector<RasterRange> SnapshotTextureRanges(const RenderNode& root, std::vector<std::size_t>& backdrops) {
+  std::vector<RasterRange> ranges;
+  std::size_t cursor = 0;
+  const auto visit = [&](auto&& self, const RenderNode& node, bool* group_texture) -> void {
+    if (!node.visible || node.opacity <= 0.0F) return;
+    const std::size_t first = cursor;
+    const bool starts_group = group_texture == nullptr && node.opacity < 1.0F;
+    bool contains_texture = false;
+    if (starts_group) group_texture = &contains_texture;
+    const auto sequence = [&](const PaintSequence& paint) {
+      for (const auto& command : paint.Commands()) {
+        if (std::holds_alternative<PlacePlatformViewCommand>(command)) continue;
+        if (std::holds_alternative<DrawExternalTextureCommand>(command)) {
+          if (group_texture) *group_texture = true;
+          else ranges.push_back({cursor, cursor + 1});
+        } else if (std::holds_alternative<DrawBackdropCommand>(command)) {
+          backdrops.push_back(cursor);
+        }
+        ++cursor;
+      }
+    };
+    sequence(node.content);
+    for (const auto* child : node.children) {
+      if (child) self(self, *child, group_texture);
     }
-  }
-  return bounds;
+    sequence(node.foreground);
+    // GTK composites an opacity group once, including textures and paint that overlap within it.
+    if (starts_group && contains_texture) ranges.push_back({first, cursor});
+  };
+  visit(visit, root, nullptr);
+  return ranges;
 }
 
-void CairoTransform(cairo_t* context, const Transform2D& transform) {
-  cairo_matrix_t matrix;
-  cairo_matrix_init(&matrix, transform.m11, transform.m12, transform.m21, transform.m22,
-                   transform.translate_x, transform.translate_y);
-  cairo_transform(context, &matrix);
-}
-
-class BackdropScenePainter final {
+// Only ranges with a readable backdrop need Cairo image storage. GTK composes the intervening textures and widgets.
+class BackdropScenePainter {
 public:
-  BackdropScenePainter(LinuxRenderer::Impl& state, cairo_t* context, bool gpu_frame)
-      : impl_(state), context_(context), gpu_frame_(gpu_frame) {
-    cairo_surface_t* target = cairo_get_target(context_);
-    live_group_bytes_ = static_cast<std::size_t>(cairo_image_surface_get_stride(target)) *
-                        static_cast<std::size_t>(cairo_image_surface_get_height(target)) * (gpu_frame_ ? 2 : 1);
-  }
+  BackdropScenePainter(LinuxRenderer::Impl& impl, cairo_t* context, RasterRange range, float scale,
+                       const std::vector<BackdropBatch>& batches)
+      : impl_(impl), context_(context), range_(range), scale_(scale), batches_(batches), painter_(impl, context) {}
 
-  void Draw(const RenderNode& node) {
-    if (!node.visible || node.opacity <= 0.0F) {
-      return;
-    }
+  void DrawNode(const RenderNode& node) {
+    if (!node.visible || node.opacity <= 0.0F || cursor_ >= range_.end) return;
     cairo_save(context_);
     cairo_translate(context_, node.offset.x, node.offset.y);
-    CairoTransform(context_, node.transform);
+    Transform(node.transform);
     const bool isolated = node.opacity < 1.0F;
-    const std::size_t parent_clip_depth = clip_depth_;
-    cairo_t* parent_context = context_;
-    std::unique_ptr<cairo_surface_t, void (*)(cairo_surface_t*)> group_surface(nullptr, cairo_surface_destroy);
-    std::unique_ptr<cairo_t, void (*)(cairo_t*)> group_context(nullptr, cairo_destroy);
-    std::size_t group_bytes = 0;
-    if (isolated) {
-      FlushBackdropPlane();
-      FlushRaster();
-      cairo_surface_t* parent_target = cairo_get_target(parent_context);
-      const int width = cairo_image_surface_get_width(parent_target);
-      const int height = cairo_image_surface_get_height(parent_target);
-      group_bytes = static_cast<std::size_t>(cairo_format_stride_for_width(CAIRO_FORMAT_ARGB32, width)) *
-                    static_cast<std::size_t>(height) * (gpu_frame_ ? 2 : 1);
-      if (group_bytes > maximum_backdrop_group_bytes - live_group_bytes_) {
-        throw std::runtime_error("HuxerUI Linux backdrop opacity groups exceed the capture budget");
-      }
-      group_surface.reset(cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height));
-      if (cairo_surface_status(group_surface.get()) != CAIRO_STATUS_SUCCESS) {
-        throw std::runtime_error("HuxerUI Linux backdrop opacity allocation failed");
-      }
-      double offset_x = 0.0;
-      double offset_y = 0.0;
-      cairo_surface_get_device_offset(parent_target, &offset_x, &offset_y);
-      cairo_surface_set_device_offset(group_surface.get(), offset_x, offset_y);
-      group_context.reset(cairo_create(group_surface.get()));
-      cairo_matrix_t matrix;
-      cairo_get_matrix(parent_context, &matrix);
-      cairo_set_matrix(group_context.get(), &matrix);
-      // Inherited clips apply at final composition; they must not truncate this group's sampling source.
-      context_ = group_context.get();
-      clip_depth_ = 0;
-      InvalidateClipMask();
-      live_group_bytes_ += group_bytes;
-      if (gpu_frame_) {
-        impl_.backdrop_gl->PushGroup();
-      }
-    }
-    Sequence(node.content);
+    if (isolated) cairo_push_group(context_);
+    DrawSequence(node.content);
     cairo_save(context_);
-    for (const RenderClip& clip : node.child_clips) {
-      std::visit([this](const auto& command) { Command(command); }, clip);
+    for (const auto& clip : node.child_clips) {
+      std::visit([this](const auto& value) { Clip(value); }, clip);
     }
-    CairoTransform(context_, node.children_transform);
-    for (const RenderNode* child : node.children) {
-      if (child) {
-        Draw(*child);
-      }
-    }
-    if (!node.child_clips.empty()) {
-      FlushBackdropPlane();
-      FlushRaster();
-    }
-    for (std::size_t index = 0; index < node.child_clips.size(); ++index) {
-      cairo_restore(context_);
-      --clip_depth_;
-    }
-    if (!node.child_clips.empty()) {
-      InvalidateClipMask();
+    Transform(node.children_transform);
+    for (const auto* child : node.children) {
+      if (child) DrawNode(*child);
     }
     cairo_restore(context_);
-    Sequence(node.foreground);
+    DrawSequence(node.foreground);
     if (isolated) {
-      // Deferred optical output belongs to the group surface and must be written before the group
-      // composites onto its parent.
-      FlushBackdropPlane();
-      FlushRaster();
-      if (cairo_status(context_) != CAIRO_STATUS_SUCCESS) {
-        throw std::runtime_error("HuxerUI Linux backdrop opacity replay failed");
-      }
-      context_ = parent_context;
-      clip_depth_ = parent_clip_depth;
-      InvalidateClipMask();
-      live_group_bytes_ -= group_bytes;
-      if (gpu_frame_) {
-        WithBackdropRows(ClipMask(), [&](const std::uint8_t* pixels, std::size_t stride) {
-          impl_.backdrop_gl->PopGroup(pixels, stride, std::clamp(node.opacity, 0.0F, 1.0F), mask_changed_);
-        });
-        mask_changed_ = false;
-        cairo_restore(context_);
-        return;
-      }
-      double offset_x = 0.0;
-      double offset_y = 0.0;
-      cairo_surface_get_device_offset(group_surface.get(), &offset_x, &offset_y);
-      cairo_save(context_);
-      cairo_identity_matrix(context_);
-      cairo_set_source_surface(context_, group_surface.get(), -offset_x, -offset_y);
-      cairo_paint_with_alpha(context_, std::clamp(node.opacity, 0.0F, 1.0F));
-      cairo_restore(context_);
+      cairo_pop_group_to_source(context_);
+      cairo_paint_with_alpha(context_, node.opacity);
     }
     cairo_restore(context_);
-  }
-
-  // Writes any still-deferred optical output; call once after the root node has been replayed.
-  void Finish() {
-    FlushBackdropPlane();
-    FlushRaster();
   }
 
 private:
-  struct DeferredRaster {
-    const PaintCommand* command;
-    cairo_matrix_t matrix;
-    Rect device_bounds;
-    const TextLayoutBackend* prepared;
-  };
-
-  static constexpr std::size_t maximum_deferred_commands = 4096;
-
-  template <typename Submit>
-  auto WithBackdropRows(cairo_surface_t* surface, Submit submit)
-      -> decltype(submit(static_cast<const std::uint8_t*>(nullptr), std::size_t{})) {
-    if (surface == nullptr) {
-      return submit(nullptr, 0);
-    }
-    cairo_surface_flush(surface);
-    const auto* pixels = cairo_image_surface_get_data(surface);
-    const std::size_t stride = static_cast<std::size_t>(cairo_image_surface_get_stride(surface));
-#if G_BYTE_ORDER == G_BIG_ENDIAN
-    const std::size_t height = static_cast<std::size_t>(cairo_image_surface_get_height(surface));
-    const std::size_t width = static_cast<std::size_t>(cairo_image_surface_get_width(surface));
-    std::vector<std::uint8_t> bgra(stride * height);
-    for (std::size_t row = 0; row < height; ++row) {
-      for (std::size_t column = 0; column < width; ++column) {
-        const std::size_t offset = row * stride + column * 4;
-        bgra[offset] = pixels[offset + 3];
-        bgra[offset + 1] = pixels[offset + 2];
-        bgra[offset + 2] = pixels[offset + 1];
-        bgra[offset + 3] = pixels[offset];
-      }
-    }
-    return submit(bgra.data(), stride);
-#else
-    return submit(pixels, stride);
-#endif
+  void Transform(const Transform2D& value) {
+    const cairo_matrix_t matrix{value.m11, value.m12, value.m21, value.m22, value.translate_x, value.translate_y};
+    cairo_transform(context_, &matrix);
   }
 
-  void InvalidateClipMask() {
-    clip_mask_.reset();
-    mask_changed_ = true;
-  }
-
-  cairo_surface_t* ClipMask() {
-    if (clip_depth_ == 0) {
-      return nullptr;
-    }
-    if (clip_mask_) {
-      return clip_mask_.get();
-    }
-    cairo_surface_t* target = cairo_get_target(context_);
-    const int width = cairo_image_surface_get_width(target);
-    const int height = cairo_image_surface_get_height(target);
-    double offset_x = 0.0;
-    double offset_y = 0.0;
-    cairo_surface_get_device_offset(target, &offset_x, &offset_y);
-    cairo_matrix_t matrix;
-    cairo_get_matrix(context_, &matrix);
-    cairo_save(context_);
-    cairo_push_group_with_content(context_, CAIRO_CONTENT_ALPHA);
-    cairo_set_operator(context_, CAIRO_OPERATOR_SOURCE);
-    cairo_set_source_rgba(context_, 1.0, 1.0, 1.0, 1.0);
-    cairo_paint(context_);
-    std::unique_ptr<cairo_pattern_t, void (*)(cairo_pattern_t*)> pattern(
-        cairo_pop_group(context_), cairo_pattern_destroy);
-    cairo_restore(context_);
-    std::unique_ptr<cairo_surface_t, void (*)(cairo_surface_t*)> mask(
-        cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height), cairo_surface_destroy);
-    if (cairo_surface_status(mask.get()) != CAIRO_STATUS_SUCCESS) {
-      throw std::runtime_error("HuxerUI Linux backdrop clip allocation failed");
-    }
-    cairo_surface_set_device_offset(mask.get(), offset_x, offset_y);
-    std::unique_ptr<cairo_t, void (*)(cairo_t*)> context(cairo_create(mask.get()), cairo_destroy);
-    cairo_set_matrix(context.get(), &matrix);
-    cairo_set_source(context.get(), pattern.get());
-    cairo_paint(context.get());
-    if (cairo_status(context.get()) != CAIRO_STATUS_SUCCESS) {
-      throw std::runtime_error("HuxerUI Linux backdrop clip rasterization failed");
-    }
-    cairo_surface_flush(mask.get());
-    clip_mask_ = std::move(mask);
-    ++impl_.backdrop_stats.mask_rasterizations;
-    return clip_mask_.get();
-  }
-
-  void FlushRaster() {
-    if (!gpu_frame_ || raster_bounds_.IsEmpty()) {
-      return;
-    }
-    cairo_surface_t* target = cairo_get_target(context_);
-    WithBackdropRows(target, [&](const std::uint8_t* pixels, std::size_t stride) {
-      impl_.backdrop_gl->CompositeRaster(pixels, stride, raster_bounds_);
-    });
-    // Clearing the upload segment must not depend on the current node's clip or transform.
-    std::unique_ptr<cairo_t, void (*)(cairo_t*)> clear(cairo_create(target), cairo_destroy);
-    double offset_x = 0;
-    double offset_y = 0;
-    cairo_surface_get_device_offset(target, &offset_x, &offset_y);
-    cairo_set_operator(clear.get(), CAIRO_OPERATOR_CLEAR);
-    cairo_rectangle(clear.get(), raster_bounds_.x - offset_x, raster_bounds_.y - offset_y, raster_bounds_.width,
-                    raster_bounds_.height);
-    cairo_fill(clear.get());
-    raster_bounds_ = {};
-  }
-
-  void AccumulateRasterBounds(Rect local_bounds, bool use_clip = false) {
-    if (!gpu_frame_) {
-      return;
-    }
-    if (use_clip) {
-      double left, top, right, bottom;
-      cairo_clip_extents(context_, &left, &top, &right, &bottom);
-      local_bounds = {static_cast<float>(left), static_cast<float>(top), static_cast<float>(right - left),
-                      static_cast<float>(bottom - top)};
-    }
-    const Rect bounds = ExpandRect(TransformBounds(CurrentDeviceTransform(), local_bounds), 3.0F);
-    cairo_surface_t* target = cairo_get_target(context_);
-    const float width = static_cast<float>(cairo_image_surface_get_width(target));
-    const float height = static_cast<float>(cairo_image_surface_get_height(target));
-    if (!std::isfinite(bounds.x) || !std::isfinite(bounds.y) || !std::isfinite(bounds.width) ||
-        !std::isfinite(bounds.height) || !std::isfinite(bounds.x + bounds.width) ||
-        !std::isfinite(bounds.y + bounds.height)) {
-      raster_bounds_ = {0, 0, width, height};
-      return;
-    }
-    const float left = std::clamp(std::floor(bounds.x), 0.0F, width);
-    const float top = std::clamp(std::floor(bounds.y), 0.0F, height);
-    const float right = std::clamp(std::ceil(bounds.x + bounds.width), 0.0F, width);
-    const float bottom = std::clamp(std::ceil(bounds.y + bounds.height), 0.0F, height);
-    raster_bounds_ = UnionRect(raster_bounds_, {left, top, right - left, bottom - top});
-  }
-
-  template <CairoPaintCommand Command> void DrawRaster(const Command& command, const TextLayoutBackend* prepared) {
-    if constexpr (std::same_as<Command, DrawTextCommand>) {
-      CairoCommandPainter(impl_, context_).Draw(command, prepared);
+  template<class ClipCommand> void Clip(const ClipCommand& command) {
+    cairo_new_path(context_);
+    if constexpr (std::same_as<ClipCommand, PushClipCommand>) {
+      AppendPath(context_, Path::RoundedRect(command.rect, CornerRadii{command.corner_radius}));
+      cairo_set_fill_rule(context_, CAIRO_FILL_RULE_WINDING);
     } else {
-      CairoCommandPainter(impl_, context_).Draw(command);
+      AppendPath(context_, command.path);
+      cairo_set_fill_rule(context_, command.fill_rule == PathFillRule::EvenOdd ? CAIRO_FILL_RULE_EVEN_ODD
+                                                                               : CAIRO_FILL_RULE_WINDING);
     }
-    Rect bounds = CairoCommandBounds(command);
-    if constexpr (std::same_as<Command, DrawBorderCommand>) {
-      bounds = ExpandRect(bounds, command.style.width * std::max(1.0F, command.style.miter_limit));
-    }
-    // Run bounds describe layout, not necessarily glyph ink. Retain the complete clip for this command.
-    AccumulateRasterBounds(bounds, std::same_as<Command, DrawTextRunsCommand>);
+    cairo_clip(context_);
   }
 
-  void Sequence(const PaintSequence& sequence) {
+  void DrawSequence(const PaintSequence& sequence) {
     for (const PaintCommand& command : sequence.Commands()) {
-      std::visit([this, &sequence, &command](const auto& value) {
-        if constexpr (CairoPaintCommand<std::decay_t<decltype(value)>>) {
-          if (deferred_raster_.size() == maximum_deferred_commands) {
-            FlushBackdropPlane();
+      if (std::holds_alternative<PlacePlatformViewCommand>(command)) continue;
+      const auto index = cursor_++;
+      const bool visible = index >= range_.first && index < range_.end;
+      std::visit([&](const auto& value) {
+        using Command = std::decay_t<decltype(value)>;
+        if constexpr (std::same_as<Command, PushClipCommand> || std::same_as<Command, PushPathClipCommand>) {
+          cairo_save(context_);
+          Clip(value);
+        } else if constexpr (std::same_as<Command, PushTransformCommand>) {
+          cairo_save(context_);
+          Transform(value.transform);
+        } else if constexpr (std::same_as<Command, PopClipCommand> || std::same_as<Command, PopTransformCommand>) {
+          cairo_restore(context_);
+        } else if (visible) {
+          if constexpr (std::same_as<Command, DrawBackdropCommand>) {
+            DrawBackdrop(value, index);
+          } else if constexpr (std::same_as<Command, DrawTextCommand>) {
+            painter_.Draw(value, InternalAccess::TextLayoutForPaint(sequence, command));
+          } else if constexpr (CairoPaintCommand<Command>) {
+            painter_.Draw(value);
           }
-          const auto* prepared = InternalAccess::TextLayoutForPaint(sequence, command);
-          if (planes_.empty()) {
-            DrawRaster(value, prepared);
-          } else {
-            Rect bounds = CairoCommandBounds(value);
-            if constexpr (std::same_as<std::decay_t<decltype(value)>, DrawBorderCommand>) {
-              bounds = ExpandRect(bounds, value.style.width * std::max(1.0F, value.style.miter_limit));
-            }
-            cairo_matrix_t matrix;
-            cairo_get_matrix(context_, &matrix);
-            const Rect device_bounds = bounds.IsEmpty()
-                ? Rect{} : ExpandRect(TransformBounds(CurrentDeviceTransform(), bounds), 3.0F);
-            deferred_raster_.push_back({&command, matrix, device_bounds, prepared});
-          }
-        } else {
-          Command(value);
         }
       }, command);
     }
   }
 
-  void Command(const DrawBackdropCommand& command) {
-    const Transform2D local_to_pixel = CurrentDeviceTransform();
-    if (!InverseTransform(local_to_pixel)) {
-      return;
+  void DrawBackdrop(const DrawBackdropCommand& command, std::size_t index) {
+    if (batch_ >= batches_.size() || batches_[batch_][draw_].command_index != index) return;
+    const auto& current = batches_[batch_];
+    if (draw_ == 0) {
+      cached_.surface = impl_.backdrop.Filter(cairo_get_group_target(context_),
+          Transform2D{scale_, 0, 0, scale_, 0, 0}, current, origin_);
     }
-    const Rect sampling = ExpandRect(TransformBounds(local_to_pixel, BackdropSamplingBounds(command)), 3.0F);
-    if (!std::isfinite(sampling.x) || !std::isfinite(sampling.y) || !std::isfinite(sampling.width) ||
-        !std::isfinite(sampling.height) || !std::isfinite(sampling.x + sampling.width) ||
-        !std::isfinite(sampling.y + sampling.height)) {
-      throw std::invalid_argument("HuxerUI Linux backdrop sampling bounds must remain finite");
+    if (cached_.surface) {
+      cairo_save(context_);
+      AppendPath(context_, Path::RoundedRect(command.rect, command.corner_radii));
+      cairo_set_fill_rule(context_, CAIRO_FILL_RULE_WINDING);
+      cairo_clip(context_);
+      cairo_identity_matrix(context_);
+      cairo_set_operator(context_, CAIRO_OPERATOR_SOURCE);
+      cairo_set_source_surface(context_, cached_.surface, origin_.x, origin_.y);
+      cairo_paint(context_);
+      cairo_restore(context_);
     }
-    // Moving earlier raster work behind this effect preserves its source only when that work lies
-    // outside the complete sampling halo. Deferred raster commands retain their original order.
-    const bool needs_raster_prefix = std::any_of(deferred_raster_.begin(), deferred_raster_.end(),
-        [&](const DeferredRaster& raster) { return sampling.Intersects(raster.device_bounds); });
-    if (needs_raster_prefix || !planes_.TryAdd(command, local_to_pixel, 3.0F)) {
-      FlushBackdropPlane();
-      const bool added = planes_.TryAdd(command, local_to_pixel, 3.0F);
-      (void)added; // An empty batch always accepts a command that passed record-time validation.
+    if (++draw_ == current.size()) {
+      if (cached_.surface) cairo_surface_destroy(cached_.surface);
+      cached_.surface = nullptr;
+      draw_ = 0;
+      ++batch_;
     }
-  }
-
-  Transform2D CurrentDeviceTransform() const {
-    double offset_x = 0.0;
-    double offset_y = 0.0;
-    cairo_surface_t* target = cairo_get_group_target(context_);
-    cairo_surface_get_device_offset(target, &offset_x, &offset_y);
-    cairo_matrix_t matrix;
-    cairo_get_matrix(context_, &matrix);
-    return Transform2D{
-        static_cast<float>(matrix.xx), static_cast<float>(matrix.yx),
-        static_cast<float>(matrix.xy), static_cast<float>(matrix.yy),
-        static_cast<float>(matrix.x0 + offset_x), static_cast<float>(matrix.y0 + offset_y)};
-  }
-
-  void FlushBackdropPlane() {
-    if (planes_.empty()) {
-      return;
-    }
-    const detail::BackdropPlaneBatch batch = planes_.batch();
-    planes_.Clear();
-    ApplyBackdropPlane(batch);
-    cairo_save(context_);
-    for (const DeferredRaster& raster : deferred_raster_) {
-      cairo_set_matrix(context_, &raster.matrix);
-      std::visit([this, &raster](const auto& command) {
-        if constexpr (CairoPaintCommand<std::decay_t<decltype(command)>>) {
-          DrawRaster(command, raster.prepared);
-        }
-      }, *raster.command);
-    }
-    cairo_restore(context_);
-    deferred_raster_.clear();
-  }
-
-  void ApplyBackdropPlane(const detail::BackdropPlaneBatch& batch) {
-    cairo_surface_t* target = cairo_get_group_target(context_);
-    if (cairo_surface_get_type(target) != CAIRO_SURFACE_TYPE_IMAGE ||
-        cairo_image_surface_get_format(target) != CAIRO_FORMAT_ARGB32) {
-      throw std::logic_error("HuxerUI Linux backdrop requires an ARGB32 capture target");
-    }
-    cairo_surface_flush(target);
-    const int width = cairo_image_surface_get_width(target);
-    const int height = cairo_image_surface_get_height(target);
-    const int stride = cairo_image_surface_get_stride(target);
-    double offset_x = 0.0;
-    double offset_y = 0.0;
-    cairo_surface_get_device_offset(target, &offset_x, &offset_y);
-    const auto clamp_start = [](float value, int extent) {
-      return static_cast<int>(std::clamp(std::floor(value), 0.0F, static_cast<float>(extent)));
-    };
-    const auto clamp_end = [](float value, int extent) {
-      return static_cast<int>(std::clamp(std::ceil(value), 0.0F, static_cast<float>(extent)));
-    };
-    const int left = clamp_start(batch.sampling_bounds.x, width);
-    const int top = clamp_start(batch.sampling_bounds.y, height);
-    const int right = clamp_end(batch.sampling_bounds.x + batch.sampling_bounds.width, width);
-    const int bottom = clamp_end(batch.sampling_bounds.y + batch.sampling_bounds.height, height);
-    if (right <= left || bottom <= top) {
-      return;
-    }
-    ++impl_.backdrop_stats.plane_count;
-    impl_.backdrop_stats.command_count += batch.commands.size();
-    if (gpu_frame_) {
-      FlushRaster();
-      const bool applied = WithBackdropRows(ClipMask(), [&](const std::uint8_t* pixels, std::size_t stride) {
-        return impl_.backdrop_gl->ApplyToFrame(batch, pixels, stride, mask_changed_);
-      });
-      mask_changed_ = false;
-      if (!applied) {
-        throw std::logic_error("HuxerUI backdrop blur requires axis-aligned scaling or a uniform orthogonal transform");
-      }
-      ++impl_.backdrop_stats.gpu_plane_count;
-      return;
-    }
-    const std::size_t capture_width = static_cast<std::size_t>(right - left);
-    const std::size_t capture_stride = capture_width * 4;
-    std::vector<std::uint8_t> capture(capture_stride * static_cast<std::size_t>(bottom - top));
-    const auto* source = cairo_image_surface_get_data(target);
-    for (int row = top; row < bottom; ++row) {
-#if G_BYTE_ORDER == G_LITTLE_ENDIAN
-      std::memcpy(capture.data() + static_cast<std::size_t>(row - top) * capture_stride,
-                  source + static_cast<std::size_t>(row) * static_cast<std::size_t>(stride) + left * 4,
-                  capture_stride);
-#else
-      const auto* input = source + static_cast<std::size_t>(row) * static_cast<std::size_t>(stride) + left * 4;
-      auto* output = capture.data() + static_cast<std::size_t>(row - top) * capture_stride;
-      for (std::size_t column = 0; column < capture_width; ++column) {
-        output[column * 4] = input[column * 4 + 3];
-        output[column * 4 + 1] = input[column * 4 + 2];
-        output[column * 4 + 2] = input[column * 4 + 1];
-        output[column * 4 + 3] = input[column * 4];
-      }
-#endif
-    }
-    for (const auto& member : batch.commands) {
-      const Rect sampling = ExpandRect(
-          TransformBounds(member.local_to_device, BackdropSamplingBounds(*member.command)), 3.0F);
-      const int region_left = std::max(left, clamp_start(sampling.x, width));
-      const int region_top = std::max(top, clamp_start(sampling.y, height));
-      const int region_right = std::min(right, clamp_end(sampling.x + sampling.width, width));
-      const int region_bottom = std::min(bottom, clamp_end(sampling.y + sampling.height, height));
-      if (region_right <= region_left || region_bottom <= region_top) {
-        continue;
-      }
-      const std::size_t region_width = static_cast<std::size_t>(region_right - region_left);
-      const std::size_t region_height = static_cast<std::size_t>(region_bottom - region_top);
-      std::vector<std::uint8_t> region(region_width * region_height * 4);
-      for (std::size_t row = 0; row < region_height; ++row) {
-        std::memcpy(region.data() + row * region_width * 4,
-                    capture.data() +
-                        (static_cast<std::size_t>(region_top - top) + row) * capture_stride +
-                        static_cast<std::size_t>(region_left - left) * 4,
-                    region_width * 4);
-      }
-      const auto inverse = InverseTransform(member.local_to_device);
-      if (!inverse) {
-        continue;
-      }
-      const Transform2D pixel_to_local = ComposeTransform(*inverse, TranslationTransform(
-          {static_cast<float>(region_left), static_cast<float>(region_top)}));
-      BackdropPixels pixels = ApplyBackdropEffect(region, region_width, region_height, region_width * 4,
-          pixel_to_local, *member.command);
-      // Members never write into another member's optical output, so command-order region writes
-      // reproduce immediate per-command replay on the shared capture.
-      for (std::size_t row = 0; row < region_height; ++row) {
-        std::memcpy(capture.data() +
-                        (static_cast<std::size_t>(region_top - top) + row) * capture_stride +
-                        static_cast<std::size_t>(region_left - left) * 4,
-                    pixels.bgra.data() + row * pixels.stride,
-                    region_width * 4);
-      }
-    }
-#if G_BYTE_ORDER == G_BIG_ENDIAN
-    for (std::size_t offset = 0; offset < capture.size(); offset += 4) {
-      std::swap(capture[offset], capture[offset + 3]);
-      std::swap(capture[offset + 1], capture[offset + 2]);
-    }
-#endif
-    CairoSurfaceHandle surface{cairo_image_surface_create_for_data(capture.data(), CAIRO_FORMAT_ARGB32,
-        right - left, bottom - top, static_cast<int>(capture_stride))};
-    if (cairo_surface_status(surface.surface) != CAIRO_STATUS_SUCCESS) {
-      throw std::runtime_error("HuxerUI Linux backdrop output allocation failed");
-    }
-    cairo_save(context_);
-    cairo_identity_matrix(context_);
-    cairo_set_operator(context_, CAIRO_OPERATOR_SOURCE);
-    cairo_set_source_surface(context_, surface.surface, left - offset_x, top - offset_y);
-    cairo_rectangle(context_, left - offset_x, top - offset_y, right - left, bottom - top);
-    cairo_fill(context_);
-    cairo_restore(context_);
-  }
-
-  bool CompositeExternalSnapshot(const DrawExternalTextureCommand& command) {
-    if (!gpu_frame_ || clip_depth_ != 0 || command.opacity != 1.0F) return false;
-    const auto texture = std::dynamic_pointer_cast<linux::GlTexture>(command.texture);
-    if (!texture) return false;
-    const std::shared_ptr<const linux::GdkFrame> frame = texture->AcquireFrame();
-    if (!frame) return false;
-    const int pixel_width = gdk_texture_get_width(frame->Texture());
-    const int pixel_height = gdk_texture_get_height(frame->Texture());
-    if (static_cast<std::uint64_t>(pixel_width) * pixel_height > 16777216) return false;
-    const Transform2D transform = CurrentDeviceTransform();
-    if (transform.m12 != 0 || transform.m21 != 0 || transform.m11 <= 0 || transform.m22 <= 0) return false;
-    const Size intrinsic = texture->IntrinsicSize();
-    const float scale_x = gdk_texture_get_width(frame->Texture()) / intrinsic.width;
-    const float scale_y = gdk_texture_get_height(frame->Texture()) / intrinsic.height;
-    Rect source{command.source.x * scale_x, command.source.y * scale_y,
-                command.source.width * scale_x, command.source.height * scale_y};
-    Rect destination = TransformBounds(transform, command.destination);
-    if (source.width != destination.width || source.height != destination.height) return false;
-    for (const float value : {source.x, source.y, source.width, source.height,
-                             destination.x, destination.y, destination.width, destination.height}) {
-      if (!std::isfinite(value) || std::floor(value) != value) return false;
-    }
-    if (source.IsEmpty() || source.x < 0 || source.y < 0 ||
-        source.x + source.width > gdk_texture_get_width(frame->Texture()) ||
-        source.y + source.height > gdk_texture_get_height(frame->Texture())) return false;
-    // Admission keeps the copied crop inside the bounded frame, without changing edge or clip sampling.
-    cairo_surface_t* target = cairo_get_target(context_);
-    const Rect bounds{0, 0, static_cast<float>(cairo_image_surface_get_width(target)),
-                     static_cast<float>(cairo_image_surface_get_height(target))};
-    const Rect clipped = destination.Intersection(bounds);
-    if (clipped.IsEmpty()) return true;
-    source.x += clipped.x - destination.x;
-    source.y += clipped.y - destination.y;
-    source.width = clipped.width;
-    source.height = clipped.height;
-    FlushRaster();
-    if (!impl_.backdrop_gl->CompositeSnapshot(*frame, source, clipped)) return false;
-    ++impl_.backdrop_stats.external_texture_imports;
-    return true;
-  }
-
-  void Command(const DrawExternalTextureCommand& command) {
-    FlushBackdropPlane();
-    if (CompositeExternalSnapshot(command)) return;
-    auto acquired = impl_.AcquireSnapshotTexture(command.texture);
-    if (!acquired.texture) {
-      return;
-    }
-    std::unique_ptr<::GdkTexture, void (*)(::GdkTexture*)> texture(acquired.texture,
-        [](::GdkTexture* value) { g_object_unref(value); });
-    const int width = gdk_texture_get_width(texture.get());
-    const int height = gdk_texture_get_height(texture.get());
-    if (width <= 0 || height <= 0 || static_cast<std::uint64_t>(width) * height > 16777216) {
-      throw std::runtime_error("HuxerUI Linux backdrop texture exceeds the capture budget");
-    }
-    AccumulateRasterBounds(command.destination);
-    const int stride = cairo_format_stride_for_width(CAIRO_FORMAT_ARGB32, width);
-    std::vector<unsigned char> pixels(static_cast<std::size_t>(stride) * static_cast<std::size_t>(height));
-    gdk_texture_download(texture.get(), pixels.data(), static_cast<std::size_t>(stride));
-    impl_.backdrop_stats.texture_download_bytes += pixels.size();
-    impl_.backdrop_stats.readback_bytes += pixels.size();
-    CairoSurfaceHandle surface{cairo_image_surface_create_for_data(pixels.data(), CAIRO_FORMAT_ARGB32,
-        width, height, stride)};
-    cairo_save(context_);
-    cairo_rectangle(context_, command.destination.x, command.destination.y,
-                    command.destination.width, command.destination.height);
-    cairo_clip(context_);
-    const Size intrinsic = command.texture->IntrinsicSize();
-    cairo_translate(context_, command.destination.x, command.destination.y);
-    cairo_scale(context_, command.destination.width / command.source.width,
-                command.destination.height / command.source.height);
-    cairo_translate(context_, -command.source.x, -command.source.y);
-    if (acquired.flip_y) {
-      cairo_translate(context_, 0.0, intrinsic.height);
-      cairo_scale(context_, 1.0, -1.0);
-    }
-    cairo_scale(context_, intrinsic.width / width, intrinsic.height / height);
-    cairo_set_source_surface(context_, surface.surface, 0.0, 0.0);
-    cairo_pattern_set_filter(cairo_get_source(context_), command.sampling == ImageSampling::Nearest
-        ? CAIRO_FILTER_NEAREST : CAIRO_FILTER_BILINEAR);
-    cairo_paint_with_alpha(context_, command.opacity);
-    cairo_restore(context_);
-  }
-
-  void Command(const PushClipCommand& command) {
-    // Deferred optical output must be written under the clip active at its recording position.
-    FlushBackdropPlane();
-    cairo_save(context_);
-    cairo_new_path(context_);
-    AddRoundedRect(context_, command.rect, command.corner_radius);
-    cairo_clip(context_);
-    ++clip_depth_;
-    InvalidateClipMask();
-  }
-
-  void Command(const PushPathClipCommand& command) {
-    FlushBackdropPlane();
-    cairo_save(context_);
-    cairo_new_path(context_);
-    AppendPathContour(context_, command.path);
-    cairo_set_fill_rule(context_, command.fill_rule == PathFillRule::EvenOdd ? CAIRO_FILL_RULE_EVEN_ODD
-                                                                           : CAIRO_FILL_RULE_WINDING);
-    cairo_clip(context_);
-    ++clip_depth_;
-    InvalidateClipMask();
-  }
-
-  void Command(const PopClipCommand&) {
-    FlushBackdropPlane();
-    cairo_restore(context_);
-    --clip_depth_;
-    InvalidateClipMask();
-  }
-  void Command(const PushTransformCommand& command) {
-    cairo_save(context_);
-    CairoTransform(context_, command.transform);
-  }
-  void Command(const PopTransformCommand&) { cairo_restore(context_); }
-  void Command(const PlacePlatformViewCommand&) {
-    throw std::logic_error("HuxerUI backdrop effects cannot sample native PlatformView content");
   }
 
   LinuxRenderer::Impl& impl_;
   cairo_t* context_;
-  bool gpu_frame_ = false;
-  Rect raster_bounds_;
-  std::size_t clip_depth_ = 0;
-  std::unique_ptr<cairo_surface_t, void (*)(cairo_surface_t*)> clip_mask_{nullptr, cairo_surface_destroy};
-  bool mask_changed_ = true;
-  std::size_t live_group_bytes_ = 0;
-  detail::BackdropPlaneCollector planes_;
-  std::vector<DeferredRaster> deferred_raster_;
-};
+  RasterRange range_;
+  float scale_;
+  const std::vector<BackdropBatch>& batches_;
+  CairoCommandPainter painter_;
 
-void SnapshotBackdropScene(LinuxRenderer::Impl& state, GtkSnapshot* snapshot, const RenderFrame& frame) {
-  Rect bounds = state.viewport
-      ? Rect{0.0F, 0.0F, state.viewport->width, state.viewport->height}
-      : BackdropSceneBounds(*frame.scene.root);
-  if (bounds.IsEmpty()) {
-    return;
-  }
-  const double pixel_left = std::floor(static_cast<double>(bounds.x) * state.device_scale);
-  const double pixel_top = std::floor(static_cast<double>(bounds.y) * state.device_scale);
-  const double pixel_width = std::ceil(static_cast<double>(bounds.x + bounds.width) * state.device_scale) - pixel_left;
-  const double pixel_height = std::ceil(static_cast<double>(bounds.y + bounds.height) * state.device_scale) - pixel_top;
-  if (!std::isfinite(pixel_width) || !std::isfinite(pixel_height) || pixel_width < 1 || pixel_height < 1 ||
-      pixel_width > 16384 || pixel_height > 16384 || pixel_width * pixel_height > 16777216) {
-    throw std::runtime_error("HuxerUI Linux backdrop scene exceeds the capture budget");
-  }
-  const int width = static_cast<int>(pixel_width);
-  const int height = static_cast<int>(pixel_height);
-  bounds.x = static_cast<float>(pixel_left / state.device_scale);
-  bounds.y = static_cast<float>(pixel_top / state.device_scale);
-  bounds.width = width / state.device_scale;
-  bounds.height = height / state.device_scale;
-  if (state.backdrop_frame == nullptr || state.backdrop_root != frame.scene.root ||
-      state.backdrop_revision != frame.revision || state.backdrop_bounds != bounds ||
-      state.backdrop_scale != state.device_scale) {
-    CairoSurfaceHandle surface{cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height)};
-    if (cairo_surface_status(surface.surface) != CAIRO_STATUS_SUCCESS) {
-      throw std::runtime_error("HuxerUI Linux backdrop scene allocation failed");
-    }
-    std::unique_ptr<cairo_t, void (*)(cairo_t*)> context(cairo_create(surface.surface), cairo_destroy);
-    cairo_scale(context.get(), state.device_scale, state.device_scale);
-    cairo_translate(context.get(), -bounds.x, -bounds.y);
-    bool gpu_frame = false;
-    if (!state.backdrop_gl_unavailable && state.display != nullptr) {
-      if (!state.backdrop_gl) {
-        state.backdrop_gl = std::make_unique<LinuxBackdropGl>();
-      }
-      if (!state.backdrop_gl->TryInitialize(state.display)) {
-        state.backdrop_gl_unavailable = true;
-        state.backdrop_gl.reset();
-      } else {
-        gpu_frame = state.backdrop_gl->BeginFrame(static_cast<std::size_t>(width), static_cast<std::size_t>(height));
-      }
-    }
-    BackdropScenePainter painter(state, context.get(), gpu_frame);
-    try {
-      painter.Draw(*frame.scene.root);
-      painter.Finish();
-    } catch (...) {
-      if (gpu_frame) {
-        state.backdrop_gl->CancelFrame();
-      }
-      throw;
-    }
-    if (cairo_status(context.get()) != CAIRO_STATUS_SUCCESS) {
-      throw std::runtime_error("HuxerUI Linux backdrop scene replay failed");
-    }
-    cairo_surface_flush(surface.surface);
-    const std::size_t stride = static_cast<std::size_t>(cairo_image_surface_get_stride(surface.surface));
-    ::GdkTexture* texture = nullptr;
-    if (gpu_frame) {
-      texture = state.backdrop_gl->FinishFrame();
-      const LinuxBackdropGlStats stats = state.backdrop_gl->FrameStats();
-      state.backdrop_stats.source_capture_count = stats.source_captures;
-      state.backdrop_stats.blur_pass_count = stats.blur_passes;
-      state.backdrop_stats.blur_cache_hits = stats.blur_cache_hits;
-      state.backdrop_stats.raster_upload_bytes = stats.raster_upload_bytes;
-      state.backdrop_stats.readback_bytes += stats.readback_bytes;
-      state.backdrop_stats.mask_upload_bytes = stats.mask_upload_bytes;
-    } else {
-      GBytes* bytes = g_bytes_new(cairo_image_surface_get_data(surface.surface), stride * height);
-      texture = gdk_memory_texture_new(width, height, GDK_MEMORY_DEFAULT, bytes, stride);
-      g_bytes_unref(bytes);
-    }
-    if (state.backdrop_frame) {
-      g_object_unref(state.backdrop_frame);
-    }
-    state.backdrop_frame = texture;
-    state.backdrop_root = frame.scene.root;
-    state.backdrop_revision = frame.revision;
-    state.backdrop_bounds = bounds;
-    state.backdrop_scale = state.device_scale;
-  }
-  const graphene_rect_t output = GrapheneRect(bounds);
-  gtk_snapshot_append_texture(snapshot, state.backdrop_frame, &output);
-}
+  // The filtered surface is shared by the current batch at its device-pixel origin.
+  CairoSurfaceHandle cached_{nullptr};
+  Point origin_;
+  std::size_t cursor_ = 0;
+  std::size_t batch_ = 0;
+  std::size_t draw_ = 0;
+};
 
 class SnapshotScenePainter final {
 public:
-  SnapshotScenePainter(LinuxRenderer::Impl& impl, GtkSnapshot* snapshot, const LinuxPlatformViews* platform_views,
-                       std::optional<std::pair<std::size_t, std::size_t>> command_range = std::nullopt)
-      : impl_(impl), snapshot_(snapshot), platform_views_(platform_views), command_range_(command_range) {}
+  SnapshotScenePainter(LinuxRenderer::Impl& impl, GtkSnapshot* snapshot, const LinuxPlatformViews* platform_views)
+      : impl_(impl), snapshot_(snapshot), platform_views_(platform_views) {}
 
-  void Draw(const RenderScene& scene) {
+  void Draw(const RenderScene& scene, std::optional<RasterRange> range = std::nullopt) {
+    range_ = range;
+    cursor_ = 0;
     if (scene.root != nullptr) {
       DrawNode(*scene.root);
     }
@@ -2624,7 +2475,7 @@ private:
 
   void DrawNode(const RenderNode& node) {
     const float opacity = std::clamp(node.opacity, 0.0F, 1.0F);
-    if (!node.visible || opacity <= 0.0F) {
+    if (!node.visible || opacity <= 0.0F || (range_ && cursor_ >= range_->end)) {
       return;
     }
     gtk_snapshot_save(snapshot_);
@@ -2661,12 +2512,13 @@ private:
     CairoBatch batch{sequence, {}, {}};
     batch.commands.reserve(sequence.Commands().size());
     for (const PaintCommand& command : sequence.Commands()) {
-      if (!std::holds_alternative<PlacePlatformViewCommand>(command) && command_range_.has_value()) {
-        const std::size_t index = command_cursor_++;
-        const std::size_t end = command_range_->first + command_range_->second;
-        if (index < command_range_->first || index >= end) {
-          continue;
-        }
+      if (range_) {
+        if (std::holds_alternative<PlacePlatformViewCommand>(command)) continue;
+        const auto index = cursor_++;
+        const bool stack_command = std::holds_alternative<PushClipCommand>(command) ||
+            std::holds_alternative<PushPathClipCommand>(command) || std::holds_alternative<PopClipCommand>(command) ||
+            std::holds_alternative<PushTransformCommand>(command) || std::holds_alternative<PopTransformCommand>(command);
+        if (!stack_command && (index < range_->first || index >= range_->end)) continue;
       }
       std::visit([this, &batch, &command](const auto& value) { DrawCommand(batch, command, value); }, command);
     }
@@ -2730,6 +2582,8 @@ private:
     g_object_unref(acquired.texture);
   }
 
+  void DrawCommand(CairoBatch&, const PaintCommand&, const DrawBackdropCommand&) {}
+
   void DrawCommand(CairoBatch& batch, const PaintCommand&, const PushClipCommand& command) {
     Flush(batch);
     PushClip(command);
@@ -2758,17 +2612,10 @@ private:
 
   void DrawCommand(CairoBatch& batch, const PaintCommand&, const PlacePlatformViewCommand& command) {
     Flush(batch);
-    if (command_range_.has_value()) {
-      return;
-    }
     if (!platform_views_) {
       throw std::logic_error("HuxerUI GTK PlatformView composition requires its window host");
     }
     platform_views_->SnapshotView(snapshot_, command);
-  }
-
-  void DrawCommand(CairoBatch&, const PaintCommand&, const DrawBackdropCommand&) {
-    throw std::logic_error("HuxerUI Linux backdrop requires complete scene capture");
   }
 
   void Flush(CairoBatch& batch) {
@@ -2823,8 +2670,8 @@ private:
   LinuxRenderer::Impl& impl_;
   GtkSnapshot* snapshot_ = nullptr;
   const LinuxPlatformViews* platform_views_;
-  std::optional<std::pair<std::size_t, std::size_t>> command_range_;
-  std::size_t command_cursor_ = 0;
+  std::optional<RasterRange> range_;
+  std::size_t cursor_ = 0;
 };
 
 } // namespace
@@ -2927,74 +2774,80 @@ std::unique_ptr<TextLayoutBackend> LinuxRenderer::CreatePlatformTextLayout(
   return std::make_unique<PangoTextLayout>(impl_->context, text, style, max_width, options);
 }
 
-void LinuxRenderer::Snapshot(GtkSnapshot* snapshot, const RenderFrame& frame, const LinuxPlatformViews* platform_views) {
+void LinuxRenderer::Snapshot(GtkSnapshot* snapshot, const RenderFrame& frame, const LinuxPlatformViews* platform_views,
+                             Size viewport, float scale) {
   if (snapshot == nullptr) {
     throw std::invalid_argument("HuxerUI Linux renderer requires a GTK snapshot");
   }
-  impl_->backdrop_stats = {};
-  ValidateBackdropScene(frame.scene);
-  if (RenderSceneHasBackdropEffects(frame.scene.root)) {
-    SnapshotBackdropScene(*impl_, snapshot, frame);
-  } else {
-    if (impl_->backdrop_frame) {
-      g_object_unref(impl_->backdrop_frame);
-      impl_->backdrop_frame = nullptr;
-      impl_->backdrop_root = nullptr;
-    }
-    impl_->backdrop_gl.reset();
-    SnapshotScenePainter(*impl_, snapshot, platform_views).Draw(frame.scene);
-  }
-}
-
-LinuxBackdropStats LinuxRenderer::BackdropStats() const noexcept {
-  return impl_ ? impl_->backdrop_stats : LinuxBackdropStats{};
-}
-
-void LinuxRenderer::SetDeviceScale(float scale) {
-  if (!std::isfinite(scale) || scale <= 0.0F) {
-    throw std::invalid_argument("HuxerUI Linux renderer scale must be finite and positive");
-  }
-  impl_->device_scale = scale;
-}
-
-void LinuxRenderer::SetViewport(Size viewport) {
-  if (!std::isfinite(viewport.width) || !std::isfinite(viewport.height) ||
-      viewport.width < 0.0F || viewport.height < 0.0F) {
-    throw std::invalid_argument("HuxerUI Linux renderer viewport must be finite and non-negative");
-  }
-  impl_->viewport = viewport;
-}
-
-void LinuxRenderer::SetDisplay(::GdkDisplay* display) {
-  if (impl_->display != display) {
-    impl_->backdrop_gl.reset();
-    impl_->backdrop_gl_unavailable = false;
-    if (impl_->backdrop_frame != nullptr) {
-      g_object_unref(impl_->backdrop_frame);
-      impl_->backdrop_frame = nullptr;
-      impl_->backdrop_root = nullptr;
-    }
-  }
-  impl_->display = display;
-}
-
-void LinuxRenderer::SnapshotSlice(GtkSnapshot* snapshot, const RenderFrame& frame, std::size_t first_command,
-                                 std::size_t command_count) {
-  if (snapshot == nullptr) {
-    throw std::invalid_argument("HuxerUI Linux renderer requires a GTK snapshot");
-  }
-  ValidateBackdropSceneSlice(frame.scene, first_command, command_count);
-  if (command_count == 0) {
+  SnapshotScenePainter painter(*impl_, snapshot, platform_views);
+  if (!RenderSceneHasBackdrop(frame.scene.root) || viewport.width <= 0 || viewport.height <= 0 ||
+      scale <= 0 || viewport.width * scale > 16384 || viewport.height * scale > 16384) {
+    painter.Draw(frame.scene);
     return;
   }
-  if (RenderSceneHasBackdropEffects(frame.scene.root)) {
-    if (first_command != 0) {
-      throw std::logic_error("HuxerUI backdrop effects cannot sample native drawing slices");
+
+  const auto composition = BuildRenderComposition(frame.scene);
+  const auto width = static_cast<int>(std::ceil(viewport.width * scale));
+  const auto height = static_cast<int>(std::ceil(viewport.height * scale));
+  const auto bounds = GrapheneRect({0, 0, viewport.width, viewport.height});
+  std::vector<std::size_t> backdrops;
+  const auto texture_ranges = SnapshotTextureRanges(*frame.scene.root, backdrops);
+  const auto draw_raster = [&](std::size_t first, std::size_t end, std::size_t& snapshot_start) {
+    const auto candidate = std::ranges::lower_bound(backdrops, first);
+    if (candidate == backdrops.end() || *candidate >= end) return;
+    const RasterRange range{first, end};
+    const auto batches = PlanBackdropBatches(*frame.scene.root, first, end - first, 1.0F / scale);
+    if (batches.empty()) return;
+    CairoSurfaceHandle image{cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height)};
+    if (cairo_surface_status(image.surface) != CAIRO_STATUS_SUCCESS) return;
+    // Replay ordinary paint and intervening textures together until a readable surface is needed.
+    if (snapshot_start < first) {
+      painter.Draw(frame.scene, RasterRange{snapshot_start, first});
     }
-    Snapshot(snapshot, frame);
-    return;
+    snapshot_start = end;
+    auto* context = cairo_create(image.surface);
+    cairo_scale(context, scale, scale);
+    BackdropScenePainter(*impl_, context, range, scale, batches).DrawNode(*frame.scene.root);
+    cairo_destroy(context);
+    cairo_surface_flush(image.surface);
+    const int stride = cairo_image_surface_get_stride(image.surface);
+    // GBytes keeps the Cairo surface alive while GTK can still read its pixels.
+    GBytes* bytes = g_bytes_new_with_free_func(
+        cairo_image_surface_get_data(image.surface), std::size_t(stride) * height,
+        [](void* surface) { cairo_surface_destroy(static_cast<cairo_surface_t*>(surface)); },
+        cairo_surface_reference(image.surface));
+    GdkTexture* texture = gdk_memory_texture_new(width, height, GDK_MEMORY_DEFAULT, bytes, stride);
+    gtk_snapshot_append_texture(snapshot, texture, &bounds);
+    g_object_unref(texture);
+    g_bytes_unref(bytes);
+  };
+
+  auto texture = texture_ranges.begin();
+  for (const auto& layer : composition.layers) {
+    if (const auto* native = std::get_if<PlatformViewPlacement>(&layer)) {
+      if (!platform_views) throw std::logic_error("HuxerUI GTK PlatformView composition requires its window host");
+      platform_views->SnapshotView(snapshot, *native->command, true);
+      continue;
+    }
+    const auto& slice = std::get<RenderSlice>(layer);
+    std::size_t first = slice.first_command;
+    const std::size_t end = first + slice.command_count;
+    std::size_t snapshot_start = first;
+    while (texture != texture_ranges.end() && texture->first < end) {
+      if (texture->end <= first) {
+        ++texture;
+        continue;
+      }
+      draw_raster(first, std::max(first, texture->first), snapshot_start);
+      first = std::min(end, texture->end);
+      if (first == end) break;
+      ++texture;
+    }
+    draw_raster(first, end, snapshot_start);
+    if (snapshot_start < end) {
+      painter.Draw(frame.scene, RasterRange{snapshot_start, end});
+    }
   }
-  SnapshotScenePainter(*impl_, snapshot, nullptr, std::pair{first_command, command_count}).Draw(frame.scene);
 }
 
 } // namespace huxerui::detail
