@@ -257,7 +257,8 @@ private:
     const PlatformDialogFilter platform_filter(filter);
     // This backend creates path-backed references, so virtual Shell items without a filesystem path
     // cannot be accepted. Actual type and write access are checked when the local state is constructed.
-    FILEOPENDIALOGOPTIONS options = FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM;
+    FILEOPENDIALOGOPTIONS options =
+        FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR;
     if (directory) {
       options |= FOS_PICKFOLDERS;
     }
@@ -376,7 +377,7 @@ private:
     ConfigureDialog(
         dialog.Get(),
         platform_filter,
-        FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT | FOS_NOREADONLYRETURN
+        FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT | FOS_NOREADONLYRETURN | FOS_NOCHANGEDIR
     );
     if (!options.suggested_name.empty()) {
       const std::optional<std::wstring> suggested_name = StrictUtf8ToWide(options.suggested_name);

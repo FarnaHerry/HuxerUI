@@ -82,7 +82,8 @@ std::shared_ptr<WindowDrag> LocalApplicationDrag(GdkDrop* drop) {
   return drag ? *drag : nullptr;
 }
 
-constexpr float kDipsPerScrollStep = 40.0F;
+// Match Windows' 120 DIPs per standard mouse wheel detent (WM_MOUSEWHEEL / WHEEL_DELTA).
+constexpr float kDipsPerScrollStep = 120.0F;
 
 struct LinuxWindowReference {
   GWeakRef window;
@@ -1793,10 +1794,9 @@ private:
     g_signal_connect(drop, "drop", G_CALLBACK(ApplicationDragDropped), this);
     gtk_widget_add_controller(input_area_, GTK_EVENT_CONTROLLER(drop));
 
-    GtkEventController* scroll = gtk_event_controller_scroll_new(
-        static_cast<GtkEventControllerScrollFlags>(GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES |
-                                                   GTK_EVENT_CONTROLLER_SCROLL_DISCRETE)
-    );
+    // Keep smooth scrolling enabled so touchpads report surface-pixel deltas and
+    // high-resolution wheels report fractional detent deltas without discrete quantization.
+    GtkEventController* scroll = gtk_event_controller_scroll_new(GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES);
     gtk_event_controller_set_propagation_phase(scroll, GTK_PHASE_CAPTURE);
     g_signal_connect(scroll, "scroll-begin", G_CALLBACK(ScrollBegan), this);
     g_signal_connect(scroll, "scroll", G_CALLBACK(Scrolled), this);
@@ -2722,10 +2722,11 @@ private:
     if (self.IsInitialized()) {
       GdkEvent* event = gtk_event_controller_get_current_event(GTK_EVENT_CONTROLLER(controller));
       const GdkModifierType state = event ? gdk_event_get_modifier_state(event) : GdkModifierType{};
-      const bool touchpad = IsTouchpadScroll(controller) ||
-                            (event != nullptr && gdk_scroll_event_get_unit(event) == GDK_SCROLL_UNIT_SURFACE);
-      const float scale = gtk_event_controller_scroll_get_unit(controller) == GDK_SCROLL_UNIT_WHEEL
-                              ? kDipsPerScrollStep : 1.0F;
+      const GdkScrollUnit unit =
+          event != nullptr ? gdk_scroll_event_get_unit(event)
+                           : gtk_event_controller_scroll_get_unit(controller);
+      const bool touchpad = IsTouchpadScroll(controller) || unit == GDK_SCROLL_UNIT_SURFACE;
+      const float scale = unit == GDK_SCROLL_UNIT_SURFACE ? 1.0F : kDipsPerScrollStep;
       const Point consumed = self.UiWindow::HandleScrollInput({
           self.last_pointer_position_,
           static_cast<float>(dx) * scale,
