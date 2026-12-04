@@ -466,17 +466,23 @@ View NestedRefreshBoxApp() {
       .OnRefresh([] { ++refresh_requests; });
 }
 
-/// Style that keeps the pulled content exactly where it is: only the indicator follows the finger.
 View StationaryContentRefreshBoxApp() {
+  auto refreshing = UseState(false);
+  refresh_box_refreshing = refreshing;
   ThemeDefinition definition = FlatThemeDefinition();
   huxerui::RefreshBoxStyle style = ThemeDefinitionValue<huxerui::RefreshBoxStyle>(definition);
-  style.move_content = false;
+  style.move_content_on_pull = false;
   refresh_indicator_radius = style.container_size * 0.5F;
   definition.Set(style);
   return Theme {
     std::move(definition),
-    RefreshBox(Spacer().With(huxerui::Frame{100.0F, 100.0F}), false)
-        .OnRefresh([] { ++refresh_requests; }),
+    RefreshBox(Spacer().With(huxerui::Frame{100.0F, 100.0F}), refreshing)
+        .OnRefresh([refreshing] {
+          ++refresh_requests;
+          if (accept_refresh_requests) {
+            refreshing = true;
+          }
+        }),
   };
 }
 
@@ -1921,8 +1927,6 @@ TEST_CASE("RefreshBox receives only the pull remaining after nested content reac
   REQUIRE(refresh_requests == 1);
 }
 
-/// Reports the refresh indicator container: the only plain circle RefreshBox draws above its content.
-/// Its radius comes from the style, so the test reads it back from the same definition the app uses.
 std::optional<float> RefreshIndicatorCenterY(const FlattenedScene& scene) {
   std::optional<float> center_y;
   for (const PaintCommand& command : scene.Commands()) {
@@ -1934,8 +1938,6 @@ std::optional<float> RefreshIndicatorCenterY(const FlattenedScene& scene) {
   return center_y;
 }
 
-/// The Theme that carries the style is an ancestor of the RefreshBox, so the refresh node is the first
-/// scroll container below the root rather than the root itself.
 const detail::MountedNode* FindScrollNode(const detail::MountedNode& node) {
   if (node.scroll_state) {
     return &node;
@@ -1952,6 +1954,7 @@ const detail::MountedNode* FindScrollNode(const detail::MountedNode& node) {
 
 TEST_CASE("RefreshBox keeps content stationary while the indicator follows the pull") {
   refresh_requests = 0;
+  accept_refresh_requests = true;
   TestPlatform platform;
   platform.platform_resources = BuiltinTestResources();
   UiWindow runtime{StationaryContentRefreshBoxApp, platform};
@@ -1969,7 +1972,6 @@ TEST_CASE("RefreshBox keeps content stationary while the indicator follows the p
   REQUIRE(FindScrollNode(*runtime.RootNode())->scroll_state->Motion(Axis::Vertical).overscroll_offset < 0.0F);
   const std::optional<float> short_indicator = RefreshIndicatorCenterY(runtime.BuildFrame());
   REQUIRE(short_indicator.has_value());
-  // The pull is stored as overscroll, and the descendant translation must not follow it.
   REQUIRE(content_y() == Catch::Approx(0.0F));
 
   runtime.HandlePointerEvent({PointerEventType::Move, 501, {50.0F, 240.0F}, PointerDeviceKind::Touch});
@@ -1980,9 +1982,20 @@ TEST_CASE("RefreshBox keeps content stationary while the indicator follows the p
 
   runtime.HandlePointerEvent({PointerEventType::Up, 501, {50.0F, 240.0F}, PointerDeviceKind::Touch});
   REQUIRE(refresh_requests == 1);
-  // While refreshing the content is still in place and the indicator stays visible.
-  REQUIRE(content_y() == Catch::Approx(0.0F));
-  REQUIRE(RefreshIndicatorCenterY(runtime.BuildFrame()).has_value());
+  REQUIRE(refresh_box_refreshing.Get());
+  for (int frame = 0; frame < 4; ++frame) {
+    platform.AdvanceTime(0.1);
+    REQUIRE(RefreshIndicatorCenterY(runtime.BuildFrame()).has_value());
+    REQUIRE(content_y() == Catch::Approx(0.0F));
+  }
+
+  refresh_box_refreshing = false;
+  for (int frame = 0; frame < 4; ++frame) {
+    platform.AdvanceTime(0.1);
+    runtime.BuildFrame();
+    REQUIRE(content_y() == Catch::Approx(0.0F));
+  }
+  REQUIRE_FALSE(RefreshIndicatorCenterY(runtime.BuildFrame()).has_value());
 }
 
 TEST_CASE("RefreshBox validates its required content") {

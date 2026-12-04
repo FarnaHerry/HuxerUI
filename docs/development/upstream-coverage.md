@@ -7,8 +7,8 @@ Its purpose is to stop repeated audits and accidental re-submission of behavior 
 
 - Upstream remote: `upstream` (`https://github.com/HuxerUI/HuxerUI.git`).
 - Fork integration branch: `farna/main`.
-- Last merged upstream commit: `aece3744` (`feat(rendering): add cross-platform backdrop filters (#206)`).
-- Last audit date: 2026-12-03.
+- Last merged upstream commit: `f52ce2e0` (`fix(combo-box): reopen dismissed suggestions on tap (#207)`).
+- Last audit date: 2026-12-04.
 
 Line numbers and commit SHAs in this document are evidence at the baseline.
 Prefer symbol names and focused diff checks when the baseline moves.
@@ -61,6 +61,9 @@ When a fork-only capability creates the state, the fix belongs with that capabil
 | Windows 7 DirectComposition declarations | `14c5b996` | Upstream `c67c42c2` declares the DirectComposition types needed by the Windows 7 compatibility renderer | Drop the fork patch; the shared declaration now matches upstream. |
 | Staged-versus-host runtime dependency conflicts | `cdffec57`, `9e67114e`, `03b438c6` | Upstream `bf186b86` (PR [#192](https://github.com/HuxerUI/HuxerUI/pull/192)) takes the staging root as a positional scan argument, compares only bundled copies for the hash check, and appends every candidate to the resolved list so final verification still rejects external copies | Drop the fork duplicate. Merge `6f730fd6` adopted the upstream implementation, so `_huxerui_runtime_scan` no longer parses `STAGING_ROOT` and no longer carries a separate staged/external split. |
 | Windows DWM corner request with older SDKs | `e8be9126` | Upstream `b235b074` requests `DWMWA_WINDOW_CORNER_PREFERENCE` (33) with `DWMWCP_ROUND` (2) through local `DWORD` constants when the SDK lacks the typed identifiers | Drop the fork duplicate. Merge `3fa29a3c` adopted the upstream code, so `win32_adapter.cpp` no longer defines `kDwmWindowCornerPreference` or `kDwmWindowCornerRound`. |
+| Host-tool static runtime option | `32666c44` | Upstream `6bce44ee` (PR [#208](https://github.com/HuxerUI/HuxerUI/pull/208)) adds `HUXERUI_HOST_TOOLS_STATIC_RUNTIME` defaulting to `ON` in `tools/codegen` and `tools/resource_compiler` | Drop the fork duplicate; upstream now matches identically. |
+| RefreshBox stationary content on pull | `16323d5a`, `0b6400c0` | Upstream `fd508479` (PR [#209](https://github.com/HuxerUI/HuxerUI/pull/209)) adds `RefreshBoxStyle::move_content_on_pull` (default `true`) and cancels descendant overscroll translation when `false` | Adopted upstream field name `move_content_on_pull` and tests; removed the old `move_content` name. |
+| ComboBox reopen dismissed suggestions on tap | `780514a7` | Upstream `f52ce2e0` (PR [#207](https://github.com/HuxerUI/HuxerUI/pull/207)) reopens dismissed suggestions on a confirmed tap and distinguishes taps from drags across the editor | Adopted upstream implementation, shared-tap rejection, and tests. |
 
 Windows owns taskbar visibility for fullscreen windows.
 The shell hides the taskbar when a window enters fullscreen while it is already the foreground window, and keeps it hidden across later focus changes; a window that enters fullscreen while backgrounded leaves the taskbar visible and later activation does not re-evaluate.
@@ -91,7 +94,6 @@ The list is a re-audit shortcut, not a roadmap or a promise to upstream every it
 | Area | Fork evidence | Status at 2026-11-15 |
 |---|---|---|
 | Linux custom-chrome resize band | `ResolveLinuxResizeEdge` | Fork-only interaction choice: 6-DIP band, 16-DIP corner directions within that band; upstream uses a 10-DIP band and 14-DIP square corners |
-| RefreshBox `move_content` and overscroll cancellation | `16323d5a`, `0b6400c0` | Fork-only |
 | GTK retired-window reclaim and callback detachment | `99fd7ba2` | Fork-only architecture: upstream lacks `DiscardHost`/`CanDiscardHost` and retires a Runtime-owned window from `MaintainWindows` before destroying it; `LinuxUiWindow::Cleanup` already resets text input and clears the canvas data pointer. Most of `99fd7ba2` depends on fork-only `ReleaseRetiredWindow`/`RetireOwned`. Recheck only with a concrete upstream repro; the file-picker `GWeakRef` is the only candidate that may stand alone. |
 | macOS native-input task and frame-commit deferral | `785eb892`, `7f0ffc9f` | Fork-only |
 | macOS native quit reply | `ca6d413d` | Covered by upstream `d9c430fc`; keep the fork's direct-path loop wake only |
@@ -102,7 +104,6 @@ The list is a re-audit shortcut, not a roadmap or a promise to upstream every it
 | Immutable shared HTTP request body | `329d75e2` | Fork-only capability |
 | Unchanged-text measurement memo | `794c038`, `TextMeasurementMemo` | Removed in favor of upstream's platform paragraph cache (`ad28dd34`). Do not reintroduce a second cache layer at the mounted node. |
 | Pager release-distance and velocity thresholds | `329d75e2` | Fork-only interaction choice; the upstream author confirmed that configurable tuning will be opened later (2026-11-11). Do not submit a separate PR. |
-| Host-tool static runtime option | `32666c44` | Fork-only build portability |
 | Optional X11 linkage across CMake and mcpp | `ad73d2b7` | Fork-only Linux placement support. Pointer pass-through uses upstream GDK input regions. |
 | `WindowTitleBar` Objective-C++ brace initialization | `3e16bf4c` | Fork-only compiler compatibility |
 
