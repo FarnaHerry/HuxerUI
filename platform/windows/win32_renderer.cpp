@@ -305,14 +305,17 @@ float4 main(uint index : SV_VertexID) : SV_POSITION {
       resample_ = PixelShader(device, R"(
 float4 huxerui_backdrop(HuxerUIBackdropInput data) {
   const float2 uv = data.position / hui_capture_size.xy;
+  float4 color = float4(0.0, 0.0, 0.0, 0.0);
   if (hui_blur.x == 0.0 && hui_blur.y == 0.0) {
-    return hui_sharp.SampleLevel(hui_sampler, uv, 0.0);
+    color = hui_sharp.SampleLevel(hui_sampler, uv, 0.0);
+  } else {
+    color = hui_sharp.SampleLevel(hui_sampler, uv + float2(-hui_blur.x, -hui_blur.y), 0.0);
+    color += hui_sharp.SampleLevel(hui_sampler, uv + float2(hui_blur.x, -hui_blur.y), 0.0);
+    color += hui_sharp.SampleLevel(hui_sampler, uv + float2(-hui_blur.x, hui_blur.y), 0.0);
+    color += hui_sharp.SampleLevel(hui_sampler, uv + float2(hui_blur.x, hui_blur.y), 0.0);
+    color *= 0.25;
   }
-  float4 color = hui_sharp.SampleLevel(hui_sampler, uv + float2(-hui_blur.x, -hui_blur.y), 0.0);
-  color += hui_sharp.SampleLevel(hui_sampler, uv + float2(hui_blur.x, -hui_blur.y), 0.0);
-  color += hui_sharp.SampleLevel(hui_sampler, uv + float2(-hui_blur.x, hui_blur.y), 0.0);
-  color += hui_sharp.SampleLevel(hui_sampler, uv + float2(hui_blur.x, hui_blur.y), 0.0);
-  return color * 0.25;
+  return color;
 }
 )", 0);
     }
