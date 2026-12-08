@@ -309,4 +309,192 @@ TEST_CASE("LinuxNativeEmptyDamageSkipsRedundantQueueDraw", "[.][linux-native][wi
   REQUIRE(scenario.completed);
 }
 
+namespace {
+
+void VerifyNoFractionalY2DTranslate(GskRenderNode* node) {
+  if (node == nullptr) return;
+  switch (gsk_render_node_get_node_type(node)) {
+  case GSK_TRANSFORM_NODE: {
+    GskTransform* transform = gsk_transform_node_get_transform(node);
+    if (gsk_transform_get_category(transform) == GSK_TRANSFORM_CATEGORY_2D_TRANSLATE) {
+      float dx = 0.0F;
+      float dy = 0.0F;
+      gsk_transform_to_translate(transform, &dx, &dy);
+      SurfaceScenario::Check(dy == std::floor(dy), "live canvas emitted fractional-Y 2D_TRANSLATE GskTransformNode");
+    }
+    VerifyNoFractionalY2DTranslate(gsk_transform_node_get_child(node));
+    break;
+  }
+  case GSK_CONTAINER_NODE: {
+    const guint count = gsk_container_node_get_n_children(node);
+    for (guint i = 0; i < count; ++i) VerifyNoFractionalY2DTranslate(gsk_container_node_get_child(node, i));
+    break;
+  }
+  case GSK_CLIP_NODE:
+    VerifyNoFractionalY2DTranslate(gsk_clip_node_get_child(node));
+    break;
+  case GSK_ROUNDED_CLIP_NODE:
+    VerifyNoFractionalY2DTranslate(gsk_rounded_clip_node_get_child(node));
+    break;
+  case GSK_OPACITY_NODE:
+    VerifyNoFractionalY2DTranslate(gsk_opacity_node_get_child(node));
+    break;
+  case GSK_FILL_NODE:
+    VerifyNoFractionalY2DTranslate(gsk_fill_node_get_child(node));
+    break;
+  case GSK_STROKE_NODE:
+    VerifyNoFractionalY2DTranslate(gsk_stroke_node_get_child(node));
+    break;
+  case GSK_BLUR_NODE:
+    VerifyNoFractionalY2DTranslate(gsk_blur_node_get_child(node));
+    break;
+  default:
+    break;
+  }
+}
+
+struct FractionalYDiffScenario {
+  UiWindow* window = nullptr;
+  std::optional<ApplicationHandle> application;
+  std::exception_ptr failure;
+  bool completed = false;
+  int stage = 0;
+  int settle = 0;
+  bool move_right = false;
+  bool moved_right = false;
+  std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+
+  struct IndicatorSpec {
+    FractionalYDiffScenario* scenario = nullptr;
+
+    struct Extension final : NodeExtension {
+      Extension(ViewNode&, const IndicatorSpec& spec) : scenario_(spec.scenario) {}
+      void Update(ViewNode&, const IndicatorSpec& spec) { scenario_ = spec.scenario; }
+
+      FrameResult OnFrame(ViewNode&, const FrameInfo&) override {
+        if (scenario_ != nullptr && scenario_->move_right && !scenario_->moved_right) {
+          scenario_->moved_right = true;
+          InvalidatePaint(PaintInvalidation::Foreground);
+          return {};
+        }
+        return {.wake_after = 0.016};
+      }
+
+      void PaintAboveContent(const ViewNode&, PaintContext& paint) const override {
+        const float x = (scenario_ != nullptr && scenario_->moved_right) ? 100.0F : 20.0F;
+        paint.DrawRect({x, 30.0F, 60.0F, 2.0F}, Color::Rgb(56, 189, 248));
+      }
+
+      FractionalYDiffScenario* scenario_ = nullptr;
+    };
+
+    bool operator==(const IndicatorSpec&) const = default;
+  };
+
+  bool Advance() {
+    SurfaceScenario::Check(std::chrono::steady_clock::now() < deadline, "native fractional-Y diff probe timed out");
+    if (!window || !application) return false;
+    const auto geometry = linux::NativeGeometry(*window);
+    if (!geometry.surface) return false;
+    GtkNative* native = gtk_native_get_for_surface(geometry.surface);
+    GtkWidget* canvas = gtk_window_get_child(GTK_WINDOW(native));
+    if (!canvas || !gtk_widget_get_mapped(canvas)) return false;
+
+    const auto check_snapshot = [&](GtkWidget* widget) {
+      GdkPaintable* p = gtk_widget_paintable_new(widget);
+      GtkSnapshot* snap = gtk_snapshot_new();
+      gdk_paintable_snapshot(p, GDK_SNAPSHOT(snap), gtk_widget_get_width(widget), gtk_widget_get_height(widget));
+      g_object_unref(p);
+      GskRenderNode* node = gtk_snapshot_free_to_node(snap);
+      SurfaceScenario::Check(node != nullptr, "native fractional-Y canvas produced null snapshot");
+      VerifyNoFractionalY2DTranslate(node);
+      gsk_render_node_unref(node);
+    };
+
+    if (stage == 0) {
+      if (++settle < 5) return false;
+      check_snapshot(canvas);
+      // Indicator covers canvas y = [78.5, 80.5] (rows 78, 79, 80) at x = [20, 80].
+      const std::uint32_t bg = SurfaceScenario::Pixel(canvas, 50, 77);
+      SurfaceScenario::Check(SurfaceScenario::Pixel(canvas, 50, 78) != bg, "initial bar top row missing");
+      SurfaceScenario::Check(SurfaceScenario::Pixel(canvas, 50, 79) != bg, "initial bar middle row missing");
+      SurfaceScenario::Check(SurfaceScenario::Pixel(canvas, 50, 80) != bg, "initial bar bottom row missing");
+      move_right = true;
+      stage = 1;
+      settle = 0;
+      return false;
+    }
+    if (!moved_right || ++settle < 5) return false;
+    check_snapshot(canvas);
+    const std::uint32_t bg = SurfaceScenario::Pixel(canvas, 50, 77);
+    SurfaceScenario::Check(SurfaceScenario::Pixel(canvas, 50, 80) == bg, "stale 1px ghost remained on old bottom row");
+    SurfaceScenario::Check(SurfaceScenario::Pixel(canvas, 130, 78) != bg, "moved bar top row missing");
+    SurfaceScenario::Check(SurfaceScenario::Pixel(canvas, 130, 80) != bg, "moved bar bottom row missing");
+    return true;
+  }
+};
+
+FractionalYDiffScenario* fractional_y_scenario = nullptr;
+
+View FractionalYDiffProbeContent() {
+  Lifecycle([] {
+    fractional_y_scenario->window = OpenPlatformModule<UiWindow*>("test/native-fractional-y-diff");
+    fractional_y_scenario->application = UseApplication();
+    return [] {};
+  });
+  return Column {
+    Stack {}.With(Frame{.width = 200.0F, .height = 48.5F}, Background(Color::Rgb(15, 23, 42))),
+    Stack {
+      Canvas([](PaintContext& paint, Size size) {
+        paint.DrawRect({0.0F, 0.0F, size.width, size.height}, Color::Rgb(24, 30, 44));
+      }).With(Frame{.width = 200.0F, .height = 111.5F}),
+      Stack {}
+          .With(Frame{.width = 200.0F, .height = 111.5F})
+          .With(FractionalYDiffScenario::IndicatorSpec{fractional_y_scenario}),
+    }.With(Frame{.width = 200.0F, .height = 111.5F}),
+  }.With(Spacing(0.0F), Frame{.width = 200.0F, .height = 160.0F});
+}
+
+} // namespace
+
+TEST_CASE("LinuxNativeFractionalYIndicatorUpdatesWithoutDiffTruncation", "[.][linux-native][window-surface]") {
+  FractionalYDiffScenario scenario;
+  fractional_y_scenario = &scenario;
+  const guint timer = g_timeout_add(
+      20,
+      [](gpointer data) -> gboolean {
+        auto& state = *static_cast<FractionalYDiffScenario*>(data);
+        try {
+          if (!state.Advance()) return G_SOURCE_CONTINUE;
+          state.completed = true;
+        } catch (...) {
+          state.failure = std::current_exception();
+        }
+        if (state.application) state.application->Quit();
+        return G_SOURCE_REMOVE;
+      },
+      &scenario
+  );
+  const Application application{
+      FractionalYDiffProbeContent,
+      {
+          .window = {.title = "HuxerUI fractional-Y diff probe", .initial_size = {200, 160}},
+          .show_debug_overlay = false,
+          .application_hooks = {[](ApplicationContext& context) {
+            context.RegisterPlatformModule<UiWindow*>("test/native-fractional-y-diff",
+                                                      [](UiWindow& window) { return &window; });
+          }},
+      },
+  };
+  try {
+    static_cast<void>(detail::RunPlatformApplication(application));
+  } catch (...) {
+    if (!scenario.failure) scenario.failure = std::current_exception();
+  }
+  if (g_main_context_find_source_by_id(nullptr, timer)) g_source_remove(timer);
+  fractional_y_scenario = nullptr;
+  if (scenario.failure) std::rethrow_exception(scenario.failure);
+  REQUIRE(scenario.completed);
+}
+
 } // namespace huxerui::test

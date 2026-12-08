@@ -1536,6 +1536,7 @@ struct LinuxRenderer::Impl {
     std::uint64_t sequence_revision = 0;
     double text_dpi = 96.0;
     float scale = 1.0F;
+    float subpixel_y = 0.0F;
     GskRenderNode* render_node = nullptr;
     std::uint64_t last_used_frame = 0;
   };
@@ -1544,6 +1545,7 @@ struct LinuxRenderer::Impl {
     std::uint64_t signature = 0;
     double text_dpi = 96.0;
     float scale = 1.0F;
+    float subpixel_y = 0.0F;
     GskRenderNode* render_node = nullptr;
     std::uint64_t last_used_frame = 0;
   };
@@ -2810,6 +2812,62 @@ template <CairoPaintCommand Command> Rect CairoCommandBounds(const Command& comm
   }
 }
 
+struct SplitTranslationY {
+  float int_y = 0.0F;
+  float subpixel_y = 0.0F;
+};
+
+// Splits a vertical pure-translation step into an exact integer component pushed onto GtkSnapshot
+// and a normalized fractional phase in [0, 1) carried into child geometry/caches. This guarantees
+// GTK4 never sees a 2D_TRANSLATE GskTransformNode with fractional dy (working around GTK 4.22.5's
+// gsk_transform_node_diff integer-truncation bug when dx is integer and dy is fractional).
+SplitTranslationY SplitSubpixelY(float current_subpixel_y, float dy) noexcept {
+  const double total_y = static_cast<double>(current_subpixel_y) + static_cast<double>(dy);
+  if (!std::isfinite(total_y)) {
+    return {0.0F, 0.0F};
+  }
+  double int_y = std::floor(total_y);
+  float frac_y = static_cast<float>(total_y - int_y);
+  if (frac_y >= 1.0F) {
+    int_y += 1.0;
+    frac_y = 0.0F;
+  } else if (frac_y <= 0.0F) {
+    frac_y = 0.0F;
+  }
+  const float int_y_f = static_cast<float>(int_y);
+  return {int_y_f == 0.0F ? 0.0F : int_y_f, frac_y == 0.0F ? 0.0F : frac_y};
+}
+
+Rect ShiftRectY(Rect rect, float dy) noexcept {
+  return dy == 0.0F ? rect : Rect{rect.x, rect.y + dy, rect.width, rect.height};
+}
+
+// Matches ApplySnapshotTransform()'s exact linear branches so a near-identity transform can never
+// fall through into a pure 2D_TRANSLATE GskTransformNode carrying a fractional dy.
+bool HasNonTranslateLinear(const Transform2D& transform) noexcept {
+  if (transform.m12 == 0.0F && transform.m21 == 0.0F) {
+    return transform.m11 != 1.0F || transform.m22 != 1.0F;
+  }
+  const double m11 = transform.m11;
+  const double m12 = transform.m12;
+  const double m21 = transform.m21;
+  const double m22 = transform.m22;
+  const double sx = std::hypot(m11, m12);
+  if (sx <= 1e-6) {
+    return true;
+  }
+  const double c = m11 / sx;
+  const double s = m12 / sx;
+  const double r12 = c * m21 + s * m22;
+  const double sy = -s * m21 + c * m22;
+  if (std::abs(sy) <= 1e-6) {
+    return true;
+  }
+  constexpr double kRadToDeg = 180.0 / kPi;
+  const double angle_deg = std::atan2(m12, m11) * kRadToDeg;
+  return std::abs(angle_deg) > 1e-6 || std::abs(r12) > 1e-6 || std::abs(sx - 1.0) > 1e-6 || std::abs(sy - 1.0) > 1e-6;
+}
+
 void ApplySnapshotTransform(GtkSnapshot* snapshot, const Transform2D& transform) {
   if (transform.IsIdentity()) {
     return;
@@ -2926,34 +2984,34 @@ GskStroke* CreateGskStroke(const StrokeStyle& style) {
   return stroke;
 }
 
-GskPath* CreateGskPath(const Path& path) {
+GskPath* CreateGskPath(const Path& path, float offset_y = 0.0F) {
   GskPathBuilder* builder = gsk_path_builder_new();
   for (const PathElement& element : InternalAccess::Elements(path)) {
     switch (element.verb) {
     case PathVerb::MoveTo:
-      gsk_path_builder_move_to(builder, element.points[0].x, element.points[0].y);
+      gsk_path_builder_move_to(builder, element.points[0].x, element.points[0].y + offset_y);
       break;
     case PathVerb::LineTo:
-      gsk_path_builder_line_to(builder, element.points[0].x, element.points[0].y);
+      gsk_path_builder_line_to(builder, element.points[0].x, element.points[0].y + offset_y);
       break;
     case PathVerb::QuadraticTo:
       gsk_path_builder_quad_to(
           builder,
           element.points[0].x,
-          element.points[0].y,
+          element.points[0].y + offset_y,
           element.points[1].x,
-          element.points[1].y
+          element.points[1].y + offset_y
       );
       break;
     case PathVerb::CubicTo:
       gsk_path_builder_cubic_to(
           builder,
           element.points[0].x,
-          element.points[0].y,
+          element.points[0].y + offset_y,
           element.points[1].x,
-          element.points[1].y,
+          element.points[1].y + offset_y,
           element.points[2].x,
-          element.points[2].y
+          element.points[2].y + offset_y
       );
       break;
     case PathVerb::Close:
@@ -3710,6 +3768,8 @@ public:
   void Draw(std::optional<RasterRange> range = std::nullopt, std::optional<Rect> clip_override = std::nullopt) {
     range_ = range;
     cursor_ = 0;
+    subpixel_y_ = 0.0F;
+    has_non_translate_transform_ = false;
     if (clip_override.has_value()) {
       active_clip_ = *clip_override;
     } else if (viewport_.width > 0.0F && viewport_.height > 0.0F) {
@@ -3730,6 +3790,46 @@ private:
     std::vector<const PaintCommand*> commands;
     Rect bounds;
   };
+
+  struct SequenceTransformState {
+    std::optional<Rect> active_clip;
+    float subpixel_y = 0.0F;
+    bool has_non_translate_transform = false;
+  };
+
+  void ApplyNodeTransform(Point offset, const Transform2D& transform) {
+    if (!has_non_translate_transform_) {
+      if (!HasNonTranslateLinear(transform)) {
+        const float dx = offset.x + transform.translate_x;
+        const float dy = offset.y + transform.translate_y;
+        const SplitTranslationY split = SplitSubpixelY(subpixel_y_, dy);
+        if (dx != 0.0F || split.int_y != 0.0F) {
+          const graphene_point_t pt{dx, split.int_y};
+          gtk_snapshot_translate(snapshot_, &pt);
+        }
+        subpixel_y_ = split.subpixel_y;
+        return;
+      }
+      // Flush pending vertical subpixel phase before a non-translate linear transform because
+      // T(0, subpixel_y) * M does not commute with M * T(0, subpixel_y). The combined snapshot
+      // transform becomes 2D_AFFINE / 2D rather than 2D_TRANSLATE, so GTK4 diff stays exact.
+      const float tx = offset.x;
+      const float ty = static_cast<float>(static_cast<double>(subpixel_y_) + static_cast<double>(offset.y));
+      if (tx != 0.0F || ty != 0.0F) {
+        const graphene_point_t pt{tx, ty};
+        gtk_snapshot_translate(snapshot_, &pt);
+      }
+      ApplySnapshotTransform(snapshot_, transform);
+      subpixel_y_ = 0.0F;
+      has_non_translate_transform_ = true;
+      return;
+    }
+    if (offset.x != 0.0F || offset.y != 0.0F) {
+      const graphene_point_t pt{offset.x, offset.y};
+      gtk_snapshot_translate(snapshot_, &pt);
+    }
+    ApplySnapshotTransform(snapshot_, transform);
+  }
 
   void IntersectActiveClip(Rect rect) noexcept {
     if (active_clip_) {
@@ -3759,13 +3859,10 @@ private:
       return;
     }
 
+    const float saved_subpixel_y = subpixel_y_;
+    const bool saved_has_non_translate = has_non_translate_transform_;
     gtk_snapshot_save(snapshot_);
-    if (node.offset.x != 0.0F || node.offset.y != 0.0F) {
-      graphene_point_t offset;
-      graphene_point_init(&offset, node.offset.x, node.offset.y);
-      gtk_snapshot_translate(snapshot_, &offset);
-    }
-    ApplySnapshotTransform(snapshot_, node.transform);
+    ApplyNodeTransform(node.offset, node.transform);
 
     const bool range_covers_subtree =
         !range_ || (cursor_ >= range_->first && cursor_ + meta.raster_command_count <= range_->end);
@@ -3778,7 +3875,8 @@ private:
     if (meta.subtree_cacheable && worth_subtree_cache && range_covers_subtree && clip_allows_subtree_cache) {
       auto it = impl_.subtree_nodes.find(node.id);
       if (it != impl_.subtree_nodes.end() && it->second.signature == meta.subtree_signature &&
-          it->second.text_dpi == text_dpi_ && it->second.scale == scale_) {
+          it->second.text_dpi == text_dpi_ && it->second.scale == scale_ &&
+          it->second.subpixel_y == subpixel_y_) {
         it->second.last_used_frame = frame_gen_;
         meta.subtree_hit = true;
         ++impl_.stats.subtree_cache_hits;
@@ -3787,6 +3885,8 @@ private:
         }
         cursor_ += meta.raster_command_count;
         gtk_snapshot_restore(snapshot_);
+        subpixel_y_ = saved_subpixel_y;
+        has_non_translate_transform_ = saved_has_non_translate;
         active_clip_ = saved_clip;
         return;
       }
@@ -3796,6 +3896,7 @@ private:
       GtkSnapshot* const prev_snapshot = std::exchange(snapshot_, sub_snapshot);
       const std::optional<Rect> prev_clip = std::exchange(active_clip_, std::nullopt);
       const std::optional<RasterRange> prev_range = std::exchange(range_, std::nullopt);
+      const bool prev_has_non_translate = std::exchange(has_non_translate_transform_, false);
       const std::size_t prev_cursor = cursor_;
       try {
         DrawNodeBody(meta_index, opacity);
@@ -3803,15 +3904,19 @@ private:
         snapshot_ = prev_snapshot;
         active_clip_ = prev_clip;
         range_ = prev_range;
+        has_non_translate_transform_ = prev_has_non_translate;
         cursor_ = prev_cursor;
         g_object_unref(sub_snapshot);
         gtk_snapshot_restore(snapshot_);
+        subpixel_y_ = saved_subpixel_y;
+        has_non_translate_transform_ = saved_has_non_translate;
         active_clip_ = saved_clip;
         throw;
       }
       snapshot_ = prev_snapshot;
       active_clip_ = prev_clip;
       range_ = prev_range;
+      has_non_translate_transform_ = prev_has_non_translate;
       cursor_ = prev_cursor + meta.raster_command_count;
 
       GskRenderNode* built = gtk_snapshot_free_to_node(sub_snapshot);
@@ -3822,20 +3927,26 @@ private:
         if (it->second.render_node != nullptr) {
           gsk_render_node_unref(it->second.render_node);
         }
-        it->second = {meta.subtree_signature, text_dpi_, scale_, built, frame_gen_};
+        it->second = {meta.subtree_signature, text_dpi_, scale_, subpixel_y_, built, frame_gen_};
       } else if (impl_.subtree_nodes.size() < LinuxRenderer::Impl::kMaxCachedSubtreeNodes) {
         impl_.subtree_nodes.emplace(
-            node.id, LinuxRenderer::Impl::CachedSubtreeNode{meta.subtree_signature, text_dpi_, scale_, built, frame_gen_});
+            node.id,
+            LinuxRenderer::Impl::CachedSubtreeNode{
+                meta.subtree_signature, text_dpi_, scale_, subpixel_y_, built, frame_gen_});
       } else if (built != nullptr) {
         gsk_render_node_unref(built);
       }
       gtk_snapshot_restore(snapshot_);
+      subpixel_y_ = saved_subpixel_y;
+      has_non_translate_transform_ = saved_has_non_translate;
       active_clip_ = saved_clip;
       return;
     }
 
     DrawNodeBody(meta_index, opacity);
     gtk_snapshot_restore(snapshot_);
+    subpixel_y_ = saved_subpixel_y;
+    has_non_translate_transform_ = saved_has_non_translate;
     active_clip_ = saved_clip;
   }
 
@@ -3860,13 +3971,17 @@ private:
     const std::optional<Rect> children_clip = MapClipInverse(active_clip_, node.children_transform);
     if (!children_clip || !children_clip->IsEmpty()) {
       active_clip_ = children_clip;
+      const float saved_subpixel_y = subpixel_y_;
+      const bool saved_has_non_translate = has_non_translate_transform_;
       gtk_snapshot_save(snapshot_);
-      ApplySnapshotTransform(snapshot_, node.children_transform);
+      ApplyNodeTransform(Point{}, node.children_transform);
       for (std::size_t child = meta_index + 1; child < meta.subtree_end;) {
         DrawNode(child);
         child = impl_.scene_meta[child].subtree_end;
       }
       gtk_snapshot_restore(snapshot_);
+      subpixel_y_ = saved_subpixel_y;
+      has_non_translate_transform_ = saved_has_non_translate;
     } else if (range_) {
       for (std::size_t child = meta_index + 1; child < meta.subtree_end;) {
         cursor_ += impl_.scene_meta[child].raster_command_count;
@@ -3903,7 +4018,7 @@ private:
       auto it = impl_.sequence_nodes.find(key);
       if (it != impl_.sequence_nodes.end() && it->second.node_revision == node.revision &&
           it->second.sequence_revision == sequence.Revision() && it->second.text_dpi == text_dpi_ &&
-          it->second.scale == scale_) {
+          it->second.scale == scale_ && it->second.subpixel_y == subpixel_y_) {
         it->second.last_used_frame = frame_gen_;
         ++impl_.stats.sequence_cache_hits;
         if (it->second.render_node != nullptr) {
@@ -3918,6 +4033,7 @@ private:
       GtkSnapshot* const prev_snapshot = std::exchange(snapshot_, seq_snapshot);
       const std::optional<Rect> prev_clip = std::exchange(active_clip_, std::nullopt);
       const std::optional<RasterRange> prev_range = std::exchange(range_, std::nullopt);
+      const bool prev_has_non_translate = std::exchange(has_non_translate_transform_, false);
       const std::size_t prev_cursor = cursor_;
       try {
         RecordSequence(sequence);
@@ -3925,6 +4041,7 @@ private:
         snapshot_ = prev_snapshot;
         active_clip_ = prev_clip;
         range_ = prev_range;
+        has_non_translate_transform_ = prev_has_non_translate;
         cursor_ = prev_cursor;
         g_object_unref(seq_snapshot);
         throw;
@@ -3932,6 +4049,7 @@ private:
       snapshot_ = prev_snapshot;
       active_clip_ = prev_clip;
       range_ = prev_range;
+      has_non_translate_transform_ = prev_has_non_translate;
       cursor_ = prev_cursor + raster_count;
 
       GskRenderNode* built = gtk_snapshot_free_to_node(seq_snapshot);
@@ -3942,11 +4060,11 @@ private:
         if (it->second.render_node != nullptr) {
           gsk_render_node_unref(it->second.render_node);
         }
-        it->second = {node.revision, sequence.Revision(), text_dpi_, scale_, built, frame_gen_};
+        it->second = {node.revision, sequence.Revision(), text_dpi_, scale_, subpixel_y_, built, frame_gen_};
       } else if (impl_.sequence_nodes.size() < LinuxRenderer::Impl::kMaxCachedSequenceNodes) {
         impl_.sequence_nodes.emplace(
             key, LinuxRenderer::Impl::CachedSequenceNode{
-                     node.revision, sequence.Revision(), text_dpi_, scale_, built, frame_gen_});
+                     node.revision, sequence.Revision(), text_dpi_, scale_, subpixel_y_, built, frame_gen_});
       } else if (built != nullptr) {
         gsk_render_node_unref(built);
       }
@@ -3960,8 +4078,10 @@ private:
     CairoBatch batch{sequence, {}, {}};
     batch.commands.reserve(sequence.Commands().size());
     std::vector<std::optional<Rect>> sequence_clip_stack;
-    std::vector<std::optional<Rect>> sequence_transform_stack;
+    std::vector<SequenceTransformState> sequence_transform_stack;
     const std::optional<Rect> saved_clip = active_clip_;
+    const float saved_subpixel_y = subpixel_y_;
+    const bool saved_has_non_translate = has_non_translate_transform_;
     for (const PaintCommand& command : sequence.Commands()) {
       std::size_t command_index = 0;
       if (range_) {
@@ -3993,15 +4113,17 @@ private:
           }
         } else if constexpr (std::same_as<Value, PushTransformCommand>) {
           Flush(batch);
-          sequence_transform_stack.push_back(active_clip_);
+          sequence_transform_stack.push_back({active_clip_, subpixel_y_, has_non_translate_transform_});
           gtk_snapshot_save(snapshot_);
-          ApplySnapshotTransform(snapshot_, value.transform);
+          ApplyNodeTransform(Point{}, value.transform);
           active_clip_ = MapClipInverse(active_clip_, value.transform);
         } else if constexpr (std::same_as<Value, PopTransformCommand>) {
           Flush(batch);
           gtk_snapshot_restore(snapshot_);
           if (!sequence_transform_stack.empty()) {
-            active_clip_ = sequence_transform_stack.back();
+            active_clip_ = sequence_transform_stack.back().active_clip;
+            subpixel_y_ = sequence_transform_stack.back().subpixel_y;
+            has_non_translate_transform_ = sequence_transform_stack.back().has_non_translate_transform;
             sequence_transform_stack.pop_back();
           }
         } else if constexpr (std::same_as<Value, DrawBackdropCommand>) {
@@ -4013,6 +4135,8 @@ private:
     }
     Flush(batch);
     active_clip_ = saved_clip;
+    subpixel_y_ = saved_subpixel_y;
+    has_non_translate_transform_ = saved_has_non_translate;
   }
 
   void AppendToCairoBatch(CairoBatch& batch, const PaintCommand& command, Rect bounds) {
@@ -4046,14 +4170,15 @@ private:
       return;
     }
     Flush(batch);
-    const float radius = std::clamp(value.corner_radius, 0.0F, std::min(value.rect.width, value.rect.height) * 0.5F);
+    const Rect rect = ShiftRectY(value.rect, subpixel_y_);
+    const float radius = std::clamp(value.corner_radius, 0.0F, std::min(rect.width, rect.height) * 0.5F);
     if (radius > 0.0F) {
-      const GskRoundedRect rounded = ToGskRoundedRect(value.rect, radius);
+      const GskRoundedRect rounded = ToGskRoundedRect(rect, radius);
       gtk_snapshot_push_rounded_clip(snapshot_, &rounded);
-      HUXERUI_DISCARD(TryAppendNativeBrush(snapshot_, value.rect, value.rect, value.brush));
+      HUXERUI_DISCARD(TryAppendNativeBrush(snapshot_, rect, rect, value.brush));
       gtk_snapshot_pop(snapshot_);
     } else {
-      HUXERUI_DISCARD(TryAppendNativeBrush(snapshot_, value.rect, value.rect, value.brush));
+      HUXERUI_DISCARD(TryAppendNativeBrush(snapshot_, rect, rect, value.brush));
     }
   }
 
@@ -4066,8 +4191,9 @@ private:
       return;
     }
     Flush(batch);
-    const GskRoundedRect rounded = ToGskRoundedRect(bounds, value.radius);
-    const graphene_rect_t rect = GrapheneRect(bounds);
+    const Rect shifted = ShiftRectY(bounds, subpixel_y_);
+    const GskRoundedRect rounded = ToGskRoundedRect(shifted, value.radius);
+    const graphene_rect_t rect = GrapheneRect(shifted);
     const GdkRGBA rgba = ToGdkRgba(value.color);
     gtk_snapshot_push_rounded_clip(snapshot_, &rounded);
     gtk_snapshot_append_color(snapshot_, &rgba, &rect);
@@ -4084,8 +4210,8 @@ private:
     }
     Flush(batch);
     GskPathBuilder* builder = gsk_path_builder_new();
-    gsk_path_builder_move_to(builder, value.start.x, value.start.y);
-    gsk_path_builder_line_to(builder, value.end.x, value.end.y);
+    gsk_path_builder_move_to(builder, value.start.x, value.start.y + subpixel_y_);
+    gsk_path_builder_line_to(builder, value.end.x, value.end.y + subpixel_y_);
     GskPath* path = gsk_path_builder_free_to_path(builder);
     GskStroke* stroke = CreateGskStroke(value.style);
     const GdkRGBA rgba = ToGdkRgba(value.color);
@@ -4104,7 +4230,8 @@ private:
       return;
     }
     Flush(batch);
-    GskPath* path = CreateGskArcPath(value.center, value.radius, value.start_angle, value.sweep_angle);
+    GskPath* path =
+        CreateGskArcPath({value.center.x, value.center.y + subpixel_y_}, value.radius, value.start_angle, value.sweep_angle);
     if (!gsk_path_is_empty(path)) {
       GskStroke* stroke = CreateGskStroke(value.style);
       const GdkRGBA rgba = ToGdkRgba(value.color);
@@ -4121,10 +4248,11 @@ private:
     if (active_clip_ && !RectsIntersect(*active_clip_, value.rect)) {
       return;
     }
+    const Rect shifted = ShiftRectY(value.rect, subpixel_y_);
     if (!value.style.dash_pattern.empty() || value.style.join != StrokeJoin::Miter ||
         value.style.miter_limit != 4.0F) {
       Flush(batch);
-      const Path border_path = CreateBorderStrokePath(value.rect, CornerRadii{value.corner_radius}, value.style.width);
+      const Path border_path = CreateBorderStrokePath(shifted, CornerRadii{value.corner_radius}, value.style.width);
       GskPath* path = CreateGskPath(border_path);
       if (!gsk_path_is_empty(path)) {
         GskStroke* stroke = CreateGskStroke(value.style);
@@ -4140,7 +4268,7 @@ private:
       return;
     }
     Flush(batch);
-    const GskRoundedRect outline = ToGskRoundedRect(value.rect, value.corner_radius);
+    const GskRoundedRect outline = ToGskRoundedRect(shifted, value.corner_radius);
     const float widths[4] = {value.style.width, value.style.width, value.style.width, value.style.width};
     const GdkRGBA rgba = ToGdkRgba(value.color);
     const GdkRGBA colors[4] = {rgba, rgba, rgba, rgba};
@@ -4156,11 +4284,12 @@ private:
       return;
     }
     Flush(batch);
+    const Rect caster = ShiftRectY(resolved.caster, subpixel_y_);
     if (value.blur_radius <= 0.0F) {
-      const graphene_rect_t rect = GrapheneRect(resolved.caster);
+      const graphene_rect_t rect = GrapheneRect(caster);
       const GdkRGBA rgba = ToGdkRgba(value.color);
       if (resolved.corner_radius > 0.0F) {
-        const GskRoundedRect rounded = ToGskRoundedRect(resolved.caster, resolved.corner_radius);
+        const GskRoundedRect rounded = ToGskRoundedRect(caster, resolved.corner_radius);
         gtk_snapshot_push_rounded_clip(snapshot_, &rounded);
         gtk_snapshot_append_color(snapshot_, &rgba, &rect);
         gtk_snapshot_pop(snapshot_);
@@ -4171,7 +4300,7 @@ private:
     }
     // Pass resolved.caster directly as the outset-shadow outline with dx=dy=spread=0 so GTK clips out
     // the exact shifted/spread caster interior and converts sigma = blur_radius/3 to CSS blur = 2*sigma.
-    const GskRoundedRect outline = ToGskRoundedRect(resolved.caster, resolved.corner_radius);
+    const GskRoundedRect outline = ToGskRoundedRect(caster, resolved.corner_radius);
     const GdkRGBA rgba = ToGdkRgba(value.color);
     gtk_snapshot_append_outset_shadow(
         snapshot_, &outline, &rgba, 0.0F, 0.0F, 0.0F, resolved.standard_deviation * 2.0F);
@@ -4199,7 +4328,7 @@ private:
         return;
       }
       Flush(batch);
-      GskPath* path = CreateGskPath(value.path);
+      GskPath* path = CreateGskPath(value.path, subpixel_y_);
       if (!gsk_path_is_empty(path)) {
         const GdkRGBA rgba = ToGdkRgba(*color);
         gtk_snapshot_append_fill(snapshot_, path, rule, &rgba);
@@ -4208,10 +4337,11 @@ private:
       return;
     }
     Flush(batch);
-    GskPath* path = CreateGskPath(value.path);
+    GskPath* path = CreateGskPath(value.path, subpixel_y_);
     if (!gsk_path_is_empty(path)) {
       gtk_snapshot_push_fill(snapshot_, path, rule);
-      HUXERUI_DISCARD(TryAppendNativeBrush(snapshot_, bounds, value.brush_bounds, value.brush));
+      HUXERUI_DISCARD(TryAppendNativeBrush(
+          snapshot_, ShiftRectY(bounds, subpixel_y_), ShiftRectY(value.brush_bounds, subpixel_y_), value.brush));
       gtk_snapshot_pop(snapshot_);
     }
     gsk_path_unref(path);
@@ -4237,7 +4367,7 @@ private:
         return;
       }
       Flush(batch);
-      GskPath* path = CreateGskPath(value.path);
+      GskPath* path = CreateGskPath(value.path, subpixel_y_);
       if (!gsk_path_is_empty(path)) {
         GskStroke* stroke = CreateGskStroke(value.style);
         const GdkRGBA rgba = ToGdkRgba(*color);
@@ -4248,11 +4378,12 @@ private:
       return;
     }
     Flush(batch);
-    GskPath* path = CreateGskPath(value.path);
+    GskPath* path = CreateGskPath(value.path, subpixel_y_);
     if (!gsk_path_is_empty(path)) {
       GskStroke* stroke = CreateGskStroke(value.style);
       gtk_snapshot_push_stroke(snapshot_, path, stroke);
-      HUXERUI_DISCARD(TryAppendNativeBrush(snapshot_, bounds, value.brush_bounds, value.brush));
+      HUXERUI_DISCARD(TryAppendNativeBrush(
+          snapshot_, ShiftRectY(bounds, subpixel_y_), ShiftRectY(value.brush_bounds, subpixel_y_), value.brush));
       gtk_snapshot_pop(snapshot_);
       gsk_stroke_free(stroke);
     }
@@ -4284,10 +4415,10 @@ private:
     } else if (value.options.vertical_align == TextVerticalAlign::Bottom) {
       vertical_offset = remaining_height;
     }
-    const graphene_rect_t clip = GrapheneRect(value.rect);
+    const graphene_rect_t clip = GrapheneRect(ShiftRectY(value.rect, subpixel_y_));
     const graphene_point_t origin{
         value.rect.x + value.paragraph_offset.x,
-        value.rect.y + vertical_offset + value.paragraph_offset.y,
+        value.rect.y + vertical_offset + value.paragraph_offset.y + subpixel_y_,
     };
     const GdkRGBA rgba = ToGdkRgba(value.style.foreground);
     gtk_snapshot_push_clip(snapshot_, &clip);
@@ -4312,7 +4443,7 @@ private:
         flushed = true;
       }
       const auto cached = impl_.TextRunFor(run.text, run.style, run.shaping);
-      const graphene_point_t origin{run.baseline_origin.x, run.baseline_origin.y - cached.baseline()};
+      const graphene_point_t origin{run.baseline_origin.x, run.baseline_origin.y - cached.baseline() + subpixel_y_};
       const GdkRGBA rgba = ToGdkRgba(run.style.foreground);
       gtk_snapshot_save(snapshot_);
       gtk_snapshot_translate(snapshot_, &origin);
@@ -4345,13 +4476,14 @@ private:
     const float intrinsic_height = static_cast<float>(gdk_texture_get_height(texture));
     const float scale_x = command.destination.width / src_w;
     const float scale_y = command.destination.height / src_h;
+    const Rect destination = ShiftRectY(command.destination, subpixel_y_);
     const Rect texture_bounds{
-        command.destination.x - src_x * scale_x,
-        command.destination.y - src_y * scale_y,
+        destination.x - src_x * scale_x,
+        destination.y - src_y * scale_y,
         intrinsic_width * scale_x,
         intrinsic_height * scale_y,
     };
-    const graphene_rect_t clip = GrapheneRect(command.destination);
+    const graphene_rect_t clip = GrapheneRect(destination);
     const graphene_rect_t bounds = GrapheneRect(texture_bounds);
     gtk_snapshot_push_clip(snapshot_, &clip);
     if (command.opacity < 1.0F) {
@@ -4381,13 +4513,14 @@ private:
     const Size intrinsic = command.texture->IntrinsicSize();
     const float scale_x = command.destination.width / command.source.width;
     const float scale_y = command.destination.height / command.source.height;
+    const Rect destination = ShiftRectY(command.destination, subpixel_y_);
     const Rect texture_bounds{
-        command.destination.x - command.source.x * scale_x,
-        command.destination.y - command.source.y * scale_y,
+        destination.x - command.source.x * scale_x,
+        destination.y - command.source.y * scale_y,
         intrinsic.width * scale_x,
         intrinsic.height * scale_y,
     };
-    const graphene_rect_t clip = GrapheneRect(command.destination);
+    const graphene_rect_t clip = GrapheneRect(destination);
     const graphene_rect_t bounds = GrapheneRect(texture_bounds);
     gtk_snapshot_push_clip(snapshot_, &clip);
     if (command.opacity < 1.0F) {
@@ -4431,10 +4564,21 @@ private:
       return;
     }
     Flush(batch);
-    const GskRoundedRect clip = ToGskRoundedRect(command.rect, command.corner_radii);
+    const GskRoundedRect clip = ToGskRoundedRect(ShiftRectY(command.rect, subpixel_y_), command.corner_radii);
     gtk_snapshot_push_rounded_clip(snapshot_, &clip);
     gtk_snapshot_save(snapshot_);
-    ApplySnapshotTransform(snapshot_, *inverse);
+    if (!has_non_translate_transform_ && !HasNonTranslateLinear(overlay.world_transform)) {
+      // Snapshot currently holds T(0, -subpixel_y_) * world_transform (exact integer Y); cancel back to identity.
+      const float inv_x = -overlay.world_transform.translate_x;
+      const float inv_y = static_cast<float>(
+          std::round(static_cast<double>(subpixel_y_) - static_cast<double>(overlay.world_transform.translate_y)));
+      if (inv_x != 0.0F || inv_y != 0.0F) {
+        const graphene_point_t pt{inv_x, inv_y};
+        gtk_snapshot_translate(snapshot_, &pt);
+      }
+    } else {
+      ApplySnapshotTransform(snapshot_, *inverse);
+    }
     if (overlay.render_node != nullptr) {
       gtk_snapshot_append_node(snapshot_, overlay.render_node);
     } else {
@@ -4445,38 +4589,12 @@ private:
     gtk_snapshot_pop(snapshot_);
   }
 
-  void DrawCommand(CairoBatch& batch, const PaintCommand&, const PushClipCommand& command) {
-    Flush(batch);
-    PushClip(command);
-  }
-
-  void DrawCommand(CairoBatch& batch, const PaintCommand&, const PushPathClipCommand& command) {
-    Flush(batch);
-    PushClip(command);
-  }
-
-  void DrawCommand(CairoBatch& batch, const PaintCommand&, const PopClipCommand&) {
-    Flush(batch);
-    gtk_snapshot_pop(snapshot_);
-  }
-
-  void DrawCommand(CairoBatch& batch, const PaintCommand&, const PushTransformCommand& command) {
-    Flush(batch);
-    gtk_snapshot_save(snapshot_);
-    ApplySnapshotTransform(snapshot_, command.transform);
-  }
-
-  void DrawCommand(CairoBatch& batch, const PaintCommand&, const PopTransformCommand&) {
-    Flush(batch);
-    gtk_snapshot_restore(snapshot_);
-  }
-
   void DrawCommand(CairoBatch& batch, const PaintCommand&, const PlacePlatformViewCommand& command) {
     Flush(batch);
     if (!platform_views_) {
       throw std::logic_error("HuxerUI GTK PlatformView composition requires its window host");
     }
-    platform_views_->SnapshotView(snapshot_, command);
+    platform_views_->SnapshotView(snapshot_, command, false, subpixel_y_);
   }
 
   void Flush(CairoBatch& batch) {
@@ -4488,49 +4606,65 @@ private:
       batch.bounds = {};
       return;
     }
-    const graphene_rect_t cairo_bounds = GrapheneRect(batch.bounds);
-    // Record Cairo fallback commands onto an identity sub-snapshot so enclosing 2D affine scale transforms
-    // remain a GskTransformNode instead of folding into Cairo recording bounds on GTK 4.22+.
-    GtkSnapshot* local_snapshot = gtk_snapshot_new();
-    cairo_t* context = gtk_snapshot_append_cairo(local_snapshot, &cairo_bounds);
-    CairoCommandPainter painter(impl_, context, scale_);
-    for (const PaintCommand* command : batch.commands) {
-      std::visit(
-          [&painter, &batch, command](const auto& value) {
-            using Value = std::decay_t<decltype(value)>;
-            if constexpr (std::same_as<Value, DrawTextCommand>) {
-              const auto* prepared = InternalAccess::TextLayoutForPaint(batch.sequence, *command);
-              painter.Draw(value, prepared);
-            } else if constexpr (CairoPaintCommand<Value>) {
-              painter.Draw(value);
-            } else {
-              throw std::logic_error("HuxerUI GTK snapshot contains a non-Cairo command in a Cairo batch");
-            }
-          },
-          *command
-      );
-    }
-    cairo_destroy(context);
-    if (GskRenderNode* cairo_node = gtk_snapshot_free_to_node(local_snapshot)) {
-      gtk_snapshot_append_node(snapshot_, cairo_node);
-      gsk_render_node_unref(cairo_node);
+    const auto replay_cairo = [&](cairo_t* context) {
+      CairoCommandPainter painter(impl_, context, scale_);
+      for (const PaintCommand* command : batch.commands) {
+        std::visit(
+            [&painter, &batch, command](const auto& value) {
+              using Value = std::decay_t<decltype(value)>;
+              if constexpr (std::same_as<Value, DrawTextCommand>) {
+                const auto* prepared = InternalAccess::TextLayoutForPaint(batch.sequence, *command);
+                painter.Draw(value, prepared);
+              } else if constexpr (CairoPaintCommand<Value>) {
+                painter.Draw(value);
+              } else {
+                throw std::logic_error("HuxerUI GTK snapshot contains a non-Cairo command in a Cairo batch");
+              }
+            },
+            *command
+        );
+      }
+    };
+    if (!has_non_translate_transform_) {
+      // Under pure translation, append directly to snapshot_ so GTK folds the integer translation + subpixel_y_
+      // into GskCairoNode bounds without creating an unnecessary GskTransformNode.
+      const graphene_rect_t cairo_bounds = GrapheneRect(ShiftRectY(batch.bounds, subpixel_y_));
+      cairo_t* context = gtk_snapshot_append_cairo(snapshot_, &cairo_bounds);
+      if (subpixel_y_ != 0.0F) {
+        cairo_translate(context, 0.0, subpixel_y_);
+      }
+      replay_cairo(context);
+      cairo_destroy(context);
+    } else {
+      // Under 2D affine/non-translate transforms, record onto an identity sub-snapshot so enclosing 2D scale
+      // remains a 2D_AFFINE GskTransformNode instead of folding into Cairo recording bounds on GTK 4.22+.
+      const graphene_rect_t cairo_bounds = GrapheneRect(batch.bounds);
+      GtkSnapshot* local_snapshot = gtk_snapshot_new();
+      cairo_t* context = gtk_snapshot_append_cairo(local_snapshot, &cairo_bounds);
+      replay_cairo(context);
+      cairo_destroy(context);
+      if (GskRenderNode* cairo_node = gtk_snapshot_free_to_node(local_snapshot)) {
+        gtk_snapshot_append_node(snapshot_, cairo_node);
+        gsk_render_node_unref(cairo_node);
+      }
     }
     batch.commands.clear();
     batch.bounds = {};
   }
 
   void PushClip(const PushClipCommand& command) {
-    const graphene_rect_t rect = GrapheneRect(command.rect);
+    const Rect shifted = ShiftRectY(command.rect, subpixel_y_);
+    const graphene_rect_t rect = GrapheneRect(shifted);
     if (command.corner_radius <= 0.0F) {
       gtk_snapshot_push_clip(snapshot_, &rect);
       return;
     }
-    const GskRoundedRect rounded = ToGskRoundedRect(command.rect, command.corner_radius);
+    const GskRoundedRect rounded = ToGskRoundedRect(shifted, command.corner_radius);
     gtk_snapshot_push_rounded_clip(snapshot_, &rounded);
   }
 
   void PushClip(const PushPathClipCommand& command) {
-    GskPath* path = CreateGskPath(command.path);
+    GskPath* path = CreateGskPath(command.path, subpixel_y_);
     gtk_snapshot_push_fill(
         snapshot_,
         path,
@@ -4550,6 +4684,8 @@ private:
   std::optional<Rect> active_clip_;
   std::optional<RasterRange> range_;
   std::size_t cursor_ = 0;
+  float subpixel_y_ = 0.0F;
+  bool has_non_translate_transform_ = false;
 };
 
 } // namespace
