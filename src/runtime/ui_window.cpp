@@ -1636,6 +1636,7 @@ void UiWindow::RetireContent() noexcept {
   state_->keyboard_press_id_.reset();
   state_->back_target_.reset();
   state_->scroll_motion_active_ = false;
+  state_->touchpad_scroll_ = {};
   if (state_->window_service_ && !state_->retired_) {
     state_->window_service_->ClearHandlers();
   }
@@ -2085,16 +2086,75 @@ void UiWindow::RequestFrameAfter(double delay_seconds) {
   }
 }
 
+namespace {
+
+constexpr std::size_t TouchpadAxisIndex(Axis axis) noexcept {
+  return axis == Axis::Vertical ? 1U : 0U;
+}
+
+} // namespace
+
+void UiWindow::State::TouchpadAxisVelocitySamples::Record(double timestamp, float delta) noexcept {
+  if (!std::isfinite(timestamp) || !std::isfinite(delta)) {
+    return;
+  }
+  if (count > 0) {
+    auto& latest = samples[count - 1];
+    if (timestamp < latest.timestamp) {
+      count = 0;
+    } else if (timestamp == latest.timestamp) {
+      latest.delta += delta;
+      return;
+    }
+  }
+  if (count == samples.size()) {
+    std::move(samples.begin() + 1, samples.end(), samples.begin());
+    --count;
+  }
+  samples[count++] = {timestamp, delta};
+}
+
+float UiWindow::State::TouchpadAxisVelocitySamples::EstimateVelocity(double release_timestamp) const noexcept {
+  constexpr double window_seconds = 0.08;
+  constexpr double max_segment_seconds = 0.1;
+  constexpr double min_elapsed_seconds = 0.001;
+  if (count < 2 || !std::isfinite(release_timestamp)) {
+    return 0.0F;
+  }
+  const double release_age = release_timestamp - samples[count - 1].timestamp;
+  if (!std::isfinite(release_age) || release_age < 0.0 || release_age > window_seconds) {
+    return 0.0F;
+  }
+  const double cutoff = release_timestamp - window_seconds;
+  double weighted_delta = 0.0;
+  double weighted_time = 0.0;
+  for (std::size_t index = 1; index < count; ++index) {
+    const auto& previous = samples[index - 1];
+    const auto& current = samples[index];
+    if (current.timestamp < cutoff) {
+      continue;
+    }
+    const double elapsed = current.timestamp - previous.timestamp;
+    if (!std::isfinite(elapsed) || elapsed <= 0.0 || elapsed > max_segment_seconds) {
+      continue;
+    }
+    const double age = std::clamp(release_timestamp - current.timestamp, 0.0, window_seconds);
+    // Weight recent intervals higher without letting a single tiny trailing sample zero out a brisk flick.
+    const double weight = 0.5 + 0.5 * (1.0 - age / window_seconds);
+    weighted_delta += static_cast<double>(current.delta) * weight;
+    weighted_time += elapsed * weight;
+  }
+  if (!std::isfinite(weighted_delta) || !std::isfinite(weighted_time) || weighted_time < min_elapsed_seconds) {
+    return 0.0F;
+  }
+  const double velocity = weighted_delta / weighted_time;
+  return std::isfinite(velocity) ? static_cast<float>(velocity) : 0.0F;
+}
+
 void UiWindow::NotifyScrollActivity(detail::MountedNode& node, const ScrollActivity& activity) {
   if (activity.source == ScrollSource::Touchpad && activity.phase == ScrollPhase::Update) {
-    auto& sample = state_->touchpad_scroll_.samples[node.identity];
-    const double timestamp = Now();
-    const double elapsed = timestamp - sample.timestamp;
-    if (sample.has_timestamp && elapsed > 0.0 && elapsed <= 0.1) {
-      sample.velocity = activity.delta / static_cast<float>(elapsed);
-    }
-    sample.timestamp = timestamp;
-    sample.has_timestamp = true;
+    auto& tracker = state_->touchpad_scroll_.samples[node.identity][TouchpadAxisIndex(activity.axis)];
+    tracker.Record(Now(), activity.delta);
   }
   DispatchScrollActivity(node, activity);
   state_->text_->NotifyScrollActivity(node, activity);
@@ -2965,9 +3025,8 @@ Point UiWindow::HandleScrollInput(const ScrollInputEvent& event) {
         }
         float velocity = 0.0F;
         if (phase == ScrollPhase::End) {
-          if (const auto sample = previous.samples.find(identity); sample != previous.samples.end() &&
-              sample->second.has_timestamp && timestamp - sample->second.timestamp <= 0.2) {
-            velocity = sample->second.velocity;
+          if (const auto sample = previous.samples.find(identity); sample != previous.samples.end()) {
+            velocity = sample->second[TouchpadAxisIndex(axis)].EstimateVelocity(timestamp);
           }
         }
         NotifyScrollNodeActivity(*node, axis, ScrollSource::Touchpad, phase, 0.0F, velocity);

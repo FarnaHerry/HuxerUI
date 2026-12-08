@@ -513,10 +513,19 @@ struct UiWindow::State {
   ~State();
   [[noreturn]] void PropagateCompositionFailure(const char* operation, std::optional<std::size_t> item = std::nullopt);
 
-  struct TouchpadScrollSample {
+  struct TouchpadVelocitySample {
     double timestamp = 0.0;
-    float velocity = 0.0F;
-    bool has_timestamp = false;
+    float delta = 0.0F;
+  };
+
+  struct TouchpadAxisVelocitySamples {
+    static constexpr std::size_t capacity = 24;
+
+    void Record(double timestamp, float delta) noexcept;
+    [[nodiscard]] float EstimateVelocity(double release_timestamp) const noexcept;
+
+    std::array<TouchpadVelocitySample, capacity> samples{};
+    std::size_t count = 0;
   };
 
   struct TouchpadScrollSession {
@@ -524,7 +533,7 @@ struct UiWindow::State {
     std::vector<std::uint64_t> route;
     std::vector<std::uint64_t> horizontal_nodes;
     std::vector<std::uint64_t> vertical_nodes;
-    std::unordered_map<std::uint64_t, TouchpadScrollSample> samples;
+    std::unordered_map<std::uint64_t, std::array<TouchpadAxisVelocitySamples, 2>> samples;
   };
 
   UiWindow& owner_;
