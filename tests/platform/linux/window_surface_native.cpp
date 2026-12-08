@@ -141,4 +141,172 @@ TEST_CASE("LinuxNativeCanvasApertureAndLocatorRestoreDrawing", "[.][linux-native
   REQUIRE(scenario.completed);
 }
 
+namespace {
+
+struct EmptyDamageScenario {
+  UiWindow* window = nullptr;
+  std::optional<ApplicationHandle> application;
+  GdkPaintable* paintable = nullptr;
+  gulong invalidate_handler = 0;
+  std::exception_ptr failure;
+  bool completed = false;
+  int stage = 0;
+  int settle = 0;
+  int idle_ticks = 0;
+  int queue_draw_count = 0;
+  int baseline_draws = 0;
+  bool request_repaint = false;
+  bool repainted_blue = false;
+  std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+
+  struct FrameProbeSpec {
+    EmptyDamageScenario* scenario = nullptr;
+
+    struct Extension final : NodeExtension {
+      Extension(ViewNode&, const FrameProbeSpec& spec) : scenario_(spec.scenario) {}
+
+      void Update(ViewNode&, const FrameProbeSpec& spec) {
+        scenario_ = spec.scenario;
+      }
+
+      FrameResult OnFrame(ViewNode&, const FrameInfo&) override {
+        if (scenario_ == nullptr) {
+          return {};
+        }
+        if (scenario_->request_repaint) {
+          scenario_->request_repaint = false;
+          scenario_->repainted_blue = true;
+          InvalidatePaint(PaintInvalidation::Foreground);
+          return {};
+        }
+        ++scenario_->idle_ticks;
+        return {.wake_after = 0.016};
+      }
+
+      void PaintAboveContent(const ViewNode& node, PaintContext& paint) const override {
+        if (scenario_ != nullptr && scenario_->repainted_blue) {
+          const Rect bounds = node.Bounds();
+          paint.DrawRect({0.0F, 0.0F, bounds.width, bounds.height}, Color::Rgb(20, 90, 220));
+        }
+      }
+
+      EmptyDamageScenario* scenario_ = nullptr;
+    };
+
+    bool operator==(const FrameProbeSpec&) const = default;
+  };
+
+  ~EmptyDamageScenario() {
+    DetachObserver();
+  }
+
+  void DetachObserver() noexcept {
+    if (paintable != nullptr) {
+      if (invalidate_handler != 0) {
+        g_signal_handler_disconnect(paintable, invalidate_handler);
+        invalidate_handler = 0;
+      }
+      g_object_unref(paintable);
+      paintable = nullptr;
+    }
+  }
+
+  static void OnCanvasInvalidated(GdkPaintable*, gpointer data) {
+    ++static_cast<EmptyDamageScenario*>(data)->queue_draw_count;
+  }
+
+  bool Advance() {
+    SurfaceScenario::Check(std::chrono::steady_clock::now() < deadline, "native empty-damage probe timed out");
+    if (!window || !application) return false;
+    const auto geometry = linux::NativeGeometry(*window);
+    if (!geometry.surface) return false;
+    GtkNative* native = gtk_native_get_for_surface(geometry.surface);
+    GtkWidget* canvas = gtk_window_get_child(GTK_WINDOW(native));
+    if (!canvas || !gtk_widget_get_mapped(canvas)) return false;
+    if (stage == 0) {
+      if (++settle < 5) return false;
+      paintable = gtk_widget_paintable_new(canvas);
+      invalidate_handler =
+          g_signal_connect(paintable, "invalidate-contents", G_CALLBACK(&OnCanvasInvalidated), this);
+      baseline_draws = queue_draw_count;
+      idle_ticks = 0;
+      stage = 1;
+      return false;
+    }
+    if (stage == 1) {
+      if (idle_ticks < 8) return false;
+      SurfaceScenario::Check(queue_draw_count == baseline_draws,
+                             "empty DamageRegion triggered redundant gtk_widget_queue_draw()");
+      request_repaint = true;
+      stage = 2;
+      settle = 0;
+      return false;
+    }
+    if (!repainted_blue || ++settle < 4) return false;
+    SurfaceScenario::Check(queue_draw_count > baseline_draws,
+                           "InvalidatePaint() did not trigger gtk_widget_queue_draw()");
+    SurfaceScenario::Check(SurfaceScenario::Pixel(canvas, 30, 30) == 0xFF145ADCU,
+                           "canvas did not repaint after InvalidatePaint()");
+    DetachObserver();
+    return true;
+  }
+};
+
+EmptyDamageScenario* empty_damage_scenario = nullptr;
+
+View EmptyDamageProbeContent() {
+  Lifecycle([] {
+    empty_damage_scenario->window = OpenPlatformModule<UiWindow*>("test/native-empty-damage");
+    empty_damage_scenario->application = UseApplication();
+    return [] {};
+  });
+  return Canvas([](PaintContext& paint, Size size) {
+           paint.DrawRect({0, 0, size.width, size.height}, Color::Rgb(204, 51, 17));
+         })
+      .With(EmptyDamageScenario::FrameProbeSpec{empty_damage_scenario});
+}
+
+} // namespace
+
+TEST_CASE("LinuxNativeEmptyDamageSkipsRedundantQueueDraw", "[.][linux-native][window-surface]") {
+  EmptyDamageScenario scenario;
+  empty_damage_scenario = &scenario;
+  const guint timer = g_timeout_add(
+      20,
+      [](gpointer data) -> gboolean {
+        auto& state = *static_cast<EmptyDamageScenario*>(data);
+        try {
+          if (!state.Advance()) return G_SOURCE_CONTINUE;
+          state.completed = true;
+        } catch (...) {
+          state.failure = std::current_exception();
+        }
+        state.DetachObserver();
+        if (state.application) state.application->Quit();
+        return G_SOURCE_REMOVE;
+      },
+      &scenario
+  );
+  const Application application{
+      EmptyDamageProbeContent,
+      {
+          .window = {.title = "HuxerUI empty-damage probe", .initial_size = {200, 160}},
+          .show_debug_overlay = false,
+          .application_hooks = {[](ApplicationContext& context) {
+            context.RegisterPlatformModule<UiWindow*>("test/native-empty-damage", [](UiWindow& window) { return &window; });
+          }},
+      },
+  };
+  try {
+    static_cast<void>(detail::RunPlatformApplication(application));
+  } catch (...) {
+    if (!scenario.failure) scenario.failure = std::current_exception();
+  }
+  scenario.DetachObserver();
+  if (g_main_context_find_source_by_id(nullptr, timer)) g_source_remove(timer);
+  empty_damage_scenario = nullptr;
+  if (scenario.failure) std::rethrow_exception(scenario.failure);
+  REQUIRE(scenario.completed);
+}
+
 } // namespace huxerui::test

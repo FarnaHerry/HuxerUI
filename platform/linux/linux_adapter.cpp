@@ -1342,6 +1342,7 @@ public:
         }
       }
     }
+    frame_damage_.MarkPresentationRedraw();
     gtk_widget_queue_draw(drawing_area_);
     return true;
   }
@@ -1659,6 +1660,7 @@ public:
       break;
     case WindowCommand::Show:
       gtk_widget_set_visible(GTK_WIDGET(window_), TRUE);
+      frame_damage_.MarkPresentationRedraw();
       RequestFrameAt(Now());
       break;
     case WindowCommand::Hide:
@@ -1672,6 +1674,7 @@ public:
     case WindowCommand::Activate:
       gtk_widget_set_visible(GTK_WIDGET(window_), TRUE);
       gtk_window_present(window_);
+      frame_damage_.MarkPresentationRedraw();
       RequestFrameAt(Now());
       break;
     }
@@ -1903,12 +1906,14 @@ private:
                         : g_timeout_add_full(G_PRIORITY_HIGH, std::max(1U, delay), FrameReady, this, nullptr);
   }
 
-  void RefreshTextDpi() {
-    if (drawing_area_ == nullptr) return;
+  bool RefreshTextDpi() {
+    if (drawing_area_ == nullptr) return false;
     PangoContext* context = gtk_widget_get_pango_context(drawing_area_);
     if (renderer_.UpdateTextDpi(pango_cairo_context_get_resolution(context)) && IsInitialized()) {
       InternalAccess::InvalidateTextMetrics(*this);
+      return true;
     }
+    return false;
   }
 
   void CommitFrame() {
@@ -1921,20 +1926,25 @@ private:
       frame_coordinator_.Commit([&] {
         // Keep the previous frame's text scale until its snapshot has finished, then rebuild all text geometry
         // together.
-        RefreshTextDpi();
+        const bool text_dpi_changed = RefreshTextDpi();
         const FrameCommit& commit = BuildFrameOrErrorPage();
         if (drawing_area_ == nullptr || !running_ || !GTK_IS_WIDGET(drawing_area_)) {
           return;
         }
+        bool platform_views_changed = false;
         if (!platform_views_ && RenderSceneHasPlatformViews(commit.render_frame.scene.root)) {
           platform_views_ =
               std::make_unique<LinuxPlatformViews>(*this, PlatformRegistry(), window_, drawing_area_, input_area_);
+          platform_views_changed = true;
         }
         if (platform_views_) {
-          platform_views_->Commit(commit.render_frame);
+          platform_views_changed = platform_views_->Commit(commit.render_frame) || platform_views_changed;
         }
         committed_frame_ = &commit.render_frame;
-        if (gtk_widget_is_visible(GTK_WIDGET(drawing_area_))) {
+        const bool force_redraw =
+            text_dpi_changed || platform_views_changed || frame_coordinator_.PaintInterrupted();
+        frame_damage_.Merge(commit.render_frame.damage, force_redraw);
+        if (frame_damage_.ShouldQueueDraw() && gtk_widget_is_visible(GTK_WIDGET(drawing_area_))) {
           frame_coordinator_.MarkPaintPending();
           gtk_widget_queue_draw(GTK_WIDGET(drawing_area_));
         }
@@ -1973,8 +1983,10 @@ private:
     const Size viewport{static_cast<float>(gtk_widget_get_width(drawing_area_)),
                         static_cast<float>(gtk_widget_get_height(drawing_area_))};
     const float scale = static_cast<float>(gtk_widget_get_scale_factor(drawing_area_));
-    const auto paint = [this, viewport, scale](GtkSnapshot* target) {
-      renderer_.Snapshot(target, *committed_frame_, platform_views_.get(), viewport, scale);
+    RenderFrame effective_frame = *committed_frame_;
+    effective_frame.damage = frame_damage_.ConsumeForSnapshot();
+    const auto paint = [this, &effective_frame, viewport, scale](GtkSnapshot* target) {
+      renderer_.Snapshot(target, effective_frame, platform_views_.get(), viewport, scale);
     };
     if (!aperture_region_) {
       paint(snapshot);
@@ -2013,6 +2025,10 @@ private:
   void UpdateRuntimeViewport(Size viewport) {
     if (!IsInitialized() || viewport.width <= 0.0F || viewport.height <= 0.0F) {
       return;
+    }
+    if (viewport != last_viewport_) {
+      last_viewport_ = viewport;
+      frame_damage_.MarkFullRedraw();
     }
     WindowMetrics metrics{.viewport = viewport, .safe_area = {}, .title_bar = std::nullopt};
     if (custom_chrome_ && window_ != nullptr && !gtk_window_is_fullscreen(window_)) {
@@ -2240,6 +2256,8 @@ private:
     DetachToplevelState();
     key_tracker_.Reset();
     committed_frame_ = nullptr;
+    frame_damage_.Reset();
+    last_viewport_ = {};
     DetachInputWidget();
     if (drawing_area_ != nullptr) reinterpret_cast<HuxerUICanvas*>(drawing_area_)->data = nullptr;
     renderer_.Discard();
@@ -2327,6 +2345,7 @@ private:
   static void StyleChanged(gpointer data) {
     auto& self = *static_cast<LinuxUiWindow*>(data);
     ExecutionGuard guard(InternalAccess::WindowExecution(self));
+    self.frame_damage_.MarkFullRedraw();
     if (self.IsInitialized()) self.RequestFrameAt(self.Now());
   }
 
@@ -2375,6 +2394,7 @@ private:
   static void WindowMapped(GtkWidget*, gpointer data) {
     auto& self = *static_cast<LinuxUiWindow*>(data);
     ExecutionGuard guard(InternalAccess::WindowExecution(self));
+    self.frame_damage_.MarkFullRedraw();
     self.text_input_.SetClientWidget(self.input_area_);
     self.text_input_.SetFocus(gtk_widget_has_focus(self.input_area_));
     self.AttachToplevelState();
@@ -2458,6 +2478,7 @@ private:
     auto& self = *static_cast<LinuxUiWindow*>(data);
     ExecutionGuard guard(InternalAccess::WindowExecution(self));
     if (self.IsInitialized()) {
+      self.frame_damage_.MarkFullRedraw();
       self.UiWindow::UpdateResourceConfiguration(self.Configuration());
       self.UpdateRuntimeViewport();
       self.RequestFrameAt(self.Now());
@@ -2821,6 +2842,8 @@ private:
   std::unique_ptr<LinuxPlatformViews> platform_views_;
   std::unique_ptr<LinuxFileDrop> file_drop_;
   FrameCoordinator frame_coordinator_;
+  LinuxFrameDamageTracker frame_damage_;
+  Size last_viewport_{};
   const RenderFrame* committed_frame_ = nullptr;
   guint frame_source_ = 0;
   bool running_ = false;
