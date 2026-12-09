@@ -5,7 +5,7 @@
     <BootstrapperApplication SourceFile="!(bindpath.Installer)\@TARGET_NAME@-Installer.exe">
       <PayloadGroupRef Id="HuxerUIInstallerPayloads" />
     </BootstrapperApplication>
-    <Variable Name="InstallFolder" Type="formatted" Value="[ProgramFiles64Folder]@PROJECT_NAME@" />
+    <Variable Name="InstallFolder" Type="formatted" Value="[ProgramFiles64Folder]@PROJECT_NAME@" Persisted="yes" />
     <Variable Name="CreateDesktopShortcut" Type="numeric" Value="0" />
     <Chain>
       <MsiPackage SourceFile="!(bindpath.Package)\@TARGET_NAME@.msi">

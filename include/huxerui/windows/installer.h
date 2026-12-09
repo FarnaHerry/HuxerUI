@@ -189,6 +189,12 @@ public:
   void Uninstall() const;
   /// Requests cooperative cancellation and rollback of an active operation.
   void Cancel() const;
+  /// Launches an installed executable relative to the resolved installation folder.
+  /// @param executable Relative path within the installation folder, such as `myapp.exe`.
+  /// @throws std::invalid_argument if `executable` is empty, absolute, or escapes the installation folder.
+  /// @throws std::logic_error if the operation is not completed, uninstalled, requires restart, or has no engine.
+  /// @throws std::runtime_error if the target executable is missing or cannot be started.
+  void Launch(const std::filesystem::path& executable) const;
   /// Answers the currently identified prompt. Stale prompt identities are ignored.
   /// For a restart prompt, Yes requests a restart and No defers it. Both choices close the installer.
   void Respond(std::uint64_t prompt_id, InstallerPromptChoice choice) const;

@@ -15,6 +15,7 @@ target_sources(huxerui_windows_tests PRIVATE
         file.cpp
         http.cpp
         installer_files_in_use.cpp
+        installer_launch.cpp
         multi_window_native.cpp
         floating_window_native.cpp
         platform_module.cpp

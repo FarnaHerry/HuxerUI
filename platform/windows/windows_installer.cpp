@@ -2,6 +2,7 @@
 #include <msiquery.h>
 #include <objbase.h>
 #include <msxml.h>
+#include <shellapi.h>
 #include <shobjidl.h>
 #include <wrl/client.h>
 
@@ -32,6 +33,7 @@
 
 #include "win32_application_runner.h"
 #include "windows_installer_files_in_use.h"
+#include "windows_installer_launch.h"
 
 namespace huxerui::detail {
 
@@ -123,6 +125,109 @@ std::optional<std::filesystem::path> ChooseInstallerDestination(HWND owner, cons
                              ErrorMessage(FAILED(result) ? result : E_UNEXPECTED));
   }
   return std::filesystem::path(selected_path);
+}
+
+bool IsCurrentProcessElevated() {
+  HANDLE token = nullptr;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+    return false;
+  }
+  struct TokenCloser {
+    HANDLE handle;
+    ~TokenCloser() {
+      if (handle != nullptr) {
+        CloseHandle(handle);
+      }
+    }
+  } closer{token};
+  TOKEN_ELEVATION elevation{};
+  DWORD size = 0;
+  if (!GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size)) {
+    return false;
+  }
+  return elevation.TokenIsElevated != 0;
+}
+
+bool TryLaunchWithShellToken(const std::filesystem::path& executable, const std::filesystem::path& working_directory,
+                             std::wstring& command_line, STARTUPINFOW& startup_info,
+                             PROCESS_INFORMATION& process_info) {
+  const HWND shell_window = GetShellWindow();
+  if (shell_window == nullptr) {
+    return false;
+  }
+  DWORD shell_pid = 0;
+  GetWindowThreadProcessId(shell_window, &shell_pid);
+  if (shell_pid == 0) {
+    return false;
+  }
+  HANDLE shell_process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, shell_pid);
+  if (shell_process == nullptr) {
+    return false;
+  }
+  HANDLE shell_token = nullptr;
+  const bool opened = OpenProcessToken(shell_process, TOKEN_DUPLICATE, &shell_token) != FALSE;
+  CloseHandle(shell_process);
+  if (!opened || shell_token == nullptr) {
+    return false;
+  }
+  HANDLE primary_token = nullptr;
+  const bool duplicated =
+      DuplicateTokenEx(shell_token,
+                       TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_ADJUST_DEFAULT |
+                           TOKEN_ADJUST_SESSIONID,
+                       nullptr, SecurityImpersonation, TokenPrimary, &primary_token) != FALSE;
+  CloseHandle(shell_token);
+  if (!duplicated || primary_token == nullptr) {
+    return false;
+  }
+  const bool created =
+      CreateProcessWithTokenW(primary_token, 0, executable.c_str(), command_line.data(), CREATE_DEFAULT_ERROR_MODE,
+                              nullptr, working_directory.c_str(), &startup_info, &process_info) != FALSE;
+  CloseHandle(primary_token);
+  return created;
+}
+
+void LaunchInstalledExecutable(const std::filesystem::path& executable,
+                               const std::filesystem::path& working_directory) {
+  std::error_code fs_error;
+  if (!std::filesystem::is_regular_file(executable, fs_error)) {
+    throw std::runtime_error("HuxerUI Windows installer could not find the installed executable");
+  }
+  std::wstring command_line = L"\"" + executable.wstring() + L"\"";
+  STARTUPINFOW startup_info{};
+  startup_info.cb = sizeof(startup_info);
+  PROCESS_INFORMATION process_info{};
+  bool launched = false;
+  if (IsCurrentProcessElevated()) {
+    launched = TryLaunchWithShellToken(executable, working_directory, command_line, startup_info, process_info);
+  }
+  if (!launched) {
+    launched = CreateProcessW(executable.c_str(), command_line.data(), nullptr, nullptr, FALSE,
+                              CREATE_DEFAULT_ERROR_MODE, nullptr, working_directory.c_str(), &startup_info,
+                              &process_info) != FALSE;
+  }
+  if (launched) {
+    CloseHandle(process_info.hThread);
+    CloseHandle(process_info.hProcess);
+    return;
+  }
+  const DWORD error = GetLastError();
+  if (error == ERROR_ELEVATION_REQUIRED) {
+    SHELLEXECUTEINFOW execute_info{};
+    execute_info.cbSize = sizeof(execute_info);
+    execute_info.fMask = SEE_MASK_FLAG_NO_UI;
+    execute_info.lpVerb = L"open";
+    execute_info.lpFile = executable.c_str();
+    execute_info.lpDirectory = working_directory.c_str();
+    execute_info.nShow = SW_SHOWNORMAL;
+    if (ShellExecuteExW(&execute_info)) {
+      return;
+    }
+    throw std::runtime_error("HuxerUI Windows installer could not launch the installed application: " +
+                             ErrorMessage(HRESULT_FROM_WIN32(GetLastError())));
+  }
+  throw std::runtime_error("HuxerUI Windows installer could not launch the installed application: " +
+                           ErrorMessage(HRESULT_FROM_WIN32(error)));
 }
 
 std::optional<windows::InstallerPromptChoice> PromptChoice(int value) {
@@ -352,13 +457,24 @@ public:
     if (!dispatcher || window == nullptr) {
       throw std::logic_error("HuxerUI Windows installer requires an attached UI dispatcher and window");
     }
+    bool run_commanded = false;
+    bool close_window = false;
     {
       std::lock_guard lock(mutex_);
       application_ = &application;
       dispatcher_ = std::move(dispatcher);
       window_ = window;
+      run_commanded = pending_commanded_action_;
+      pending_commanded_action_ = false;
+      close_window = close_pending_;
+      close_pending_ = false;
     }
     SchedulePublish();
+    if (run_commanded) {
+      RunCommandedAction();
+    } else if (close_window) {
+      CloseInstallerWindow();
+    }
   }
 
   void BindHeadless(HuxerUIBootstrapperApplication& application, HWND window) {
@@ -392,6 +508,7 @@ public:
   }
 
   void Cancel();
+  void Launch(const std::filesystem::path& executable) const;
 
   void SetDefaults(std::filesystem::path destination, bool create_desktop_shortcut) {
     Mutate([destination = std::move(destination), create_desktop_shortcut](windows::InstallerStatus& status) mutable {
@@ -669,6 +786,10 @@ private:
         // must not be messaged anymore.
         return;
       }
+      if (!dispatcher_ || window_ == nullptr) {
+        close_pending_ = true;
+        return;
+      }
       dispatcher = dispatcher_;
       window = window_;
     }
@@ -683,6 +804,14 @@ private:
   void RunCommandedAction() {
     if (!CommandPreemptsInteraction()) {
       return;
+    }
+    {
+      std::lock_guard lock(mutex_);
+      if (!RunsHeadless() && (application_ == nullptr || window_ == nullptr)) {
+        pending_commanded_action_ = true;
+        return;
+      }
+      pending_commanded_action_ = false;
     }
     const std::optional<windows::InstallerAction> action =
         InstallerCommandedAction(command_action_, command_display_, command_relation_);
@@ -818,6 +947,8 @@ private:
   std::optional<windows::InstallerPromptChoice> prompt_response_;
   std::uint64_t next_prompt_id_ = 1;
   bool publish_scheduled_ = false;
+  bool pending_commanded_action_ = false;
+  bool close_pending_ = false;
   bool cancel_requested_ = false;
   bool ui_closed_ = false;
   // Set by the first delivered engine quit so terminal paths racing with the UI exit cannot
@@ -1202,16 +1333,16 @@ private:
     auto& application = *static_cast<HuxerUIBootstrapperApplication*>(context);
     DWORD exit_code = 1;
     try {
+      const HRESULT detect_result = application.Detect(nullptr);
+      if (FAILED(detect_result)) {
+        application.session_->Fail(detect_result);
+      }
       exit_code = static_cast<DWORD>(RunWin32PlatformApplication(
           CurrentApplication(), [&application](UiThreadDispatcher dispatcher, HWND window) {
-            application.session_->Bind(application, std::move(dispatcher), window);
             std::filesystem::path default_destination = application.DefaultDestination();
             const bool default_create_desktop_shortcut = application.DefaultCreateDesktopShortcut();
             application.session_->SetDefaults(std::move(default_destination), default_create_desktop_shortcut);
-            const HRESULT result = application.Detect(window);
-            if (FAILED(result)) {
-              application.session_->Fail(result);
-            }
+            application.session_->Bind(application, std::move(dispatcher), window);
           }));
     } catch (const std::exception& error) {
       application.session_->Fail(E_FAIL, error.what());
@@ -1378,6 +1509,29 @@ void WindowsInstallerSession::Cancel() {
   }
 }
 
+void WindowsInstallerSession::Launch(const std::filesystem::path& executable) const {
+  HuxerUIBootstrapperApplication* application = nullptr;
+  {
+    std::lock_guard lock(mutex_);
+    if (status_.phase != windows::InstallerPhase::Completed) {
+      throw std::logic_error("HuxerUI Windows installer launch requires a completed operation");
+    }
+    if (status_.action == windows::InstallerAction::Uninstall) {
+      throw std::logic_error("HuxerUI Windows installer cannot launch an uninstalled application");
+    }
+    if (status_.restart == windows::InstallerRestart::Required) {
+      throw std::logic_error("HuxerUI Windows installer cannot launch before the required restart completes");
+    }
+    if (application_ == nullptr) {
+      throw std::logic_error("HuxerUI Windows installer engine is not attached");
+    }
+    application = application_;
+  }
+  const std::filesystem::path install_folder = application->DefaultDestination();
+  const std::filesystem::path target_path = ResolveInstallerLaunchTarget(install_folder, executable);
+  LaunchInstalledExecutable(target_path, install_folder);
+}
+
 void WindowsInstallerSession::Quit(DWORD exit_code) {
   HuxerUIBootstrapperApplication* application = nullptr;
   {
@@ -1433,6 +1587,12 @@ void InstallerHandle::Uninstall() const {
 
 void InstallerHandle::Cancel() const {
   session_->Cancel();
+}
+
+void InstallerHandle::Launch(const std::filesystem::path& executable) const {
+  // Validate the relative executable path before checking session state.
+  static_cast<void>(detail::ResolveInstallerLaunchTarget(std::filesystem::path(L"C:\\"), executable));
+  session_->Launch(executable);
 }
 
 void InstallerHandle::Respond(std::uint64_t prompt_id, InstallerPromptChoice choice) const {

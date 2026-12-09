@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cmath>
+#include <exception>
 #include <filesystem>
 #include <iterator>
 #include <optional>
@@ -111,6 +112,23 @@ View SecondaryAction(View action, const ThemeSpec& theme) {
   return Theme {std::move(definition), std::move(action)};
 }
 
+View InstallerProgressBar(const ThemeSpec& theme, View progress_bar) {
+  ThemeDefinition definition;
+  definition.Set(ProgressBarStyle{
+      .width = 240.0F,
+      .height = 4.0F,
+      .track_color = theme.colors.secondary_container,
+      .indicator_color = theme.colors.primary,
+      .corner_radius = 2.0F,
+      .track_gap = 0.0F,
+      .stop_indicator_size = 0.0F,
+      .indeterminate_motion = ProgressBarIndeterminateMotion::Segmented,
+      .indeterminate_fraction = 0.35F,
+      .animation_duration = theme.motion.reduced_motion ? 0.0 : 1.75,
+  });
+  return Theme {std::move(definition), std::move(progress_bar)};
+}
+
 std::vector<View> PromptActions(const InstallerHandle& installer, const InstallerPrompt& prompt,
                                 const ThemeSpec& theme) {
   std::vector<View> actions;
@@ -181,6 +199,7 @@ View InstallerContent() {
   const InstallerStatus status = installer.Status();
   auto destination = UseState<std::optional<TextEditingValue>>(std::nullopt);
   auto desktop_shortcut = UseState<std::optional<bool>>(std::nullopt);
+  auto launch_error = UseState<std::optional<std::string>>(std::nullopt);
   StringVariant eyebrow;
   StringVariant heading;
   std::vector<View> details;
@@ -209,7 +228,7 @@ View InstallerContent() {
     details.push_back(
         Text(installer_strings::checking_installed_version).With(Foreground(theme.colors.on_surface_variant))
     );
-    details.push_back(ProgressBar());
+    details.push_back(InstallerProgressBar(theme, ProgressBar()));
   } else if (status.phase == InstallerPhase::Ready &&
              status.product == InstallerProductState::NewerVersion) {
     eyebrow = installer_strings::version_check;
@@ -331,7 +350,7 @@ View InstallerContent() {
                                          : StringVariant(status.current_package);
     if (status.phase == InstallerPhase::Planning) {
       details.push_back(Text(std::move(progress_message)).With(Foreground(theme.colors.on_surface_variant)));
-      details.push_back(ProgressBar());
+      details.push_back(InstallerProgressBar(theme, ProgressBar()));
     } else {
       const float clamped_progress = std::isfinite(status.progress) ? std::clamp(status.progress, 0.0F, 1.0F) : 0.0F;
       const int percent = static_cast<int>(std::lround(clamped_progress * 100.0F));
@@ -341,7 +360,7 @@ View InstallerContent() {
             .Style(TextStyle{Font::System(theme.typography.label_large).WithWeight(FontWeight::Medium),
                              theme.colors.on_surface_variant}),
       }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Center)));
-      details.push_back(ProgressBar(status.progress));
+      details.push_back(InstallerProgressBar(theme, ProgressBar(status.progress)));
     }
     actions.push_back(
         SecondaryAction(Button(installer_strings::cancel).OnClick([installer] { installer.Cancel(); }), theme)
@@ -362,9 +381,33 @@ View InstallerContent() {
     }
     details.push_back(Row {CompletionMark(theme)}.With(MainAlign(MainAxisAlignment::Center)));
     details.push_back(Text(std::move(message)).With(Foreground(theme.colors.on_surface_variant)));
-    actions.push_back(
-        Button(installer_strings::close).OnClick([window] { window.Close(); }).With(Frame{.min_width = 112.0F})
-    );
+    const bool can_launch =
+        status.action != InstallerAction::Uninstall && status.restart != InstallerRestart::Required;
+    if (const std::optional<std::string> error_message = launch_error.Get()) {
+      details.push_back(Text(*error_message).With(Foreground(theme.colors.error)));
+    }
+    if (can_launch) {
+      actions.push_back(
+          SecondaryAction(Button(installer_strings::close).OnClick([window] { window.Close(); }), theme)
+      );
+      actions.push_back(
+          Button(installer_strings::launch)
+              .OnClick([installer, window, launch_error] {
+                try {
+                  installer.Launch("@TARGET_NAME@.exe");
+                  launch_error = std::nullopt;
+                  window.Close();
+                } catch (const std::exception& error) {
+                  launch_error = error.what();
+                }
+              })
+              .With(Frame{.min_width = 112.0F})
+      );
+    } else {
+      actions.push_back(
+          Button(installer_strings::close).OnClick([window] { window.Close(); }).With(Frame{.min_width = 112.0F})
+      );
+    }
   } else if (status.phase == InstallerPhase::Canceled) {
     eyebrow = installer_strings::canceled;
     heading = installer_strings::installation_canceled;

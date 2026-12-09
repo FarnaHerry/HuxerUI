@@ -42,13 +42,18 @@ TEST_CASE("HuxerUICliCreatesWindowsPlatformShell") {
   REQUIRE(installer_app.find("WindowDragRegion") != std::string::npos);
   REQUIRE(installer_app.find("ProgressBar()") != std::string::npos);
   REQUIRE(installer_app.find("ProgressBar(status.progress)") != std::string::npos);
+  REQUIRE(installer_app.find("stop_indicator_size = 0.0F") != std::string::npos);
+  REQUIRE(installer_app.find("installer_strings::launch") != std::string::npos);
+  REQUIRE(installer_app.find("installer.Launch(\"sample_app.exe\")") != std::string::npos);
   const std::string default_installer_strings = Read(installer_strings / "default.properties");
   REQUIRE(default_installer_strings.find("ready_to_install = Ready to install") != std::string::npos);
   REQUIRE(default_installer_strings.find("application_setup = APPLICATION SETUP") != std::string::npos);
   REQUIRE(default_installer_strings.find("files_in_use = Close applications") != std::string::npos);
+  REQUIRE(default_installer_strings.find("launch = Launch") != std::string::npos);
   const std::string installer_bundle = Read(project / "platform/windows/package/Bundle.wxs.in");
   REQUIRE(installer_bundle.find("IconSourceFile=\"!(bindpath.Project)\\app.ico\"") != std::string::npos);
   REQUIRE(installer_bundle.find("Name=\"InstallFolder\" Type=\"formatted\"") != std::string::npos);
+  REQUIRE(installer_bundle.find("Persisted=\"yes\"") != std::string::npos);
   REQUIRE(installer_bundle.find("Name=\"CreateDesktopShortcut\" Type=\"numeric\"") != std::string::npos);
   const std::string installer_package = Read(project / "platform/windows/package/Package.wxs.in");
   REQUIRE(installer_package.find("Icon Id=\"ApplicationIcon\"") != std::string::npos);

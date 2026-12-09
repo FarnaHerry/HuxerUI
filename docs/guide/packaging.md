@@ -356,7 +356,8 @@ const Application application{
 };
 ```
 
-`InstallerHandle` starts install, repair, and uninstall operations, requests cooperative cancellation, and answers the current identified prompt.
+`InstallerHandle` starts install, repair, and uninstall operations, requests cooperative cancellation, answers the current identified prompt, and launches an installed executable relative to the resolved installation folder after a completed install or repair without a pending restart.
+The generated installer displays both Close and Launch actions after a completed install or repair that does not require a restart, closing the installer once the installed application starts.
 `InstallerStatus::product` distinguishes a fresh install (`Absent`), an older installed release (`Present`), this exact installed release (`SameVersion`), and a newer installed release (`NewerVersion`). The generated installer uses the install page for a fresh install or upgrade and offers repair and uninstall for the same version. It shows the newer-version message even when only the newer bundle registration remains.
 Both installed states support repair and uninstall; a surviving bundle registration also remains removable when its MSI is absent.
 `InstallerInstallOptions` overrides the authored destination or desktop-shortcut choice for one install request; leaving either field unset preserves the matching Burn variable.
