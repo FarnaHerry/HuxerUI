@@ -28,6 +28,8 @@ The fork tracks those upstream commits, so the corresponding preparation branche
 | #150 | Pager, drag-preview, and virtual-subtree fixes landed before closing; the remaining items were already covered | `784f99a6`, `711a9eae`, `9f90e005` |
 | #135 | Replaced by per-window system appearance | `5523172a` |
 | #193 | Closed by the maintainer without a review comment; implemented independently | `b235b074` |
+| #218 | Closed by the maintainer without a review comment; upstream adopted Cairo image-surface and shaped text-run caching | `7035dcae` |
+| #229 | Closed by the maintainer without a review comment; upstream adopted empty-damage GTK redraw skipping and `PlatformView` change tracking | `36b49d52` |
 
 PRs #149 and #148 were closed by the fork after #150 absorbed them; #141 was later implemented upstream as `e0f49ceb`.
 PRs #139, #140, #138, and #118 were closed by the fork without an upstream equivalent.
@@ -43,8 +45,14 @@ PRs #139, #140, #138, and #118 were closed by the fork without an upstream equiv
 | #207 | `f52ce2e0` | `ComboBox` reopens explicitly dismissed suggestions on a confirmed tap on the focused editor while ignoring drags across the editor. |
 | #208 | `6bce44ee` | `HUXERUI_HOST_TOOLS_STATIC_RUNTIME` gates static libstdc++/libgcc linking for Linux standalone `hcg` and `hrc` builds (default `ON`). |
 | #209 | `fd508479` | `RefreshBoxStyle::move_content_on_pull` (default `true`) allows keeping content stationary while only the circular indicator tracks the pull and refresh hold. |
+| #212 | `5533aef8` | Android gradient brush draws keep paint alpha opaque so gradient stop alpha controls translucency. |
+| #213 | `e7a35b69` | Unkeyed sibling reconciliation indexes mounted siblings independently of skipped empty `View` placeholders. |
+| #214 | `179cf421` | Secondary clicks and context-menu queries use a dedicated `BuildContextMenuRoute` so context-menu-only views do not intercept primary clicks or wheel input. |
+| #216 | `d16fa699` | Linux GTK4 scroll input preserves smooth surface deltas and keeps the existing `40.0F`-DIP wheel step. |
+| #221 | `9aca06fc` | Large backdrop Gaussian blurs downsample through a separable pyramid across Android, Linux, and Windows to prevent grid aliasing. |
+| #222 | `43f6079f` | Native Linux mcpp builds with the host sysroot (`/`) resolve distribution GTK 4 packages through host `pkg-config` while default xlings builds remain isolated. |
 
-The coverage registry records all four as covered. Upstream merged all four; the #174 and #175 commits are also merged into `farna/main` through `d48d36d0`. PR #182 (`acfb154b`) is integrated through the `bca06f08` merge `d5c66a42`; the fork's duplicate `dbc28f3c` change is now identical to upstream. PR #192 (`bf186b86`) is integrated through merge `6f730fd6`, which adopted the upstream `_huxerui_runtime_scan` and removed the fork's `STAGING_ROOT` variant.
+The coverage registry records all merged PRs as covered. Upstream `c343f363` is integrated into `farna/main` (2026-12-09), adopting PRs #212, #213, #214, #216, #221, and #222 along with upstream's Linux rendering updates (`36b49d52` and `7035dcae`) and dropping the fork's superseded GSK render-node caching, native GPU primitives, fractional-Y translation split, and `120.0F` Linux wheel step override.
 
 ## Upstreamed installer work
 
@@ -186,6 +194,9 @@ The same day, the remaining superseded preparation branches and their worktrees 
 - `fix/staged-runtime-dependency-conflicts` (`ab461a3d`, worktree `HuxerUI-upstream-runtime-deps`); upstream `bf186b86` rewrote the fix and merge `6f730fd6` adopted it.
 
 `fix/ios-app-link-response` (`11b7fed6`) keeps its worktree because the response-file implementation stays fork-only until macOS and Xcode are available.
+
+On 2026-12-09, after merging `upstream/main` (`c343f363`), the six merged PR branches (`fix/android-gradient-brush-alpha`, `fix/runtime-empty-view-reconcile`, `fix/runtime-context-menu-route`, `fix/linux-scroll-input`, `fix/backdrop-gaussian-blur-pyramid`, and `feat/mcpp-linux-system-sysroot`) and the two closed Linux performance PR branches (`pr/linux-renderer-scroll-perf` and `perf/linux-gsk-incremental-rendering`, along with its clean worktree `HuxerUI-upstream-linux-gsk-perf`) were deleted locally and on `origin`, and stale prunable worktree entries were pruned.
+`feat/window-relationship` (open PR [#217](https://github.com/HuxerUI/HuxerUI/pull/217)) and `probe/ui-perf` remain available.
 
 ## llm-switch patch intake
 

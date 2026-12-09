@@ -15,6 +15,8 @@ void check(bool condition, std::string_view what) {
 }
 
 using huxerui::rules::sources::matches;
+using huxerui::rules::sources::codegen_flat_name;
+using huxerui::rules::sources::codegen_edge_target;
 using huxerui::rules::sources::needs_codegen;
 using huxerui::rules::sources::identifier;
 using huxerui::rules::sources::cmake_list;
@@ -74,6 +76,30 @@ void entry_is_excluded_from_the_transform_set() {
     check(without_entry(sources, "src/absent.cpp").size() == 2, "an absent entry removes nothing");
 }
 
+void codegen_flat_names_disambiguate_same_stem_sources() {
+    const std::string a = codegen_flat_name("src/a/view.cppm");
+    const std::string b = codegen_flat_name("src/b/view.cppm");
+    const std::string cpp = codegen_flat_name("src/a/view.cpp");
+    check(a == "src_-a_-view.cppm", "forward slashes are flattened");
+    check(codegen_flat_name("src\\a\\view.cppm") == a, "backslashes match forward slashes");
+    check(a != b, "same stem in different directories yields distinct names");
+    check(a != cpp, "same stem with different extensions yields distinct names");
+
+    const auto slash_then_under = codegen_edge_target("out/hcg", "src/a/b_view.cppm");
+    const auto under_then_slash = codegen_edge_target("out/hcg", "src/a_b/view.cppm");
+    check(slash_then_under.action_id != under_then_slash.action_id,
+          "underscore and separator boundaries yield distinct action ids");
+    check(slash_then_under.output_path != under_then_slash.output_path,
+          "underscore and separator boundaries yield distinct output paths");
+
+    const auto nested = codegen_edge_target("out/hcg", "src/a/b/view.cppm");
+    const auto literal_escape = codegen_edge_target("out/hcg", "src/a_-b/view.cppm");
+    check(nested.action_id != literal_escape.action_id,
+          "literal escape sequence in a path segment yields a distinct action id");
+    check(nested.output_path != literal_escape.output_path,
+          "literal escape sequence in a path segment yields a distinct output path");
+}
+
 void package_names_become_identifiers() {
     check(identifier("demo") == "demo", "a plain name is unchanged");
     // The defect this exists for: hrc refuses `mod-proj` with
@@ -101,8 +127,30 @@ void module_interface_is_read_from_the_source() {
     check(none.name.empty(), "an ordinary translation unit declares no module");
 
     // A commented-out declaration is not one.
-    const auto commented = scan_module_interface("// export module ghost;\nexport module real;\n");
-    check(commented.name == "real", "a comment is not a declaration");
+    const auto commented = scan_module_interface(
+        "// export module ghost;\n/* import phantom; */\nexport module real;\n");
+    check(commented.name == "real" && commented.imports.empty(), "a comment is not a declaration");
+
+    const auto literal = scan_module_interface(
+        "const char* text = R\"ui(6\" display\nimport phantom;\n)ui\";\nimport real;\n");
+    check(literal.imports == std::vector<std::string>{"real"}, "only imports outside a raw string are recorded");
+
+    const auto primary = scan_module_interface(
+        "export\tmodule app;\nexport import :detail;\nexport import app.common;\nmodule :private;\n");
+    check(primary.name == "app" && primary.imports == std::vector<std::string>{"app:detail", "app.common"},
+          "the primary interface re-exports its partition and a named module");
+
+    const auto partition = scan_module_interface("export module app:detail;\nimport :internal;\n");
+    check(partition.name == "app:detail" && partition.imports == std::vector<std::string>{"app:internal"},
+          "an interface partition provides its full name and resolves sibling imports against the primary name");
+
+    const auto internal = scan_module_interface("module app : internal;\nimport std;\n");
+    check(internal.name == "app:internal" && internal.imports == std::vector<std::string>{"std"},
+          "an implementation partition provides its full name without implicitly importing the primary");
+
+    const auto impl = scan_module_interface("module\tapp;\nimport\t:internal;\n");
+    check(impl.name.empty() && impl.imports == std::vector<std::string>{"app", "app:internal"},
+          "an implementation unit imports its primary interface and its explicitly named partition");
 }
 
 bool has(const std::vector<std::string>& names, std::string_view what) {
@@ -194,6 +242,38 @@ void strip_noncode_removes_what_it_should() {
     check(out.find('}') == std::string::npos, "no brace survives a comment or literal");
     check(out.find("int a;") != std::string::npos, "code survives");
     check(std::ranges::count(out, '\n') == 3, "line structure survives");
+}
+
+void strip_noncode_preserves_digit_separators() {
+    const std::string out = strip_noncode(
+        "int a = 10'000;\n"
+        "unsigned b = 0xFF'AA;\n"
+        "double c = 3.14'15;\n"
+        "double d = 0x1.a'bp+2;\n"
+        "double g = 0x.a'bp+0;\n"
+        "char8_t e = u8'}';\n"
+        "char8_t f = u8'a';\n");
+    check(out.find("10'000") != std::string::npos, "decimal digit separator survives");
+    check(out.find("0xFF'AA") != std::string::npos, "hex digit separator survives");
+    check(out.find("3.14'15") != std::string::npos, "floating digit separator survives");
+    check(out.find("0x1.a'bp+2") != std::string::npos, "hex float digit separator survives");
+    check(out.find("0x.a'bp+0") != std::string::npos, "leading-dot hex float digit separator survives");
+    check(out.find('}') == std::string::npos, "u8 char literal containing brace is still stripped");
+    check(out.find("u8'a'") == std::string::npos, "u8 char literal with hex digit char is still stripped");
+
+    const auto names = public_names(
+        "namespace huxerui::terminal {\n"
+        "struct TerminalOptions {\n"
+        "  int scrollback_lines = 10'000;\n"
+        "  double scale = 0x.a'bp+0;\n"
+        "};\n"
+        "class NextDeclaration {};\n"
+        "class TerminalSession {};\n"
+        "}\n",
+        "huxerui::terminal");
+    check(has(names, "TerminalOptions"), "declaration containing digit separator is found");
+    check(has(names, "NextDeclaration"), "declaration after leading-dot hex float separator is found");
+    check(has(names, "TerminalSession"), "declarations after a digit separator are not swallowed");
 }
 
 void cmake_lists_keep_quoted_tokens_whole() {
@@ -386,6 +466,7 @@ int main() {
     header_scan_survives_braces_in_literals_and_macros();
     header_scan_handles_templates_and_qualified_names();
     strip_noncode_removes_what_it_should();
+    strip_noncode_preserves_digit_separators();
     cmake_lists_keep_quoted_tokens_whole();
     macro_definitions_come_out_verbatim();
     umbrella_includes_are_read_in_order();
@@ -396,6 +477,7 @@ int main() {
     glob_anchors_at_both_ends();
     codegen_prefilter_matches_the_cmake_rule();
     entry_is_excluded_from_the_transform_set();
+    codegen_flat_names_disambiguate_same_stem_sources();
     test_upgrade_code();
     test_name_uuid();
     test_render_at_tokens();

@@ -7,8 +7,8 @@ Its purpose is to stop repeated audits and accidental re-submission of behavior 
 
 - Upstream remote: `upstream` (`https://github.com/HuxerUI/HuxerUI.git`).
 - Fork integration branch: `farna/main`.
-- Last merged upstream commit: `f52ce2e0` (`fix(combo-box): reopen dismissed suggestions on tap (#207)`).
-- Last audit date: 2026-12-04.
+- Last merged upstream commit: `c343f363` (`fix(windows): avoid Direct2D text and shadow failures on Windows 7`).
+- Last audit date: 2026-12-09.
 
 Line numbers and commit SHAs in this document are evidence at the baseline.
 Prefer symbol names and focused diff checks when the baseline moves.
@@ -64,6 +64,13 @@ When a fork-only capability creates the state, the fix belongs with that capabil
 | Host-tool static runtime option | `32666c44` | Upstream `6bce44ee` (PR [#208](https://github.com/HuxerUI/HuxerUI/pull/208)) adds `HUXERUI_HOST_TOOLS_STATIC_RUNTIME` defaulting to `ON` in `tools/codegen` and `tools/resource_compiler` | Drop the fork duplicate; upstream now matches identically. |
 | RefreshBox stationary content on pull | `16323d5a`, `0b6400c0` | Upstream `fd508479` (PR [#209](https://github.com/HuxerUI/HuxerUI/pull/209)) adds `RefreshBoxStyle::move_content_on_pull` (default `true`) and cancels descendant overscroll translation when `false` | Adopted upstream field name `move_content_on_pull` and tests; removed the old `move_content` name. |
 | ComboBox reopen dismissed suggestions on tap | `780514a7` | Upstream `f52ce2e0` (PR [#207](https://github.com/HuxerUI/HuxerUI/pull/207)) reopens dismissed suggestions on a confirmed tap and distinguishes taps from drags across the editor | Adopted upstream implementation, shared-tap rejection, and tests. |
+| Android gradient brush paint alpha | `8801d089` | Upstream `5533aef8` (PR [#212](https://github.com/HuxerUI/HuxerUI/pull/212)) sets opaque paint alpha for gradient shaders and adds `verifyGradientBrushes` | Drop the fork duplicate; upstream now matches. |
+| Unkeyed sibling reconciliation across empty views | `ee17f64a` (reconciliation hunk) | Upstream `e7a35b69` (PR [#213](https://github.com/HuxerUI/HuxerUI/pull/213)) indexes mounted siblings independently of skipped empty `View` placeholders | Drop the fork duplicate; upstream now covers it. |
+| Context-menu-only view secondary click routing | `ee17f64a` (routing hunk) | Upstream `179cf421` (PR [#214](https://github.com/HuxerUI/HuxerUI/pull/214)) adds `BuildContextMenuRoute` for secondary clicks and context-menu queries without stealing primary click or wheel input | Adopted upstream `BuildContextMenuRoute` and tests. |
+| Smooth Linux GTK4 scroll input | `b769ce37` (Linux hunk) | Upstream `d16fa699` (PR [#216](https://github.com/HuxerUI/HuxerUI/pull/216)) drops `GTK_EVENT_CONTROLLER_SCROLL_DISCRETE`, scales `GDK_SCROLL_UNIT_WHEEL` by `40.0F` DIPs, and forwards surface deltas directly | Adopted upstream `40.0F` wheel step while keeping fork-only touchpad paging kind/phase forwarding. |
+| Large backdrop Gaussian blur downsample pyramid | `e2f9108a`, `ee0ac8fb` | Upstream `9aca06fc` (PR [#221](https://github.com/HuxerUI/HuxerUI/pull/221)) adds the shared blur pyramid planner, Android/Linux/Windows pyramid paths, Windows validation tests, and HLSL initialization fix | Adopted upstream implementation and tests. |
+| mcpp native Linux distribution GTK support | `3c821746` | Upstream `43f6079f` (PR [#222](https://github.com/HuxerUI/HuxerUI/pull/222)) resolves host `pkg-config` for native host-sysroot builds and isolates default xlings `PKG_CONFIG_*` and library fallback checks | Adopted upstream `build.mcpp` checks and docs while keeping fork-only `x11` probing and `HUXERUI_LINUX_X11=1`. |
+| Linux empty-damage redraw skip and Cairo/text-run caching | `3f7e3e5f`, `09e6c4d4`, `00f36c7d`, `a4492501` | Upstream `36b49d52` skips GTK redraws on empty damage with frame-clock pacing and `PlatformView` change tracking; `7035dcae` caches Cairo image surfaces, shaped text runs, and font metrics | Adopted upstream `36b49d52` and `7035dcae` verbatim and dropped the fork-only GSK render-node cache, native GPU primitives, and fractional-Y split; PRs #218 and #229 were closed unmerged. |
 
 Windows owns taskbar visibility for fullscreen windows.
 The shell hides the taskbar when a window enters fullscreen while it is already the foreground window, and keeps it hidden across later focus changes; a window that enters fullscreen while backgrounded leaves the taskbar visible and later activation does not re-evaluate.

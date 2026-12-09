@@ -82,8 +82,7 @@ std::shared_ptr<WindowDrag> LocalApplicationDrag(GdkDrop* drop) {
   return drag ? *drag : nullptr;
 }
 
-// Match Windows' 120 DIPs per standard mouse wheel detent (WM_MOUSEWHEEL / WHEEL_DELTA).
-constexpr float kDipsPerScrollStep = 120.0F;
+constexpr float kDipsPerScrollStep = 40.0F;
 
 struct LinuxWindowReference {
   GWeakRef window;
@@ -1342,7 +1341,6 @@ public:
         }
       }
     }
-    frame_damage_.MarkPresentationRedraw();
     gtk_widget_queue_draw(drawing_area_);
     return true;
   }
@@ -1660,7 +1658,7 @@ public:
       break;
     case WindowCommand::Show:
       gtk_widget_set_visible(GTK_WIDGET(window_), TRUE);
-      frame_damage_.MarkPresentationRedraw();
+      host_draw_pending_ = true;
       RequestFrameAt(Now());
       break;
     case WindowCommand::Hide:
@@ -1674,7 +1672,7 @@ public:
     case WindowCommand::Activate:
       gtk_widget_set_visible(GTK_WIDGET(window_), TRUE);
       gtk_window_present(window_);
-      frame_damage_.MarkPresentationRedraw();
+      host_draw_pending_ = true;
       RequestFrameAt(Now());
       break;
     }
@@ -1797,8 +1795,7 @@ private:
     g_signal_connect(drop, "drop", G_CALLBACK(ApplicationDragDropped), this);
     gtk_widget_add_controller(input_area_, GTK_EVENT_CONTROLLER(drop));
 
-    // Keep smooth scrolling enabled so touchpads report surface-pixel deltas and
-    // high-resolution wheels report fractional detent deltas without discrete quantization.
+    // Preserve fractional deltas from touchpads and high-resolution wheels.
     GtkEventController* scroll = gtk_event_controller_scroll_new(GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES);
     gtk_event_controller_set_propagation_phase(scroll, GTK_PHASE_CAPTURE);
     g_signal_connect(scroll, "scroll-begin", G_CALLBACK(ScrollBegan), this);
@@ -1906,14 +1903,13 @@ private:
                         : g_timeout_add_full(G_PRIORITY_HIGH, std::max(1U, delay), FrameReady, this, nullptr);
   }
 
-  bool RefreshTextDpi() {
-    if (drawing_area_ == nullptr) return false;
+  void RefreshTextDpi() {
+    if (drawing_area_ == nullptr) return;
     PangoContext* context = gtk_widget_get_pango_context(drawing_area_);
     if (renderer_.UpdateTextDpi(pango_cairo_context_get_resolution(context)) && IsInitialized()) {
+      host_draw_pending_ = true;
       InternalAccess::InvalidateTextMetrics(*this);
-      return true;
     }
-    return false;
   }
 
   void CommitFrame() {
@@ -1926,27 +1922,27 @@ private:
       frame_coordinator_.Commit([&] {
         // Keep the previous frame's text scale until its snapshot has finished, then rebuild all text geometry
         // together.
-        const bool text_dpi_changed = RefreshTextDpi();
+        RefreshTextDpi();
         const FrameCommit& commit = BuildFrameOrErrorPage();
         if (drawing_area_ == nullptr || !running_ || !GTK_IS_WIDGET(drawing_area_)) {
           return;
         }
-        bool platform_views_changed = false;
         if (!platform_views_ && RenderSceneHasPlatformViews(commit.render_frame.scene.root)) {
           platform_views_ =
               std::make_unique<LinuxPlatformViews>(*this, PlatformRegistry(), window_, drawing_area_, input_area_);
-          platform_views_changed = true;
         }
-        if (platform_views_) {
-          platform_views_changed = platform_views_->Commit(commit.render_frame) || platform_views_changed;
-        }
+        const bool views_changed = platform_views_ && platform_views_->Commit(commit.render_frame);
         committed_frame_ = &commit.render_frame;
-        const bool force_redraw =
-            text_dpi_changed || platform_views_changed || frame_coordinator_.PaintInterrupted();
-        frame_damage_.Merge(commit.render_frame.damage, force_redraw);
-        if (frame_damage_.ShouldQueueDraw() && gtk_widget_is_visible(GTK_WIDGET(drawing_area_))) {
-          frame_coordinator_.MarkPaintPending();
-          gtk_widget_queue_draw(GTK_WIDGET(drawing_area_));
+        const DamageRegion& damage = commit.render_frame.damage;
+        if (host_draw_pending_ || damage.full || !damage.rects.empty() || views_changed ||
+            frame_coordinator_.PaintInterrupted()) {
+          if (gtk_widget_is_visible(GTK_WIDGET(drawing_area_))) {
+            host_draw_pending_ = false;
+            frame_coordinator_.MarkPaintPending();
+            gtk_widget_queue_draw(drawing_area_);
+          } else {
+            host_draw_pending_ = true;
+          }
         }
         if (commit.next_frame_deadline.has_value()) {
           RequestFrameAt(*commit.next_frame_deadline);
@@ -1955,11 +1951,16 @@ private:
     } catch (...) {
       runtime_->ReportFailure(std::current_exception());
     }
-    FlushDeferredFrame();
-  }
-
-  void FlushDeferredFrame() {
-    if (const std::optional<double> deadline = frame_coordinator_.TakeDeferred(drawing_area_ != nullptr && running_)) {
+    if (auto deadline = frame_coordinator_.TakeDeferred(drawing_area_ != nullptr && running_)) {
+      // An empty commit has no GTK paint to pace an immediate animation tick.
+      const double now = Now();
+      if (*deadline <= now) {
+        gint64 interval = G_TIME_SPAN_SECOND / 60;
+        if (auto* clock = gtk_widget_get_frame_clock(drawing_area_)) {
+          gdk_frame_clock_get_refresh_info(clock, g_get_monotonic_time(), &interval, nullptr);
+        }
+        *deadline = now + static_cast<double>(interval) / G_TIME_SPAN_SECOND;
+      }
       ScheduleFrame(*deadline);
     }
   }
@@ -1983,10 +1984,8 @@ private:
     const Size viewport{static_cast<float>(gtk_widget_get_width(drawing_area_)),
                         static_cast<float>(gtk_widget_get_height(drawing_area_))};
     const float scale = static_cast<float>(gtk_widget_get_scale_factor(drawing_area_));
-    RenderFrame effective_frame = *committed_frame_;
-    effective_frame.damage = frame_damage_.ConsumeForSnapshot();
-    const auto paint = [this, &effective_frame, viewport, scale](GtkSnapshot* target) {
-      renderer_.Snapshot(target, effective_frame, platform_views_.get(), viewport, scale);
+    const auto paint = [this, viewport, scale](GtkSnapshot* target) {
+      renderer_.Snapshot(target, *committed_frame_, platform_views_.get(), viewport, scale);
     };
     if (!aperture_region_) {
       paint(snapshot);
@@ -2025,10 +2024,6 @@ private:
   void UpdateRuntimeViewport(Size viewport) {
     if (!IsInitialized() || viewport.width <= 0.0F || viewport.height <= 0.0F) {
       return;
-    }
-    if (viewport != last_viewport_) {
-      last_viewport_ = viewport;
-      frame_damage_.MarkFullRedraw();
     }
     WindowMetrics metrics{.viewport = viewport, .safe_area = {}, .title_bar = std::nullopt};
     if (custom_chrome_ && window_ != nullptr && !gtk_window_is_fullscreen(window_)) {
@@ -2256,8 +2251,7 @@ private:
     DetachToplevelState();
     key_tracker_.Reset();
     committed_frame_ = nullptr;
-    frame_damage_.Reset();
-    last_viewport_ = {};
+    host_draw_pending_ = true;
     DetachInputWidget();
     if (drawing_area_ != nullptr) reinterpret_cast<HuxerUICanvas*>(drawing_area_)->data = nullptr;
     renderer_.Discard();
@@ -2345,7 +2339,7 @@ private:
   static void StyleChanged(gpointer data) {
     auto& self = *static_cast<LinuxUiWindow*>(data);
     ExecutionGuard guard(InternalAccess::WindowExecution(self));
-    self.frame_damage_.MarkFullRedraw();
+    self.host_draw_pending_ = true;
     if (self.IsInitialized()) self.RequestFrameAt(self.Now());
   }
 
@@ -2394,7 +2388,7 @@ private:
   static void WindowMapped(GtkWidget*, gpointer data) {
     auto& self = *static_cast<LinuxUiWindow*>(data);
     ExecutionGuard guard(InternalAccess::WindowExecution(self));
-    self.frame_damage_.MarkFullRedraw();
+    self.host_draw_pending_ = true;
     self.text_input_.SetClientWidget(self.input_area_);
     self.text_input_.SetFocus(gtk_widget_has_focus(self.input_area_));
     self.AttachToplevelState();
@@ -2478,7 +2472,7 @@ private:
     auto& self = *static_cast<LinuxUiWindow*>(data);
     ExecutionGuard guard(InternalAccess::WindowExecution(self));
     if (self.IsInitialized()) {
-      self.frame_damage_.MarkFullRedraw();
+      self.host_draw_pending_ = true;
       self.UiWindow::UpdateResourceConfiguration(self.Configuration());
       self.UpdateRuntimeViewport();
       self.RequestFrameAt(self.Now());
@@ -2747,11 +2741,11 @@ private:
           event != nullptr ? gdk_scroll_event_get_unit(event)
                            : gtk_event_controller_scroll_get_unit(controller);
       const bool touchpad = IsTouchpadScroll(controller) || unit == GDK_SCROLL_UNIT_SURFACE;
-      const float scale = unit == GDK_SCROLL_UNIT_SURFACE ? 1.0F : kDipsPerScrollStep;
+      const float scale = unit == GDK_SCROLL_UNIT_WHEEL ? kDipsPerScrollStep : 1.0F;
       const Point consumed = self.UiWindow::HandleScrollInput({
           self.last_pointer_position_,
-          static_cast<float>(dx) * scale,
-          static_cast<float>(dy) * scale,
+          static_cast<float>(dx * scale),
+          static_cast<float>(dy * scale),
           TranslateModifiers(state),
           touchpad ? ScrollInputKind::Touchpad : ScrollInputKind::Wheel,
           ScrollInputPhase::Update,
@@ -2842,9 +2836,8 @@ private:
   std::unique_ptr<LinuxPlatformViews> platform_views_;
   std::unique_ptr<LinuxFileDrop> file_drop_;
   FrameCoordinator frame_coordinator_;
-  LinuxFrameDamageTracker frame_damage_;
-  Size last_viewport_{};
   const RenderFrame* committed_frame_ = nullptr;
+  bool host_draw_pending_ = true;
   guint frame_source_ = 0;
   bool running_ = false;
   LinuxRuntime* runtime_ = nullptr;

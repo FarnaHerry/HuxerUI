@@ -87,6 +87,40 @@ export namespace huxerui::rules::sources {
         || source.find("Use") != std::string_view::npos;
 }
 
+// Flatten a package-relative path into a single filename component used for
+// both the generated codegen file and its build-graph action id. Escaping `_`
+// as `__` and path separators as `_-` keeps the mapping injective (so
+// `src/a/b_view.cppm` and `src/a_b/view.cppm` never collide) while preserving
+// the file extension for the compiler.
+[[nodiscard]] inline std::string codegen_flat_name(std::string_view relative_path) {
+    std::string flat;
+    flat.reserve(relative_path.size() + 8);
+    for (const char c : relative_path) {
+        if (c == '_') {
+            flat.append("__");
+        } else if (c == '/' || c == '\\') {
+            flat.append("_-");
+        } else {
+            flat.push_back(c);
+        }
+    }
+    return flat;
+}
+
+struct codegen_target {
+    std::string action_id;
+    std::string output_path;
+};
+
+[[nodiscard]] inline codegen_target
+codegen_edge_target(std::string_view out_dir, std::string_view relative_path) {
+    const std::string flat = codegen_flat_name(relative_path);
+    return {
+        .action_id   = "hcg:" + flat,
+        .output_path = std::string(out_dir) + "/" + flat,
+    };
+}
+
 // `sources` minus the target's entry. A build program can ADD a source but
 // cannot replace one, so a transformed copy of the entry would link beside the
 // original as `multiple definition of main`.
@@ -133,35 +167,66 @@ struct module_interface {
     std::vector<std::string> imports;
 };
 
+[[nodiscard]] inline std::string strip_noncode(std::string_view text);
+
 [[nodiscard]] inline module_interface scan_module_interface(std::string_view source) {
     module_interface out;
-    std::size_t line_start = 0;
-    while (line_start <= source.size()) {
-        const std::size_t line_end = source.find('\n', line_start);
-        std::string_view line = source.substr(
-            line_start, (line_end == std::string_view::npos ? source.size() : line_end) - line_start);
-        line_start = (line_end == std::string_view::npos) ? source.size() + 1 : line_end + 1;
+    const std::string code = strip_noncode(source);
+    const auto add_import = [&out](std::string name) {
+        if (!name.empty() && std::ranges::find(out.imports, name) == out.imports.end()) {
+            out.imports.push_back(std::move(name));
+        }
+    };
+    const auto skip_space = [](std::string_view& text) {
+        text.remove_prefix(std::min(text.find_first_not_of(" \t\r"), text.size()));
+    };
+    const auto consume_keyword = [&skip_space](std::string_view& text, std::string_view keyword) {
+        if (!text.starts_with(keyword)) return false;
+        const auto next = text.substr(keyword.size());
+        if (!next.empty() && (std::isalnum(static_cast<unsigned char>(next.front())) || next.front() == '_')) {
+            return false;
+        }
+        text = next;
+        skip_space(text);
+        return true;
+    };
+    const auto take_name = [&skip_space](std::string_view& text) {
+        std::size_t n = 0;
+        while (n < text.size() &&
+               (std::isalnum(static_cast<unsigned char>(text[n])) || text[n] == '_' || text[n] == '.')) ++n;
+        const std::string name(text.substr(0, n));
+        text.remove_prefix(n);
+        skip_space(text);
+        return name;
+    };
 
-        // Trim leading space; a declaration is at column zero in practice but
-        // nothing forbids indenting it.
-        while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) line.remove_prefix(1);
-        if (line.starts_with("//")) continue;
-
-        auto take_name = [](std::string_view rest) {
-            while (!rest.empty() && (rest.front() == ' ' || rest.front() == '\t')) rest.remove_prefix(1);
-            std::size_t n = 0;
-            while (n < rest.size() &&
-                   (std::isalnum(static_cast<unsigned char>(rest[n])) || rest[n] == '_' || rest[n] == '.')) {
-                ++n;
+    std::string primary_name;
+    for (auto raw_line : std::string_view(code) | std::views::split('\n')) {
+        std::string_view line(raw_line.begin(), raw_line.end());
+        skip_space(line);
+        const bool exported = consume_keyword(line, "export");
+        if (consume_keyword(line, "module")) {
+            auto name = take_name(line);
+            if (name.empty()) continue;  // Global and private module fragments keep the current module.
+            primary_name = name;
+            if (line.starts_with(':')) {
+                line.remove_prefix(1);
+                skip_space(line);
+                out.name = primary_name + ":" + take_name(line);
+            } else if (exported) {
+                out.name = std::move(name);
+            } else {
+                // Only a non-partition implementation implicitly imports its primary interface.
+                add_import(std::move(name));
             }
-            return std::string(rest.substr(0, n));
-        };
-
-        if (line.starts_with("export module ")) {
-            out.name = take_name(line.substr(std::string_view("export module ").size()));
-        } else if (line.starts_with("import ")) {
-            const std::string name = take_name(line.substr(std::string_view("import ").size()));
-            if (!name.empty()) out.imports.push_back(name);
+        } else if (consume_keyword(line, "import")) {
+            if (line.starts_with(':') && !primary_name.empty()) {
+                line.remove_prefix(1);
+                skip_space(line);
+                add_import(primary_name + ":" + take_name(line));
+            } else {
+                add_import(take_name(line));
+            }
         }
     }
     return out;
@@ -353,6 +418,34 @@ namespace detail {
 // Over-inclusion is caught by the compiler -- every entry becomes a `using`
 // declaration -- so this errs toward finding too much rather than too little.
 
+namespace detail {
+
+// C++14 digit separators sit between digits of a numeric literal (e.g. 10'000,
+// 0xFF'AA, 3.14'15, 0x.a'bp+0), unlike character-literal prefixes such as u8'a'.
+[[nodiscard]] inline bool is_digit_separator(std::string_view text, std::size_t index) {
+    if (index == 0 || index + 1 >= text.size()) return false;
+    const auto prev = static_cast<unsigned char>(text[index - 1]);
+    const auto next = static_cast<unsigned char>(text[index + 1]);
+    if (!std::isxdigit(prev) || !std::isxdigit(next)) return false;
+    std::size_t start = index;
+    while (start > 0) {
+        const auto ch = static_cast<unsigned char>(text[start - 1]);
+        if (std::isalnum(ch) || ch == '_' || ch == '\'') {
+            --start;
+        } else if (ch == '.' &&
+                   ((start >= 2 && std::isxdigit(static_cast<unsigned char>(text[start - 2]))) ||
+                    (start >= 3 && (text[start - 2] == 'x' || text[start - 2] == 'X') &&
+                     text[start - 3] == '0'))) {
+            --start;
+        } else {
+            break;
+        }
+    }
+    return std::isdigit(static_cast<unsigned char>(text[start])) != 0;
+}
+
+} // namespace detail
+
 // Comments, string and character literals, and whole preprocessor directives
 // (continuations included) replaced by whitespace, so nothing inside them is
 // mistaken for a brace or a declaration. Newlines are preserved so line
@@ -368,10 +461,23 @@ namespace detail {
         const char next = (i + 1 < text.size()) ? text[i + 1] : '\0';
         switch (state) {
         case In::Code:
+            if (c == 'R' && next == '"') {
+                const auto opening = text.substr(i + 2, 17);
+                const auto paren = opening.find_first_of("() \\\t\r\n\v\f");
+                if (paren != std::string_view::npos && opening[paren] == '(') {
+                    const std::string end = ")" + std::string(opening.substr(0, paren)) + '"';
+                    const auto closing = text.find(end, i + 3 + paren);
+                    if (closing != std::string_view::npos) {
+                        for (const char ch : text.substr(i, closing + end.size() - i)) out += (ch == '\n' ? '\n' : ' ');
+                        i = closing + end.size() - 1;
+                        continue;
+                    }
+                }
+            }
             if (c == '/' && next == '*') { state = In::Block; out += "  "; ++i; continue; }
             if (c == '/' && next == '/') { state = In::Line;  out += "  "; ++i; continue; }
             if (c == '"')  { state = In::String; out += ' '; continue; }
-            if (c == '\'') { state = In::Char;   out += ' '; continue; }
+            if (c == '\'' && !detail::is_digit_separator(text, i)) { state = In::Char; out += ' '; continue; }
             // A directive owns the rest of its logical line, and its
             // continuations: `#define X \` + a body with a stray brace is a
             // real shape in view.h.

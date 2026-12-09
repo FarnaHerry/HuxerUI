@@ -1,6 +1,8 @@
 #include "runtime_test_support.h"
 
+#include <d2d1_1.h>
 #include <objbase.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <array>
@@ -467,7 +469,7 @@ TEST_CASE("Win32BackdropGaussianBlurEliminatesLargeRadiusAliasingAndPreservesSha
             BackdropShader::Language::Hlsl,
             R"(
 float4 huxerui_backdrop(HuxerUIBackdropInput data) {
-  if (data.position.x < data.size.x * 0.5) {
+  if (data.position.x < data.size.x * huxerui_parameter(data, 0)) {
     return huxerui_sample_backdrop(data, data.position);
   }
   return huxerui_sample_blurred_backdrop(data, data.position);
@@ -475,8 +477,8 @@ float4 huxerui_backdrop(HuxerUIBackdropInput data) {
 )",
         },
     };
-    const auto shader = BackdropShader::FromSources(sources, 0);
-    const auto custom_filter = BackdropFilter::FromShader(shader, {}, {.blur_sigma = 16.0F});
+    const auto shader = BackdropShader::FromSources(sources, 1);
+    const auto custom_filter = BackdropFilter::FromShader(shader, std::array{0.5F}, {.blur_sigma = 16.0F});
     RenderNode custom;
     {
       PaintContext paint(custom.content, {0.0F, 0.0F, logical_w, logical_h});

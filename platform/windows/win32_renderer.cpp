@@ -3,6 +3,9 @@
 
 #include <d2d1_1.h>
 #include <d2d1_1helper.h>
+#if defined(HUXERUI_WINDOWS_7_COMPAT)
+#include <d2d1_2.h>
+#endif
 #include <d2d1effects.h>
 #include <d3d11.h>
 #include <d3d11_1.h>
@@ -105,27 +108,7 @@ public:
     Texture* input = &sharp_;
     if (sampling.blur_sigma > 0.0F) {
       if (!blur_) {
-        blur_ = PixelShader(device, R"(
-float4 huxerui_backdrop(HuxerUIBackdropInput data) {
-  const float sigma = max(hui_blur.z, 0.01);
-  float4 color = huxerui_sample_backdrop(data, data.position);
-  float total = 1.0;
-  [unroll] for (int pair = 1; pair <= 6; ++pair) {
-    float i0 = (float)(2 * pair - 1);
-    float i1 = (float)(2 * pair);
-    float r0 = i0 / sigma;
-    float r1 = i1 / sigma;
-    float w0 = r0 <= 3.5 ? exp(-0.5 * r0 * r0) : 0.0;
-    float w1 = r1 <= 3.5 ? exp(-0.5 * r1 * r1) : 0.0;
-    float weight = w0 + w1;
-    float offset = i0 + (weight > 0.0 ? w1 / weight : 0.0);
-    color += weight * huxerui_sample_backdrop(data, data.position + hui_blur.xy * offset);
-    color += weight * huxerui_sample_backdrop(data, data.position - hui_blur.xy * offset);
-    total += 2.0 * weight;
-  }
-  return color / total;
-}
-)", 0);
+        blur_ = PixelShader(device, BlurShader(), 0);
       }
       if (blur_) {
         const auto matrix = ComposeTransform(to_pixels, batch.front().transform);
@@ -302,22 +285,7 @@ float4 main(uint index : SV_VertexID) : SV_POSITION {
       return Draw(device, *blur_.Get(), first_blur_, first_blur_, second_blur_, geometry, {}, {});
     }
     if (!resample_) {
-      resample_ = PixelShader(device, R"(
-float4 huxerui_backdrop(HuxerUIBackdropInput data) {
-  const float2 uv = data.position / hui_capture_size.xy;
-  float4 color = float4(0.0, 0.0, 0.0, 0.0);
-  if (hui_blur.x == 0.0 && hui_blur.y == 0.0) {
-    color = hui_sharp.SampleLevel(hui_sampler, uv, 0.0);
-  } else {
-    color = hui_sharp.SampleLevel(hui_sampler, uv + float2(-hui_blur.x, -hui_blur.y), 0.0);
-    color += hui_sharp.SampleLevel(hui_sampler, uv + float2(hui_blur.x, -hui_blur.y), 0.0);
-    color += hui_sharp.SampleLevel(hui_sampler, uv + float2(-hui_blur.x, hui_blur.y), 0.0);
-    color += hui_sharp.SampleLevel(hui_sampler, uv + float2(hui_blur.x, hui_blur.y), 0.0);
-    color *= 0.25;
-  }
-  return color;
-}
-)", 0);
+      resample_ = PixelShader(device, ResampleShader(), 0);
     }
     if (!resample_) return false;
     if (pyramid_.size() < plan.downsample.size()) pyramid_.resize(plan.downsample.size());
@@ -345,6 +313,49 @@ float4 huxerui_backdrop(HuxerUIBackdropInput data) {
     Constants upsample = ForTexture(width, height);
     upsample.blur = {0.0F, 0.0F, 0.0F, 0.0F};
     return Draw(device, *resample_.Get(), *current, *current, second_blur_, upsample, {}, {});
+  }
+
+  static std::string_view BlurShader() {
+    return R"(
+float4 huxerui_backdrop(HuxerUIBackdropInput data) {
+  const float sigma = max(hui_blur.z, 0.01);
+  float4 color = huxerui_sample_backdrop(data, data.position);
+  float total = 1.0;
+  [unroll] for (int pair = 1; pair <= 6; ++pair) {
+    float i0 = (float)(2 * pair - 1);
+    float i1 = (float)(2 * pair);
+    float r0 = i0 / sigma;
+    float r1 = i1 / sigma;
+    float w0 = r0 <= 3.5 ? exp(-0.5 * r0 * r0) : 0.0;
+    float w1 = r1 <= 3.5 ? exp(-0.5 * r1 * r1) : 0.0;
+    float weight = w0 + w1;
+    float offset = i0 + (weight > 0.0 ? w1 / weight : 0.0);
+    color += weight * huxerui_sample_backdrop(data, data.position + hui_blur.xy * offset);
+    color += weight * huxerui_sample_backdrop(data, data.position - hui_blur.xy * offset);
+    total += 2.0 * weight;
+  }
+  return color / total;
+}
+)";
+  }
+
+  static std::string_view ResampleShader() {
+    return R"(
+float4 huxerui_backdrop(HuxerUIBackdropInput data) {
+  const float2 uv = data.position / hui_capture_size.xy;
+  float4 color = float4(0.0, 0.0, 0.0, 0.0);
+  if (hui_blur.x == 0.0 && hui_blur.y == 0.0) {
+    color = hui_sharp.SampleLevel(hui_sampler, uv, 0.0);
+  } else {
+    color = hui_sharp.SampleLevel(hui_sampler, uv + float2(-hui_blur.x, -hui_blur.y), 0.0);
+    color += hui_sharp.SampleLevel(hui_sampler, uv + float2(hui_blur.x, -hui_blur.y), 0.0);
+    color += hui_sharp.SampleLevel(hui_sampler, uv + float2(-hui_blur.x, hui_blur.y), 0.0);
+    color += hui_sharp.SampleLevel(hui_sampler, uv + float2(hui_blur.x, hui_blur.y), 0.0);
+    color *= 0.25;
+  }
+  return color;
+}
+)";
   }
 
   ComPtr<ID3D11PixelShader> PixelShader(ID3D11Device& device, std::string_view code, std::size_t count) {
@@ -411,11 +422,17 @@ float4 main(float4 pixel : SV_POSITION) : SV_TARGET {
       return result;
     };
     const auto uniform = buffer(&geometry, sizeof(geometry));
-    std::vector<float> values(std::max<std::size_t>(4, (parameters.size() + 3) / 4 * 4));
-    std::ranges::copy(parameters, values.begin());
-    const auto arguments = buffer(values.data(), static_cast<UINT>(values.size() * sizeof(float)));
-    if (!uniform || !arguments) return false;
-    ID3D11Buffer* constants[]{uniform.Get(), arguments.Get()};
+    ComPtr<ID3D11Buffer> arguments;
+    if (!parameters.empty()) {
+      std::vector<float> values((parameters.size() + 3) / 4 * 4);
+      std::ranges::copy(parameters, values.begin());
+      arguments = buffer(values.data(), static_cast<UINT>(values.size() * sizeof(float)));
+    } else if (!zero_parameters_) {
+      constexpr Vector zero{};
+      zero_parameters_ = buffer(zero.data(), sizeof(zero));
+    }
+    ID3D11Buffer* constants[]{uniform.Get(), parameters.empty() ? zero_parameters_.Get() : arguments.Get()};
+    if (!constants[0] || !constants[1]) return false;
     ID3D11RenderTargetView* draw_target = output.render_target.Get();
     ID3D11ShaderResourceView* images[]{sharp.shader_view.Get(), blurred.shader_view.Get()};
     const D3D11_VIEWPORT viewport{0, 0, float(output.width), float(output.height), 0, 1};
@@ -445,6 +462,7 @@ float4 main(float4 pixel : SV_POSITION) : SV_TARGET {
   ComPtr<ID3D11PixelShader> resample_;
   ComPtr<ID3D11RasterizerState> raster_;
   ComPtr<ID3D11SamplerState> sampler_;
+  ComPtr<ID3D11Buffer> zero_parameters_;
   std::vector<std::pair<BackdropShader, ComPtr<ID3D11PixelShader>>> programs_;
 
   // Separate textures let each pass sample the preceding output while writing its own.
@@ -1570,6 +1588,12 @@ struct Win32Renderer::Impl {
         ),
         "HuxerUI could not create a Direct2D factory"
     );
+#if defined(HUXERUI_WINDOWS_7_COMPAT)
+    // On Windows 7, the color-font flag causes EndDraw to fail even for plain text.
+    ComPtr<ID2D1Factory2> factory2;
+    opaque_text_options_ = SUCCEEDED(d2d_factory_.As(&factory2))
+        ? D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT : D2D1_DRAW_TEXT_OPTIONS_NONE;
+#endif
     ThrowIfFailed(
         DWriteCreateFactory(
             DWRITE_FACTORY_TYPE_SHARED,
@@ -2325,6 +2349,10 @@ struct Win32Renderer::Impl {
       HUXERUI_DISCARD(ReleaseD3D11Textures());
       throw;
     }
+#if defined(HUXERUI_WINDOWS_7_COMPAT)
+    // Windows 7 can still read the shadow input at EndDraw when repainting a partial frame.
+    if (shadow_effect_) shadow_effect_->SetInput(0, nullptr);
+#endif
     const HRESULT release_result = ReleaseD3D11Textures();
     if (result == D2DERR_RECREATE_TARGET) {
       DiscardDeviceResources();
@@ -2658,7 +2686,7 @@ struct Win32Renderer::Impl {
         ),
         layout,
         brush_.Get(),
-        opaque_foreground ? D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT : D2D1_DRAW_TEXT_OPTIONS_NONE
+        opaque_foreground ? opaque_text_options_ : D2D1_DRAW_TEXT_OPTIONS_NONE
     );
     device_context_->PopAxisAlignedClip();
   }
@@ -2675,7 +2703,7 @@ struct Win32Renderer::Impl {
           D2D1::Point2F(run.baseline_origin.x, run.baseline_origin.y - cached.baseline),
           cached.layout.Get(),
           brush_.Get(),
-          opaque_foreground ? D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT : D2D1_DRAW_TEXT_OPTIONS_NONE
+          opaque_foreground ? opaque_text_options_ : D2D1_DRAW_TEXT_OPTIONS_NONE
       );
     }
   }
@@ -3337,16 +3365,15 @@ struct Win32Renderer::Impl {
     if (mask == nullptr) {
       return;
     }
-    shadow_effect_->SetInput(0, mask->commands.Get());
     if (FAILED(shadow_effect_->SetValue(D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, resolved.standard_deviation)) ||
         FAILED(shadow_effect_->SetValue(
             D2D1_SHADOW_PROP_COLOR,
             D2D1_VECTOR_4F{command.color.red, command.color.green, command.color.blue, command.color.alpha}
         )) ||
         FAILED(shadow_effect_->SetValue(D2D1_SHADOW_PROP_OPTIMIZATION, kShadowOptimizationBalanced))) {
-      shadow_effect_->SetInput(0, nullptr);
       return;
     }
+    shadow_effect_->SetInput(0, mask->commands.Get());
 
     D2D1_MATRIX_3X2_F previous;
     device_context_->GetTransform(&previous);
@@ -3367,7 +3394,9 @@ struct Win32Renderer::Impl {
     device_context_->DrawImage(shadow_effect_.Get());
     device_context_->PopLayer();
     device_context_->SetTransform(previous);
+#if !defined(HUXERUI_WINDOWS_7_COMPAT)
     shadow_effect_->SetInput(0, nullptr);
+#endif
   }
 
   void RenderCommand(const DrawBackdropCommand& command) {
@@ -3498,16 +3527,15 @@ struct Win32Renderer::Impl {
       return;
     }
 
-    shadow_effect_->SetInput(0, commands.Get());
     if (FAILED(shadow_effect_->SetValue(D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, command.blur_radius / 3.0F)) ||
         FAILED(shadow_effect_->SetValue(
             D2D1_SHADOW_PROP_COLOR,
             D2D1_VECTOR_4F{command.color.red, command.color.green, command.color.blue, command.color.alpha}
         )) ||
         FAILED(shadow_effect_->SetValue(D2D1_SHADOW_PROP_OPTIMIZATION, kShadowOptimizationBalanced))) {
-      shadow_effect_->SetInput(0, nullptr);
       return;
     }
+    shadow_effect_->SetInput(0, commands.Get());
 
     device_context_->SetTransform(translation * previous);
     device_context_->PushLayer(
@@ -3525,7 +3553,9 @@ struct Win32Renderer::Impl {
     device_context_->DrawImage(shadow_effect_.Get());
     device_context_->PopLayer();
     device_context_->SetTransform(previous);
+#if !defined(HUXERUI_WINDOWS_7_COMPAT)
     shadow_effect_->SetInput(0, nullptr);
+#endif
   }
 
   ShadowMask* ShadowMaskFor(const ResolvedShadow& shadow, float blur_radius) {
@@ -3740,6 +3770,7 @@ struct Win32Renderer::Impl {
   bool transparent_surface_ = false;
   bool platform_composition_ = false;
   ComPtr<ID2D1Factory1> d2d_factory_;
+  D2D1_DRAW_TEXT_OPTIONS opaque_text_options_ = D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
   ComPtr<IDWriteFactory> write_factory_;
   std::unordered_map<std::uint64_t, std::shared_ptr<Win32FontCollection>> custom_fonts_;
   ComPtr<IWICImagingFactory> wic_factory_;
@@ -3900,6 +3931,21 @@ Win32RenderResult Win32Renderer::Render(HWND window, float dpi, const RenderFram
   impl_->window_ = window;
   impl_->dpi_ = dpi;
   return impl_->Render(frame, paint_rect);
+}
+
+HRESULT Win32Renderer::CopySceneForReadback(ID2D1Bitmap1** copy) const {
+  if (!copy) return E_POINTER;
+  *copy = nullptr;
+  const auto& source = impl_->scene_target_;
+  if (!source) return E_UNEXPECTED;
+  const auto properties = D2D1::BitmapProperties1(
+      D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, source->GetPixelFormat());
+  ComPtr<ID2D1Bitmap1> bitmap;
+  HRESULT result = impl_->device_context_->CreateBitmap(
+      source->GetPixelSize(), nullptr, 0, properties, bitmap.GetAddressOf());
+  if (SUCCEEDED(result)) result = bitmap->CopyFromBitmap(nullptr, source.Get(), nullptr);
+  if (SUCCEEDED(result)) *copy = bitmap.Detach();
+  return result;
 }
 
 } // namespace huxerui::detail

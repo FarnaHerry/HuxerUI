@@ -360,6 +360,8 @@ Do not recreate Button, Select, Menu, or text-editing key behavior in an applica
 
 Create a stable `ViewHandle` with `UseViewHandle()` during composition and bind it with `.With(target)`. Binding the handle preserves the View's existing focus eligibility. Use a built-in focusable control or add `Focusable{}` to a custom View. Call `RequestFocus()` on the application thread from an event handler or a resumed Task. It synchronously returns `true` when the mounted target accepts logical focus, including when it already owns focus. Focus indication is hidden by default. Pass `true` to show it. Actual focus changes emit the existing `ViewEvents::FocusChanged` event.
 
+An editor with an active text-input session keeps its current focus indication while you type. When Tab or Shift+Tab moves focus, the new target gets visible focus indication.
+
 ```cpp
 [[huxerui::composable]]
 View SearchForm(State<TextEditingValue> query) {
@@ -638,6 +640,7 @@ Use `IsButtonPressed()` for chords and raw custom interaction; primary-button in
 Use `ViewEvents::Pointer` only when an application needs the complete raw Down, Move, Up, and Cancel lifecycle for the deepest eligible target.
 It is a void notification; use `PointerIntercept` when custom recognition must take ownership of the sequence.
 Attach `ViewEvents::ContextMenuRequested` when a View owns context actions instead of reconstructing a right-click sequence from raw Down.
+A View can bind this event on its own and still let primary clicks and wheel input reach controls behind it.
 The event reports a window-local position for secondary-button input and the focused View center for the Context Menu key or Shift+F10.
 `ViewEvents::PointerIntercept` may take exclusive ownership of any button stream by returning `true`; pending built-in recognizers and the raw target receive `Cancel` when another participant wins.
 

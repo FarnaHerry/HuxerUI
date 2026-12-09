@@ -23,10 +23,10 @@ public:
                      GtkWidget* input);
   ~LinuxPlatformViews();
 
-  [[nodiscard]] bool Commit(const RenderFrame& frame);
+  // Returns true when an embedded widget or its placement changed.
+  bool Commit(const RenderFrame& frame);
   void Allocate(int width, int height);
-  void SnapshotView(GtkSnapshot* snapshot, const PlacePlatformViewCommand& command, bool world_coordinates = false,
-                    float subpixel_y = 0.0F) const;
+  void SnapshotView(GtkSnapshot* snapshot, const PlacePlatformViewCommand& command, bool world_coordinates = false) const;
 
   bool TargetsHuxerUI(Point point) const;
   void SynchronizeFocusFromGtk();
