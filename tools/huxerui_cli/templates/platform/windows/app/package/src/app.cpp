@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <iterator>
 #include <optional>
@@ -208,7 +209,7 @@ View InstallerContent() {
     details.push_back(
         Text(installer_strings::checking_installed_version).With(Foreground(theme.colors.on_surface_variant))
     );
-    details.push_back(ProgressBar(status.progress));
+    details.push_back(ProgressBar());
   } else if (status.phase == InstallerPhase::Ready &&
              status.product == InstallerProductState::NewerVersion) {
     eyebrow = installer_strings::version_check;
@@ -328,8 +329,20 @@ View InstallerContent() {
     StringVariant progress_message = status.current_package.empty()
                                          ? StringVariant(installer_strings::operation_may_take_a_moment)
                                          : StringVariant(status.current_package);
-    details.push_back(Text(std::move(progress_message)).With(Foreground(theme.colors.on_surface_variant)));
-    details.push_back(ProgressBar(status.progress));
+    if (status.phase == InstallerPhase::Planning) {
+      details.push_back(Text(std::move(progress_message)).With(Foreground(theme.colors.on_surface_variant)));
+      details.push_back(ProgressBar());
+    } else {
+      const float clamped_progress = std::isfinite(status.progress) ? std::clamp(status.progress, 0.0F, 1.0F) : 0.0F;
+      const int percent = static_cast<int>(std::lround(clamped_progress * 100.0F));
+      details.push_back(Row {
+        Text(std::move(progress_message)).With(Foreground(theme.colors.on_surface_variant), Grow()),
+        Text(std::to_string(percent) + "%")
+            .Style(TextStyle{Font::System(theme.typography.label_large).WithWeight(FontWeight::Medium),
+                             theme.colors.on_surface_variant}),
+      }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Center)));
+      details.push_back(ProgressBar(status.progress));
+    }
     actions.push_back(
         SecondaryAction(Button(installer_strings::cancel).OnClick([installer] { installer.Cancel(); }), theme)
     );

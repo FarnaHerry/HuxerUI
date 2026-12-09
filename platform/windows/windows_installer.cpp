@@ -387,6 +387,10 @@ public:
     return command_display_ == BOOTSTRAPPER_DISPLAY_EMBEDDED || command_display_ == BOOTSTRAPPER_DISPLAY_NONE;
   }
 
+  [[nodiscard]] bool RunsEmbedded() const {
+    return command_display_ == BOOTSTRAPPER_DISPLAY_EMBEDDED;
+  }
+
   void Cancel();
 
   void SetDefaults(std::filesystem::path destination, bool create_desktop_shortcut) {
@@ -485,22 +489,55 @@ public:
     bundle_version_ = std::move(version);
   }
 
-  void ApplyStarted() {
-    Mutate([this](windows::InstallerStatus& status) {
+  void ApplyStarted(DWORD phases) {
+    Mutate([this, phases](windows::InstallerStatus& status) {
+      apply_phases_ = phases;
+      cache_progress_ = 0;
+      execute_progress_ = 0;
+      detailed_progress_reported_ = false;
       status.phase = cancel_requested_ ? windows::InstallerPhase::Canceling : windows::InstallerPhase::Applying;
       status.progress = 0.0F;
+      status.current_package.clear();
       status.failure.reset();
     });
   }
 
-  void Progress(DWORD percentage) {
-    Mutate([percentage](windows::InstallerStatus& status) {
-      status.progress = std::clamp(static_cast<float>(percentage) / 100.0F, 0.0F, 1.0F);
-    });
+  DWORD UpdateCacheProgress(DWORD overall_percentage) {
+    return UpdateDetailedProgress(cache_progress_, overall_percentage);
+  }
+
+  DWORD UpdateExecuteProgress(DWORD overall_percentage) {
+    return UpdateDetailedProgress(execute_progress_, overall_percentage);
+  }
+
+  void FallbackProgress(DWORD overall_percentage) {
+    std::lock_guard lock(mutex_);
+    if (detailed_progress_reported_) {
+      return;
+    }
+    const DWORD clamped = std::min<DWORD>(overall_percentage, 100);
+    const float normalized = static_cast<float>(clamped) / 100.0F;
+    if (status_.progress != normalized) {
+      status_.progress = normalized;
+      SchedulePublishLocked();
+    }
+  }
+
+  [[nodiscard]] std::optional<DWORD> DetailedProgressPercent() const {
+    std::lock_guard lock(mutex_);
+    if (!detailed_progress_reported_) {
+      return std::nullopt;
+    }
+    return CombinedProgressPercentLocked();
   }
 
   void PackageStarted(const wchar_t* package) {
-    Mutate([name = WideToUtf8(package)](windows::InstallerStatus& status) { status.current_package = name; });
+    std::string name = WideToUtf8(package);
+    std::lock_guard lock(mutex_);
+    if (status_.current_package != name) {
+      status_.current_package = std::move(name);
+      SchedulePublishLocked();
+    }
   }
 
   void ApplyComplete(HRESULT result, BOOTSTRAPPER_APPLY_RESTART restart, bool allow_restart_prompt) {
@@ -718,9 +755,49 @@ private:
     NotifyState(status_cell_);
   }
 
+  // Match WixStandardBootstrapperApplication's 30% cache / 70% execute split when both phases run.
+  static constexpr DWORD kCacheProgressWeight = 30;
+  static constexpr DWORD kExecuteProgressWeight = 100 - kCacheProgressWeight;
+
+  DWORD UpdateDetailedProgress(DWORD& phase_progress, DWORD overall_percentage) {
+    std::lock_guard lock(mutex_);
+    detailed_progress_reported_ = true;
+    phase_progress = std::min<DWORD>(overall_percentage, 100);
+    const float normalized = CombinedProgressLocked();
+    if (status_.progress != normalized) {
+      status_.progress = normalized;
+      SchedulePublishLocked();
+    }
+    return CombinedProgressPercentLocked();
+  }
+
+  [[nodiscard]] float CombinedProgressLocked() const {
+    const DWORD cache = std::min<DWORD>(cache_progress_, 100);
+    const DWORD execute = std::min<DWORD>(execute_progress_, 100);
+    if (apply_phases_ >= 2) {
+      return (static_cast<float>(cache) * static_cast<float>(kCacheProgressWeight) +
+              static_cast<float>(execute) * static_cast<float>(kExecuteProgressWeight)) /
+             10000.0F;
+    }
+    return static_cast<float>(std::min<DWORD>(cache + execute, 100)) / 100.0F;
+  }
+
+  [[nodiscard]] DWORD CombinedProgressPercentLocked() const {
+    const DWORD cache = std::min<DWORD>(cache_progress_, 100);
+    const DWORD execute = std::min<DWORD>(execute_progress_, 100);
+    if (apply_phases_ >= 2) {
+      return (cache * kCacheProgressWeight + execute * kExecuteProgressWeight + 50) / 100;
+    }
+    return std::min<DWORD>(cache + execute, 100);
+  }
+
   mutable std::mutex mutex_;
   std::condition_variable prompt_condition_;
   windows::InstallerStatus status_;
+  DWORD apply_phases_ = 0;
+  DWORD cache_progress_ = 0;
+  DWORD execute_progress_ = 0;
+  bool detailed_progress_reported_ = false;
   std::optional<DWORD> restart_exit_code_;
   bool restart_confirmed_ = false;
   // Written once by SetCommand before the engine starts detecting and read-only afterwards, so
@@ -828,13 +905,74 @@ public:
 
   STDMETHODIMP OnApplyBegin(DWORD phases, BOOL* cancel) override {
     auto_close_attempted_ = false;
-    session_->ApplyStarted();
+    session_->ApplyStarted(phases);
     return CBootstrapperApplicationBase::OnApplyBegin(phases, cancel);
   }
 
   STDMETHODIMP OnProgress(DWORD progress, DWORD overall_progress, BOOL* cancel) override {
-    session_->Progress(overall_progress);
+    session_->FallbackProgress(overall_progress);
+    if (session_->RunsEmbedded()) {
+      if (const std::optional<DWORD> combined = session_->DetailedProgressPercent()) {
+        return SendEmbeddedProgressUpdate(*combined, *combined, cancel);
+      }
+    }
     return CBootstrapperApplicationBase::OnProgress(progress, overall_progress, cancel);
+  }
+
+  STDMETHODIMP OnCachePackageBegin(const wchar_t* package, DWORD payloads, DWORD64 size, BOOL vital,
+                                   BOOL* cancel) override {
+    if (package != nullptr && *package != L'\0') {
+      session_->PackageStarted(package);
+    }
+    return CBootstrapperApplicationBase::OnCachePackageBegin(package, payloads, size, vital, cancel);
+  }
+
+  STDMETHODIMP OnCacheAcquireProgress(const wchar_t* package_or_container, const wchar_t* payload, DWORD64 progress,
+                                      DWORD64 total, DWORD overall_percentage, BOOL* cancel) override {
+    const DWORD combined = session_->UpdateCacheProgress(overall_percentage);
+    if (session_->RunsEmbedded()) {
+      return SendEmbeddedProgressUpdate(std::min<DWORD>(overall_percentage, 100), combined, cancel);
+    }
+    return CBootstrapperApplicationBase::OnCacheAcquireProgress(package_or_container, payload, progress, total,
+                                                                overall_percentage, cancel);
+  }
+
+  STDMETHODIMP OnCacheContainerOrPayloadVerifyProgress(const wchar_t* package_or_container, const wchar_t* payload,
+                                                       DWORD64 progress, DWORD64 total, DWORD overall_percentage,
+                                                       BOOL* cancel) override {
+    const DWORD combined = session_->UpdateCacheProgress(overall_percentage);
+    if (session_->RunsEmbedded()) {
+      return SendEmbeddedProgressUpdate(std::min<DWORD>(overall_percentage, 100), combined, cancel);
+    }
+    return CBootstrapperApplicationBase::OnCacheContainerOrPayloadVerifyProgress(
+        package_or_container, payload, progress, total, overall_percentage, cancel);
+  }
+
+  STDMETHODIMP OnCachePayloadExtractProgress(const wchar_t* package_or_container, const wchar_t* payload,
+                                             DWORD64 progress, DWORD64 total, DWORD overall_percentage,
+                                             BOOL* cancel) override {
+    const DWORD combined = session_->UpdateCacheProgress(overall_percentage);
+    if (session_->RunsEmbedded()) {
+      return SendEmbeddedProgressUpdate(std::min<DWORD>(overall_percentage, 100), combined, cancel);
+    }
+    return CBootstrapperApplicationBase::OnCachePayloadExtractProgress(package_or_container, payload, progress, total,
+                                                                       overall_percentage, cancel);
+  }
+
+  STDMETHODIMP OnCacheVerifyProgress(const wchar_t* package_or_container, const wchar_t* payload, DWORD64 progress,
+                                     DWORD64 total, DWORD overall_percentage, BOOTSTRAPPER_CACHE_VERIFY_STEP step,
+                                     BOOL* cancel) override {
+    const DWORD combined = session_->UpdateCacheProgress(overall_percentage);
+    if (session_->RunsEmbedded()) {
+      return SendEmbeddedProgressUpdate(std::min<DWORD>(overall_percentage, 100), combined, cancel);
+    }
+    return CBootstrapperApplicationBase::OnCacheVerifyProgress(package_or_container, payload, progress, total,
+                                                               overall_percentage, step, cancel);
+  }
+
+  STDMETHODIMP OnCacheComplete(HRESULT result) override {
+    session_->UpdateCacheProgress(SUCCEEDED(result) ? 100 : 0);
+    return CBootstrapperApplicationBase::OnCacheComplete(result);
   }
 
   STDMETHODIMP OnExecutePackageBegin(const wchar_t* package, BOOL execute, BOOTSTRAPPER_ACTION_STATE action,
@@ -842,6 +980,23 @@ public:
     session_->PackageStarted(package);
     return CBootstrapperApplicationBase::OnExecutePackageBegin(package, execute, action, ui_level, disable_external_ui,
                                                                cancel);
+  }
+
+  STDMETHODIMP OnExecuteProgress(const wchar_t* package, DWORD progress_percentage, DWORD overall_progress_percentage,
+                                 BOOL* cancel) override {
+    const DWORD combined = session_->UpdateExecuteProgress(overall_progress_percentage);
+    if (session_->RunsEmbedded()) {
+      return SendEmbeddedProgressUpdate(std::min<DWORD>(progress_percentage, 100), combined, cancel);
+    }
+    return CBootstrapperApplicationBase::OnExecuteProgress(package, progress_percentage, overall_progress_percentage,
+                                                           cancel);
+  }
+
+  STDMETHODIMP OnExecuteComplete(HRESULT result) override {
+    if (SUCCEEDED(result)) {
+      session_->UpdateExecuteProgress(100);
+    }
+    return CBootstrapperApplicationBase::OnExecuteComplete(result);
   }
 
   STDMETHODIMP OnError(BOOTSTRAPPER_ERROR_TYPE type, const wchar_t* package, DWORD code, const wchar_t* message,
@@ -1000,6 +1155,22 @@ public:
   }
 
 private:
+  HRESULT SendEmbeddedProgressUpdate(DWORD progress_percentage, DWORD overall_percentage, BOOL* cancel) {
+    int embedded_result = IDNOACTION;
+    HRESULT result = m_pEngine->SendEmbeddedProgress(progress_percentage, overall_percentage, &embedded_result);
+    if (SUCCEEDED(result)) {
+      if (embedded_result == IDERROR) {
+        result = E_FAIL;
+      } else if (embedded_result == IDCANCEL && cancel != nullptr) {
+        *cancel = TRUE;
+      }
+    }
+    if (cancel != nullptr) {
+      *cancel |= CheckCanceled();
+    }
+    return result;
+  }
+
   static DWORD WINAPI RunHeadless(void* context) {
     auto& application = *static_cast<HuxerUIBootstrapperApplication*>(context);
     const std::shared_ptr<WindowsInstallerSession> session = application.session_;
@@ -1113,9 +1284,14 @@ void WindowsInstallerSession::Start(windows::InstallerAction action, windows::In
     }
     application = application_;
     window = window_;
+    apply_phases_ = 0;
+    cache_progress_ = 0;
+    execute_progress_ = 0;
+    detailed_progress_reported_ = false;
     status_.phase = windows::InstallerPhase::Planning;
     status_.action = action;
     status_.progress = 0.0F;
+    status_.current_package.clear();
     status_.failure.reset();
     cancel_requested_ = false;
   }

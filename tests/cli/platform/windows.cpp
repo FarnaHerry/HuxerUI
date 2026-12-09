@@ -40,6 +40,8 @@ TEST_CASE("HuxerUICliCreatesWindowsPlatformShell") {
   REQUIRE(installer_app.find("WindowChromeMode::Custom") != std::string::npos);
   REQUIRE(installer_app.find("WindowTitleBar") != std::string::npos);
   REQUIRE(installer_app.find("WindowDragRegion") != std::string::npos);
+  REQUIRE(installer_app.find("ProgressBar()") != std::string::npos);
+  REQUIRE(installer_app.find("ProgressBar(status.progress)") != std::string::npos);
   const std::string default_installer_strings = Read(installer_strings / "default.properties");
   REQUIRE(default_installer_strings.find("ready_to_install = Ready to install") != std::string::npos);
   REQUIRE(default_installer_strings.find("application_setup = APPLICATION SETUP") != std::string::npos);
