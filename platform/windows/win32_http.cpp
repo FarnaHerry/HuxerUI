@@ -59,12 +59,12 @@ class Win32HttpSession final {
 public:
   Win32HttpSession()
 #if defined(HUXERUI_WINDOWS_7_COMPAT)
-      : Win32HttpSession(WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME) {}
+      : Win32HttpSession(WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr) {}
 #else
-      : Win32HttpSession(WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME) {}
+      : Win32HttpSession(WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr) {}
 #endif
 
-  Win32HttpSession(DWORD access_type, const wchar_t* proxy_name) {
+  explicit Win32HttpSession(DWORD access_type, const wchar_t* proxy_name = nullptr) {
     handle_ = WinHttpOpen(L"HuxerUI/1.0", access_type, proxy_name, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC);
     if (handle_ == nullptr) {
       error_ = GetLastError();
@@ -186,7 +186,7 @@ public:
   void Start() noexcept {
     try {
       if (request_.proxy_mode == HttpProxyMode::Direct) {
-        session_ = std::make_shared<Win32HttpSession>(WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME);
+        session_ = std::make_shared<Win32HttpSession>(DWORD{WINHTTP_ACCESS_TYPE_NO_PROXY});
       } else if (request_.proxy_mode == HttpProxyMode::Custom) {
         const std::optional<ParsedHttpProxy> parsed = ParseHttpProxyUrl(request_.proxy_url);
         if (!parsed.has_value()) {
@@ -211,7 +211,7 @@ public:
           });
           return;
         }
-        session_ = std::make_shared<Win32HttpSession>(WINHTTP_ACCESS_TYPE_NAMED_PROXY, proxy_wide->c_str());
+        session_ = std::make_shared<Win32HttpSession>(DWORD{WINHTTP_ACCESS_TYPE_NAMED_PROXY}, proxy_wide->c_str());
       }
 
       if (session_->Handle() == nullptr) {
