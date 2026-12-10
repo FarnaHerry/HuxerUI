@@ -33,6 +33,25 @@ enum class HttpMethod {
   Options, ///< Requests the communication options for the target resource.
 };
 
+/// Proxy routing mode for one HTTP request.
+enum class HttpProxyMode {
+  System, ///< Uses the platform's default system or environment proxy settings.
+  Direct, ///< Bypasses system and environment proxy settings and connects directly.
+  Custom, ///< Routes the request through HttpRequest::proxy_url.
+};
+
+/// Redirect handling policy for one HTTP request.
+enum class HttpRedirectPolicy {
+  /// Automatically follows redirects while stripping sensitive credential headers on cross-origin hops and refusing
+  /// cross-origin redirects that would forward a non-empty request body.
+  Follow,
+  /// Automatically follows only same-origin redirects (matching scheme, host, and effective port) and fails
+  /// cross-origin redirects with HttpErrorCode::Transport.
+  FollowSameOriginOnly,
+  /// Does not follow redirects; 3xx responses are returned directly to the caller with their headers.
+  Manual,
+};
+
 /// One HTTP header field. Names compare case-sensitively as stored even though HTTP field-name matching is
 /// case-insensitive.
 struct HttpHeader {
@@ -49,12 +68,14 @@ struct HttpHeader {
 /// A complete, owned HTTP request declaration.
 ///
 /// HttpClient validates the declaration synchronously before returning a Task. The URL must be absolute and use HTTP
-/// or HTTPS, GET and HEAD requests must not contain a body, and a specified timeout must be positive.
+/// or HTTPS, effective GET and HEAD requests must not contain a body, custom methods must be valid RFC 9110 HTTP
+/// tokens, custom proxy URLs must be valid http://, socks://, or socks5:// host:port URLs, and a specified timeout
+/// must be positive.
 struct HttpRequest {
   /// The absolute HTTP or HTTPS URL. Redirects may cause HttpResponse::url to differ from this value.
   std::string url;
 
-  /// The request method. GET is used by default.
+  /// The request method. GET is used by default. Overridden when custom_method is set.
   HttpMethod method = HttpMethod::Get;
 
   /// Request headers in declaration order. Repeated field names are preserved.
@@ -70,6 +91,20 @@ struct HttpRequest {
   /// Optional immutable body shared by several operations (for example a challenged request replay).
   /// When set, body must be empty. The operation retains this owner until transport completion/cancellation.
   std::shared_ptr<const Bytes> shared_body{};
+
+  /// Optional custom HTTP method token (for example "PROPFIND" or "MKCOL"). When set, overrides method.
+  /// Must be a non-empty RFC 9110 HTTP token without whitespace or control characters.
+  std::optional<std::string> custom_method{};
+
+  /// Proxy routing mode for this request. Defaults to System.
+  HttpProxyMode proxy_mode = HttpProxyMode::System;
+
+  /// Explicit proxy URL used only when proxy_mode is HttpProxyMode::Custom (for example "http://127.0.0.1:8080" or
+  /// "socks5://127.0.0.1:1080"). Must be empty when proxy_mode is System or Direct.
+  std::string proxy_url{};
+
+  /// Redirect handling policy for this request. Defaults to Follow.
+  HttpRedirectPolicy redirect_policy = HttpRedirectPolicy::Follow;
 
   [[nodiscard]] const Bytes& BodyBytes() const noexcept {
     return shared_body ? *shared_body : body;
