@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -28,6 +29,103 @@ namespace {
 
 constexpr gsize read_buffer_size = 64U * 1024U;
 constexpr int max_redirects = 20;
+
+struct LinuxUploadState {
+  HttpUploadRead read;
+  std::mutex mutex;
+  std::optional<IoResult<Bytes>> chunk;
+  std::size_t offset = 0;
+  GCancellable* ready = nullptr;
+
+  ~LinuxUploadState() { g_clear_object(&ready); }
+};
+
+struct LinuxUploadStream {
+  GInputStream parent;
+  std::shared_ptr<LinuxUploadState>* state;
+};
+
+using LinuxUploadStreamClass = GInputStreamClass;
+
+void LinuxUploadPollableInit(GPollableInputStreamInterface* interface);
+G_DEFINE_TYPE_WITH_CODE(LinuxUploadStream, linux_upload_stream, G_TYPE_INPUT_STREAM,
+                        G_IMPLEMENT_INTERFACE(G_TYPE_POLLABLE_INPUT_STREAM, LinuxUploadPollableInit))
+
+gssize CopyUploadChunk(const IoResult<Bytes>& chunk, std::size_t& offset, void* buffer, gsize count, GError** error) {
+  if (!chunk.Succeeded()) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, chunk.Error().message.c_str());
+    return -1;
+  }
+  const auto copied = std::min(count, chunk->size() - offset);
+  if (copied != 0) {
+    std::memcpy(buffer, chunk->data() + offset, copied);
+    offset += copied;
+  }
+  return static_cast<gssize>(copied);
+}
+
+gssize ReadUploadNonblocking(GPollableInputStream* stream, void* buffer, gsize count, GError** error) {
+  const auto state = *reinterpret_cast<LinuxUploadStream*>(stream)->state;
+  GCancellable* wake = nullptr;
+  {
+    std::scoped_lock lock(state->mutex);
+    if (state->chunk) {
+      const auto copied = CopyUploadChunk(*state->chunk, state->offset, buffer, count, error);
+      if (copied > 0 && state->offset == state->chunk->Value().size()) {
+        state->chunk.reset();
+        state->offset = 0;
+        g_clear_object(&state->ready);
+      }
+      return copied;
+    }
+    if (!state->ready) {
+      state->ready = g_cancellable_new();
+      wake = state->ready;
+    }
+  }
+  if (wake) {
+    // The network context can keep servicing other requests while the application provides the next chunk.
+    state->read(std::min(count, read_buffer_size), [state, wake](IoResult<Bytes> chunk) {
+      std::scoped_lock lock(state->mutex);
+      state->chunk.emplace(std::move(chunk));
+      g_cancellable_cancel(wake);
+    });
+  }
+  g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_WOULD_BLOCK, "HuxerUI HTTP upload is waiting for input");
+  return -1;
+}
+
+void LinuxUploadPollableInit(GPollableInputStreamInterface* interface) {
+  interface->is_readable = [](GPollableInputStream* stream) -> gboolean {
+    const auto& state = *reinterpret_cast<LinuxUploadStream*>(stream)->state;
+    std::scoped_lock lock(state->mutex);
+    return state->chunk.has_value() || !state->ready;
+  };
+  interface->create_source = [](GPollableInputStream* stream, GCancellable* cancellable) {
+    const auto& state = *reinterpret_cast<LinuxUploadStream*>(stream)->state;
+    std::scoped_lock lock(state->mutex);
+    GSource* wake = state->ready ? g_cancellable_source_new(state->ready) : g_idle_source_new();
+    GSource* source = g_pollable_source_new_full(stream, wake, cancellable);
+    g_source_unref(wake);
+    return source;
+  };
+  interface->read_nonblocking = ReadUploadNonblocking;
+}
+
+void linux_upload_stream_init(LinuxUploadStream*) {}
+
+void linux_upload_stream_class_init(LinuxUploadStreamClass* type) {
+  G_OBJECT_CLASS(type)->finalize = [](GObject* object) {
+    delete reinterpret_cast<LinuxUploadStream*>(object)->state;
+    G_OBJECT_CLASS(linux_upload_stream_parent_class)->finalize(object);
+  };
+  type->read_fn = [](GInputStream* stream, void* buffer, gsize count, GCancellable*, GError** error) {
+    const auto& state = *reinterpret_cast<LinuxUploadStream*>(stream)->state;
+    std::size_t offset = 0;
+    return CopyUploadChunk(ReadHttpUploadBlocking(state->read, std::min(count, read_buffer_size)),
+                           offset, buffer, count, error);
+  };
+}
 
 std::string ErrorMessage(const GError* error) {
   if (error == nullptr || error->message == nullptr || error->message[0] == '\0') {
@@ -216,30 +314,18 @@ public:
   void Start(SoupSession* session) noexcept {
     try {
       active_session_ = session;
-      if (request_.proxy_mode == HttpProxyMode::Direct) {
+      if (request_.proxy.mode == HttpProxyMode::Direct) {
         owned_session_ = soup_session_new();
         soup_session_set_timeout(owned_session_, 0);
         GProxyResolver* resolver = g_simple_proxy_resolver_new("direct://", nullptr);
         soup_session_set_proxy_resolver(owned_session_, resolver);
         g_object_unref(resolver);
         active_session_ = owned_session_;
-      } else if (request_.proxy_mode == HttpProxyMode::Custom) {
-        const std::optional<ParsedHttpProxy> parsed = ParseHttpProxyUrl(request_.proxy_url);
+      } else if (request_.proxy.mode == HttpProxyMode::Custom) {
+        const std::optional<ParsedHttpProxy> parsed = ParseHttpProxyUrl(request_.proxy.url);
         if (!parsed.has_value()) {
           FinishWithoutNative(HttpError{HttpErrorCode::Transport, "HuxerUI Linux HTTP proxy URL is invalid"});
           return;
-        }
-        if (parsed->scheme != HttpProxyScheme::Http) {
-          const char* protocol = parsed->scheme == HttpProxyScheme::Socks5 ? "socks5" : "socks";
-          GProxy* proxy = g_proxy_get_default_for_protocol(protocol);
-          if (proxy == nullptr) {
-            FinishWithoutNative(HttpError{
-                HttpErrorCode::Unsupported,
-                "HuxerUI Linux HTTP proxy scheme is not supported by the installed GLib/GIO networking backend",
-            });
-            return;
-          }
-          g_object_unref(proxy);
         }
         owned_session_ = soup_session_new();
         soup_session_set_timeout(owned_session_, 0);
@@ -253,7 +339,16 @@ public:
       current_url_ = request_.url;
       current_method_ = ResolveHttpMethod(request_);
       current_headers_ = request_.headers;
-      has_body_ = !request_.BodyBytes().empty();
+      const auto* source = HttpBodyAccess::Stream(request_.body);
+      has_body_ = !HttpBodyAccess::BufferedBytes(request_.body).empty() || source;
+      manage_redirects_ = request_.redirect_policy != HttpRedirectPolicy::Follow || source ||
+                          std::ranges::any_of(current_headers_, [](const HttpHeader& header) {
+                            return IsSensitiveRedirectHeader(header.name);
+                          });
+      if (source && source->content_length.value_or(0) > static_cast<std::uint64_t>(std::numeric_limits<gssize>::max())) {
+        FinishWithoutNative({HttpErrorCode::Unsupported, "HuxerUI Linux HTTP upload length is out of range"});
+        return;
+      }
       redirect_count_ = 0;
 
       if (request_.timeout.has_value()) {
@@ -331,19 +426,52 @@ private:
       FinishWithoutNative(HttpError{HttpErrorCode::Transport, "HuxerUI Linux HTTP URL could not be parsed"});
       return;
     }
-    soup_message_add_flags(message_, SOUP_MESSAGE_NO_REDIRECT);
+    if (manage_redirects_) {
+      soup_message_add_flags(message_, SOUP_MESSAGE_NO_REDIRECT);
+    }
 
     SoupMessageHeaders* request_headers = soup_message_get_request_headers(message_);
     for (const HttpHeader& header : current_headers_) {
       soup_message_headers_append(request_headers, header.name.c_str(), header.value.c_str());
     }
-    if (has_body_) {
-      GBytes* body = g_bytes_new_static(request_.BodyBytes().data(), request_.BodyBytes().size());
-      soup_message_set_request_body_from_bytes(message_, nullptr, body);
-      g_bytes_unref(body);
+    const auto* source = HttpBodyAccess::Stream(request_.body);
+    const auto buffered = HttpBodyAccess::BufferedBytes(request_.body);
+    if (has_body_ && source) {
+      auto state = std::make_shared<LinuxUploadState>();
+      {
+        std::scoped_lock lock(mutex_);
+        state->read = callbacks_.read_upload;
+      }
+      if (!state->read) {
+        FinishWithoutNative({HttpErrorCode::Transport, "HuxerUI Linux HTTP upload source is unavailable"});
+        return;
+      }
+      auto* stream = reinterpret_cast<LinuxUploadStream*>(g_object_new(linux_upload_stream_get_type(), nullptr));
+      stream->state = new std::shared_ptr<LinuxUploadState>(std::move(state));
+      const auto length = source->content_length;
+      // A zero-length native body can skip the reader. Drive it to EOF to verify the declared length.
+      const auto wire_length = length.value_or(0) != 0 ? static_cast<gssize>(*length) : -1;
+      soup_message_set_request_body(message_, nullptr, G_INPUT_STREAM(stream), wire_length);
+      g_object_unref(stream);
+      g_signal_connect(message_, "wrote-body-data", G_CALLBACK(+[](SoupMessage*, guint size, gpointer data) {
+        static_cast<LinuxHttpRequest*>(data)->PublishUpload(size);
+      }), this);
+      g_signal_connect(message_, "restarted", G_CALLBACK(+[](SoupMessage*, gpointer data) {
+        // A restarted libsoup message would need a fresh body stream.
+        g_cancellable_cancel(static_cast<LinuxHttpRequest*>(data)->cancellable_);
+      }), this);
+    } else if (has_body_) {
+      SetBufferedRequestBody(message_);
+      g_signal_connect(message_, "restarted", G_CALLBACK(+[](SoupMessage* message, gpointer data) {
+        auto* request = static_cast<LinuxHttpRequest*>(data);
+        // libsoup clears the body on restart. Restore it when the method is preserved.
+        if (g_strcmp0(soup_message_get_method(message), request->current_method_.c_str()) == 0) {
+          request->SetBufferedRequestBody(message);
+        }
+      }), this);
     }
 
-    if (has_body_ && !upload_reported_) {
+    if (has_body_ && !source && !upload_reported_) {
       upload_reported_ = true;
       std::function<void(std::uint64_t)> upload_progress;
       {
@@ -353,7 +481,7 @@ private:
         }
       }
       if (upload_progress) {
-        upload_progress(static_cast<std::uint64_t>(request_.BodyBytes().size()));
+        upload_progress(static_cast<std::uint64_t>(buffered.size()));
       }
     }
 
@@ -372,6 +500,13 @@ private:
         },
         callback_request
     );
+  }
+
+  void SetBufferedRequestBody(SoupMessage* message) noexcept {
+    const auto bytes = HttpBodyAccess::BufferedBytes(request_.body);
+    GBytes* body = g_bytes_new_static(bytes.data(), bytes.size());
+    soup_message_set_request_body_from_bytes(message, nullptr, body);
+    g_bytes_unref(body);
   }
 
   void HandleRedirect(GInputStream* stream, int status_code, const char* location) noexcept {
@@ -424,10 +559,10 @@ private:
     }
 
     const bool keep_body = RedirectPreservesBody(status_code, current_method_) && has_body_;
-    if (cross_origin && keep_body) {
+    if (HttpBodyAccess::Stream(request_.body) && keep_body) {
       FinishTerminal(HttpError{
           HttpErrorCode::Transport,
-          "HuxerUI HTTP refuses to forward a request body across origins during redirect",
+          "HuxerUI HTTP redirect requires replaying the upload",
       });
       return;
     }
@@ -452,6 +587,18 @@ private:
       });
     } catch (...) {
       FinishWithoutNative(HttpError{HttpErrorCode::Transport, "HuxerUI Linux HTTP redirect failed"});
+    }
+  }
+
+  void PublishUpload(guint size) {
+    std::function<void(std::uint64_t)> callback;
+    {
+      std::scoped_lock lock(mutex_);
+      callback = callbacks_.upload_progress;
+    }
+    uploaded_ += size;
+    if (callback) {
+      callback(uploaded_);
     }
   }
 
@@ -502,7 +649,8 @@ private:
     }
 
     const int status_code = static_cast<int>(soup_message_get_status(message_));
-    if (request_.redirect_policy != HttpRedirectPolicy::Manual && IsRedirectStatusCode(status_code)) {
+    if (manage_redirects_ && request_.redirect_policy != HttpRedirectPolicy::Manual &&
+        IsRedirectStatusCode(status_code)) {
       const char* location =
           soup_message_headers_get_one(soup_message_get_response_headers(message_), "Location");
       if (location != nullptr && location[0] != '\0') {
@@ -705,7 +853,9 @@ private:
   std::string current_method_;
   std::vector<HttpHeader> current_headers_;
   int redirect_count_ = 0;
+  std::uint64_t uploaded_ = 0;
   bool has_body_ = false;
+  bool manage_redirects_ = false;
   bool upload_reported_ = false;
   bool native_pending_ = false;
   bool removed_ = false;
@@ -746,8 +896,7 @@ public:
     worker_->Stop();
   }
 
-  std::shared_ptr<HttpTransportOperation>
-  Start(HttpRequest request, bool, HttpTransportCallbacks callbacks) override {
+  std::shared_ptr<HttpTransportOperation> Start(HttpRequest request, HttpTransportCallbacks callbacks) override {
     auto operation = std::make_shared<LinuxHttpRequest>(worker_, std::move(request), std::move(callbacks));
     LinuxHttpWorker* worker = worker_.get();
     worker->Post([worker, operation] { worker->Queue(operation); });

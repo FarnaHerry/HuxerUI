@@ -2,34 +2,15 @@
 
 extern "C" {
 
-JNIEXPORT void JNICALL Java_org_huxerui_HuxerUIHttpRequest_nativeUpload(
-    JNIEnv* env, jclass, jlong handle, jlong transferred_bytes
-) {
-  jclass test = env->FindClass("org/huxerui/HuxerUIHttpRequestTest");
-  if (test == nullptr) return;
-  jmethodID callback = env->GetStaticMethodID(test, "onUpload", "(JJ)V");
-  if (callback != nullptr) env->CallStaticVoidMethod(test, callback, handle, transferred_bytes);
-  env->DeleteLocalRef(test);
-}
+JNIEXPORT void JNICALL Java_org_huxerui_HuxerUIHttpRequest_nativeUpload(JNIEnv*, jclass, jlong, jlong) {}
 
 JNIEXPORT void JNICALL Java_org_huxerui_HuxerUIHttpRequest_nativeResponse(
-    JNIEnv* env,
-    jclass,
-    jlong handle,
-    jstring url,
-    jint status_code,
-    jobjectArray header_names,
-    jobjectArray header_values,
-    jlong body_size
+    JNIEnv* env, jclass, jlong handle, jstring, jint, jobjectArray, jobjectArray, jlong
 ) {
   jclass test = env->FindClass("org/huxerui/HuxerUIHttpRequestTest");
   if (test == nullptr) return;
-  jmethodID callback = env->GetStaticMethodID(
-      test, "onResponse", "(JLjava/lang/String;I[Ljava/lang/String;[Ljava/lang/String;J)V"
-  );
-  if (callback != nullptr) {
-    env->CallStaticVoidMethod(test, callback, handle, url, status_code, header_names, header_values, body_size);
-  }
+  jmethodID callback = env->GetStaticMethodID(test, "onResponse", "(J)V");
+  if (callback != nullptr) env->CallStaticVoidMethod(test, callback, handle);
   env->DeleteLocalRef(test);
 }
 
@@ -44,12 +25,12 @@ JNIEXPORT void JNICALL Java_org_huxerui_HuxerUIHttpRequest_nativeBody(
 }
 
 JNIEXPORT void JNICALL Java_org_huxerui_HuxerUIHttpRequest_nativeTerminal(
-    JNIEnv* env, jclass, jlong handle, jint result, jstring message
+    JNIEnv* env, jclass, jlong handle, jint result, jstring
 ) {
   jclass test = env->FindClass("org/huxerui/HuxerUIHttpRequestTest");
   if (test == nullptr) return;
-  jmethodID callback = env->GetStaticMethodID(test, "onTerminal", "(JILjava/lang/String;)V");
-  if (callback != nullptr) env->CallStaticVoidMethod(test, callback, handle, result, message);
+  jmethodID callback = env->GetStaticMethodID(test, "onTerminal", "(JI)V");
+  if (callback != nullptr) env->CallStaticVoidMethod(test, callback, handle, result);
   env->DeleteLocalRef(test);
 }
 

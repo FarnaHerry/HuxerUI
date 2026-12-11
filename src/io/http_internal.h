@@ -1,9 +1,11 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -18,8 +20,7 @@ void DisconnectHttpOperations(ApplicationRuntimeState& application) noexcept;
 
 enum class HttpProxyScheme {
   Http,
-  Socks,
-  Socks5,
+  Unsupported,
 };
 
 struct ParsedHttpProxy {
@@ -28,8 +29,8 @@ struct ParsedHttpProxy {
   bool ipv6 = false;
   std::uint16_t port = 0;
 
-  [[nodiscard]] std::string Authority() const;
-  [[nodiscard]] std::string CanonicalUri() const;
+  std::string Authority() const;
+  std::string CanonicalUri() const;
 };
 
 struct HttpOrigin {
@@ -40,16 +41,15 @@ struct HttpOrigin {
   bool operator==(const HttpOrigin&) const = default;
 };
 
-[[nodiscard]] std::string ResolveHttpMethod(const HttpRequest& request);
-[[nodiscard]] bool IsHttpMethodHead(const HttpRequest& request) noexcept;
-[[nodiscard]] std::optional<ParsedHttpProxy> ParseHttpProxyUrl(std::string_view proxy_url);
-[[nodiscard]] std::optional<HttpOrigin> ParseHttpOrigin(std::string_view url);
-[[nodiscard]] bool SameHttpOrigin(std::string_view first_url, std::string_view second_url);
-[[nodiscard]] bool IsSensitiveRedirectHeader(std::string_view name) noexcept;
-[[nodiscard]] bool IsRedirectBodyHeader(std::string_view name) noexcept;
-[[nodiscard]] bool IsRedirectStatusCode(int status_code) noexcept;
-[[nodiscard]] bool RedirectPreservesBody(int status_code, std::string_view method) noexcept;
-[[nodiscard]] std::string RedirectMethod(int status_code, std::string_view method);
+std::string ResolveHttpMethod(const HttpRequest& request);
+std::optional<ParsedHttpProxy> ParseHttpProxyUrl(std::string_view proxy_url);
+std::optional<HttpOrigin> ParseHttpOrigin(std::string_view url);
+bool SameHttpOrigin(std::string_view first_url, std::string_view second_url);
+bool IsSensitiveRedirectHeader(std::string_view name) noexcept;
+bool IsRedirectBodyHeader(std::string_view name) noexcept;
+bool IsRedirectStatusCode(int status_code) noexcept;
+bool RedirectPreservesBody(int status_code, std::string_view method) noexcept;
+std::string RedirectMethod(int status_code, std::string_view method);
 
 struct HttpTransportResponse {
   std::string url;
@@ -57,6 +57,31 @@ struct HttpTransportResponse {
   std::vector<HttpHeader> headers;
   std::optional<std::uint64_t> body_size;
 };
+
+struct HttpBodyAccess {
+  static std::span<std::byte> BufferedBytes(HttpBody& body) noexcept {
+    auto* bytes = std::get_if<Bytes>(&body.value_);
+    return bytes ? std::span(*bytes) : std::span<std::byte>{};
+  }
+
+  static std::span<const std::byte> BufferedBytes(const HttpBody& body) noexcept {
+    const auto* bytes = std::get_if<Bytes>(&body.value_);
+    return bytes ? std::span(*bytes) : std::span<const std::byte>{};
+  }
+
+  static auto* Stream(HttpBody& body) noexcept {
+    return std::get_if<HttpBody::Stream>(&body.value_);
+  }
+
+  static const auto* Stream(const HttpBody& body) noexcept {
+    return std::get_if<HttpBody::Stream>(&body.value_);
+  }
+};
+
+using HttpUploadRead = std::function<void(std::size_t, std::function<void(IoResult<Bytes>)>)>;
+
+// Used only by transports that already read request bodies on a background thread.
+IoResult<Bytes> ReadHttpUploadBlocking(const HttpUploadRead& read, std::size_t maximum_bytes);
 
 struct HttpTransportCallbacks {
   std::function<void(std::uint64_t)> upload_progress;
@@ -66,6 +91,8 @@ struct HttpTransportCallbacks {
   std::function<void(Bytes)> body;
   std::function<void()> complete;
   std::function<void(HttpError)> error;
+  // One pending read at a time. An empty success ends the body.
+  HttpUploadRead read_upload{};
 };
 
 class HttpTransportOperation {
@@ -83,8 +110,7 @@ class HttpTransport {
 public:
   virtual ~HttpTransport() = default;
 
-  virtual std::shared_ptr<HttpTransportOperation>
-  Start(HttpRequest request, bool require_incremental_response, HttpTransportCallbacks callbacks) = 0;
+  virtual std::shared_ptr<HttpTransportOperation> Start(HttpRequest request, HttpTransportCallbacks callbacks) = 0;
 };
 
 } // namespace huxerui::detail

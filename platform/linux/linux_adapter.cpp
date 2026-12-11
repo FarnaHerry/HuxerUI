@@ -8,12 +8,15 @@
 #include <pango/pangocairo.h>
 #ifdef GDK_WINDOWING_X11
 #include <gdk/x11/gdkx.h>
-#ifdef None
-#undef None
-#endif
 #if defined(HUXERUI_LINUX_X11)
 #include <X11/Xatom.h>
 #include <X11/Xutil.h>
+#endif
+#ifdef None
+#undef None
+#endif
+#ifdef Success
+#undef Success
 #endif
 #endif
 
@@ -60,6 +63,7 @@
 #include "linux_ui_dispatcher.h"
 #include "application/platform_frame_internal.h"
 #include "application/window_internal.h"
+#include "graphics/bitmap_internal.h"
 #include "resources/resource_internal.h"
 #include "runtime/gesture_internal.h"
 #include "runtime/mounted_node_internal.h"
@@ -1923,6 +1927,7 @@ private:
         // Keep the previous frame's text scale until its snapshot has finished, then rebuild all text geometry
         // together.
         RefreshTextDpi();
+        const auto previous_revision = committed_frame_ ? committed_frame_->revision : 0;
         const FrameCommit& commit = BuildFrameOrErrorPage();
         if (drawing_area_ == nullptr || !running_ || !GTK_IS_WIDGET(drawing_area_)) {
           return;
@@ -1943,6 +1948,8 @@ private:
           } else {
             host_draw_pending_ = true;
           }
+        } else if (previous_revision && capture_revision_ == previous_revision) {
+          capture_revision_ = committed_frame_->revision;
         }
         if (commit.next_frame_deadline.has_value()) {
           RequestFrameAt(*commit.next_frame_deadline);
@@ -1972,7 +1979,9 @@ private:
     frame_coordinator_.BeginPaint();
     try {
       SnapshotCanvas(snapshot);
+      capture_revision_ = committed_frame_->revision;
     } catch (...) {
+      capture_revision_ = 0;
       runtime_->ReportFailure(std::current_exception());
     }
     if (const std::optional<double> deadline = frame_coordinator_.EndPaint(drawing_area_ != nullptr && running_)) {
@@ -2019,6 +2028,46 @@ private:
       const GdkRGBA color{linux::MarkerColor.red, linux::MarkerColor.green, linux::MarkerColor.blue, 1.0F};
       gtk_snapshot_append_color(snapshot, &color, &bounds);
     }
+  }
+
+  Result<Bitmap, SnapshotError> CaptureClientFrame(const RenderFrame& frame, Size viewport, float scale) override {
+    using Capture = Result<Bitmap, SnapshotError>;
+    if (frame.revision != capture_revision_ || !frame_coordinator_.CanReadPaintedFrame() ||
+        !gtk_widget_get_mapped(drawing_area_)) {
+      return Capture::Failure(SnapshotError::Unavailable);
+    }
+    const Size widget_size{static_cast<float>(gtk_widget_get_width(drawing_area_)),
+                           static_cast<float>(gtk_widget_get_height(drawing_area_))};
+    if (widget_size != viewport || static_cast<float>(gtk_widget_get_scale_factor(drawing_area_)) != scale) {
+      return Capture::Failure(SnapshotError::Unavailable);
+    }
+    if (RenderSceneHasPlatformViews(frame.scene.root)) return Capture::Failure(SnapshotError::UnsupportedContent);
+    auto* native = gtk_widget_get_native(drawing_area_);
+    auto* renderer = native ? gtk_native_get_renderer(native) : nullptr;
+    if (!renderer) return Capture::Failure(SnapshotError::Unavailable);
+    const std::unique_ptr<GdkPaintable, decltype(&g_object_unref)> paintable(
+        gtk_widget_paintable_new(drawing_area_), g_object_unref);
+    const std::unique_ptr<GdkPaintable, decltype(&g_object_unref)> image(
+        gdk_paintable_get_current_image(paintable.get()), g_object_unref);
+    GtkSnapshot* snapshot = gtk_snapshot_new();
+    gtk_snapshot_scale(snapshot, scale, scale);
+    gdk_paintable_snapshot(image.get(), snapshot, viewport.width, viewport.height);
+    const std::unique_ptr<GskRenderNode, decltype(&gsk_render_node_unref)> node(
+        gtk_snapshot_free_to_node(snapshot), gsk_render_node_unref);
+    if (!node) return Capture::Failure(SnapshotError::Unavailable);
+    const graphene_rect_t pixels = GRAPHENE_RECT_INIT(0, 0, viewport.width * scale, viewport.height * scale);
+    const std::unique_ptr<GdkTexture, decltype(&g_object_unref)> texture(
+        gsk_renderer_render_texture(renderer, node.get(), &pixels), g_object_unref);
+    if (!texture) return Capture::Failure(SnapshotError::BackendFailure);
+    const auto pixel_width = static_cast<std::uint32_t>(gdk_texture_get_width(texture.get()));
+    const auto pixel_height = static_cast<std::uint32_t>(gdk_texture_get_height(texture.get()));
+    Bytes bytes(BitmapByteSize(pixel_width, pixel_height));
+    const std::unique_ptr<GdkTextureDownloader, decltype(&gdk_texture_downloader_free)> download(
+        gdk_texture_downloader_new(texture.get()), gdk_texture_downloader_free);
+    gdk_texture_downloader_set_format(download.get(), GDK_MEMORY_R8G8B8A8);
+    gdk_texture_downloader_download_into(download.get(), reinterpret_cast<guchar*>(bytes.data()),
+                                         static_cast<std::size_t>(pixel_width) * 4);
+    return Capture::Success(Bitmap::FromRgba8(pixel_width, pixel_height, std::move(bytes), scale));
   }
 
   void UpdateRuntimeViewport(Size viewport) {
@@ -2472,6 +2521,7 @@ private:
     auto& self = *static_cast<LinuxUiWindow*>(data);
     ExecutionGuard guard(InternalAccess::WindowExecution(self));
     if (self.IsInitialized()) {
+      self.capture_revision_ = 0;
       self.host_draw_pending_ = true;
       self.UiWindow::UpdateResourceConfiguration(self.Configuration());
       self.UpdateRuntimeViewport();
@@ -2837,6 +2887,7 @@ private:
   std::unique_ptr<LinuxFileDrop> file_drop_;
   FrameCoordinator frame_coordinator_;
   const RenderFrame* committed_frame_ = nullptr;
+  std::uint64_t capture_revision_ = 0;
   bool host_draw_pending_ = true;
   guint frame_source_ = 0;
   bool running_ = false;

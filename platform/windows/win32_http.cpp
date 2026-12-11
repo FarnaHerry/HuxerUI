@@ -5,9 +5,11 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -166,10 +168,8 @@ private:
 
 class Win32HttpRequest final : public HttpTransportOperation, public std::enable_shared_from_this<Win32HttpRequest> {
 public:
-  Win32HttpRequest(std::shared_ptr<Win32HttpSession> session, HttpRequest request, bool require_incremental_response,
-                   HttpTransportCallbacks callbacks)
-      : session_(std::move(session)), request_(std::move(request)),
-        require_incremental_response_(require_incremental_response), callbacks_(std::move(callbacks)) {}
+  Win32HttpRequest(std::shared_ptr<Win32HttpSession> session, HttpRequest request, HttpTransportCallbacks callbacks)
+      : session_(std::move(session)), request_(std::move(request)), callbacks_(std::move(callbacks)) {}
 
   ~Win32HttpRequest() {
     if (request_handle_ != nullptr) {
@@ -185,21 +185,14 @@ public:
 
   void Start() noexcept {
     try {
-      if (request_.proxy_mode == HttpProxyMode::Direct) {
+      if (request_.proxy.mode == HttpProxyMode::Direct) {
         session_ = std::make_shared<Win32HttpSession>(DWORD{WINHTTP_ACCESS_TYPE_NO_PROXY});
-      } else if (request_.proxy_mode == HttpProxyMode::Custom) {
-        const std::optional<ParsedHttpProxy> parsed = ParseHttpProxyUrl(request_.proxy_url);
+      } else if (request_.proxy.mode == HttpProxyMode::Custom) {
+        const std::optional<ParsedHttpProxy> parsed = ParseHttpProxyUrl(request_.proxy.url);
         if (!parsed.has_value()) {
           FinishUnattached(HttpError{
               HttpErrorCode::Transport,
               "HuxerUI Windows HTTP proxy URL is invalid",
-          });
-          return;
-        }
-        if (parsed->scheme != HttpProxyScheme::Http) {
-          FinishUnattached(HttpError{
-              HttpErrorCode::Unsupported,
-              "HuxerUI Windows HTTP does not support SOCKS proxies through WinHTTP",
           });
           return;
         }
@@ -221,7 +214,8 @@ public:
         });
         return;
       }
-      if (request_.BodyBytes().size() > static_cast<std::size_t>(std::numeric_limits<DWORD>::max())) {
+      const auto body = HttpBodyAccess::BufferedBytes(request_.body);
+      if (body.size() > static_cast<std::size_t>(std::numeric_limits<DWORD>::max())) {
         FinishUnattached(HttpError{
             HttpErrorCode::Transport,
             "HuxerUI Windows HTTP request body exceeds the WinHTTP size range",
@@ -231,7 +225,11 @@ public:
 
       current_url_ = request_.url;
       current_method_ = ResolveHttpMethod(request_);
-      has_body_ = !request_.BodyBytes().empty();
+      const auto* stream = HttpBodyAccess::Stream(request_.body);
+      has_body_ = !body.empty() || stream;
+      if (stream) {
+        upload_buffer_.resize(kReadBufferSize + 20);
+      }
       const std::optional<std::wstring> method_wide = StrictUtf8ToWide(current_method_);
       if (!method_wide.has_value()) {
         FinishUnattached(HttpError{
@@ -323,17 +321,23 @@ public:
         }
       }
 
-      const DWORD send_error = WithRequestHandle([this](HINTERNET request_handle) {
-        const DWORD body_size = static_cast<DWORD>(request_.BodyBytes().size());
+      const DWORD send_error = WithRequestHandle([this, body, stream](HINTERNET request_handle) {
+        const DWORD body_size = static_cast<DWORD>(body.size());
+        DWORD total_size = body_size;
+        if (stream) {
+          const auto upload_length = stream->content_length;
+          total_size = upload_length && *upload_length <= std::numeric_limits<DWORD>::max()
+                           ? static_cast<DWORD>(*upload_length)
+                           : WINHTTP_IGNORE_REQUEST_TOTAL_LENGTH;
+        }
         // WinHTTP may resend after authentication or redirects, so request_ owns the body through HANDLE_CLOSING.
-        void* body = request_.BodyBytes().empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<std::byte*>(request_.BodyBytes().data());
         const BOOL started = WinHttpSendRequest(
             request_handle,
             WINHTTP_NO_ADDITIONAL_HEADERS,
             0,
-            body,
+            body.empty() ? WINHTTP_NO_REQUEST_DATA : body.data(),
             body_size,
-            body_size,
+            total_size,
             reinterpret_cast<DWORD_PTR>(request_owner_)
         );
         return started != FALSE ? ERROR_SUCCESS : GetLastError();
@@ -352,11 +356,19 @@ public:
   }
 
   void RequestRead() override {
-    if (!require_incremental_response_) {
-      ReadBody(static_cast<DWORD>(read_buffer_.size()));
-      return;
-    }
-    const DWORD error = WithRequestHandle([](HINTERNET request_handle) {
+    using ReadDataEx = DWORD (WINAPI*)(HINTERNET, LPVOID, DWORD, LPDWORD, ULONGLONG, DWORD, PVOID);
+    static const auto read_data_ex = [] {
+      const auto module = GetModuleHandleW(L"winhttp.dll");
+      return module ? reinterpret_cast<ReadDataEx>(GetProcAddress(module, "WinHttpReadDataEx")) : nullptr;
+    }();
+    const DWORD error = WithRequestHandle([this](HINTERNET request_handle) -> DWORD {
+      if (read_data_ex) {
+        // A direct read without FILL_BUFFER completes as soon as bytes arrive, including short SSE events.
+        const DWORD result =
+            read_data_ex(request_handle, read_buffer_.data(), static_cast<DWORD>(read_buffer_.size()), nullptr, 0, 0,
+                         nullptr);
+        return result == ERROR_IO_PENDING ? ERROR_SUCCESS : result;
+      }
       return WinHttpQueryDataAvailable(request_handle, nullptr) != FALSE ? ERROR_SUCCESS : GetLastError();
     });
     if (error != ERROR_SUCCESS) {
@@ -408,7 +420,7 @@ private:
     constexpr DWORD callbacks = WINHTTP_CALLBACK_FLAG_SENDREQUEST_COMPLETE | WINHTTP_CALLBACK_FLAG_HEADERS_AVAILABLE |
                                 WINHTTP_CALLBACK_FLAG_DATA_AVAILABLE | WINHTTP_CALLBACK_FLAG_READ_COMPLETE |
                                 WINHTTP_CALLBACK_FLAG_REQUEST_ERROR | WINHTTP_CALLBACK_FLAG_REDIRECT |
-                                WINHTTP_CALLBACK_FLAG_HANDLES;
+                                WINHTTP_CALLBACK_FLAG_WRITE_COMPLETE | WINHTTP_CALLBACK_FLAG_HANDLES;
     if (WinHttpSetStatusCallback(request_handle_, StatusCallback, callbacks, 0) == WINHTTP_INVALID_STATUS_CALLBACK) {
       FinishUnattached(WinHttpError(GetLastError()));
       return false;
@@ -474,6 +486,19 @@ private:
         }
       }
 
+      if (const auto* stream = HttpBodyAccess::Stream(request_.body)) {
+        const auto length = stream->content_length;
+        std::wstring framing;
+        if (!length) {
+          framing = L"Transfer-Encoding: chunked";
+        } else if (*length > std::numeric_limits<DWORD>::max()) {
+          framing = L"Content-Length: " + std::to_wstring(*length);
+        }
+        if (!framing.empty() && !WinHttpAddRequestHeaders(request_handle, framing.c_str(), static_cast<DWORD>(-1),
+                                                         WINHTTP_ADDREQ_FLAG_ADD)) {
+          return GetLastError();
+        }
+      }
       if (!accepts_encoded_response) {
         DWORD decompression = WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE;
         if (WinHttpSetOption(request_handle, WINHTTP_OPTION_DECOMPRESSION, &decompression, sizeof(decompression)) ==
@@ -533,8 +558,19 @@ private:
       HandleRedirect(status_information, status_information_length);
       break;
     case WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE:
-      PublishUploadProgress();
-      ReceiveResponse();
+      if (HttpBodyAccess::Stream(request_.body)) {
+        RequestUploadChunk();
+      } else {
+        PublishUploadProgress(HttpBodyAccess::BufferedBytes(request_.body).size());
+        ReceiveResponse();
+      }
+      break;
+    case WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE:
+      if (status_information == nullptr || status_information_length != sizeof(DWORD)) {
+        Finish(WinHttpError(ERROR_INVALID_DATA));
+      } else {
+        UploadWritten(*static_cast<const DWORD*>(status_information));
+      }
       break;
     case WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE:
       ReceiveHeaders();
@@ -569,7 +605,7 @@ private:
 
   void HandleRedirect(void* status_information, DWORD status_information_length) {
     if (status_information == nullptr || status_information_length == 0) {
-      Finish(HttpError{
+      AbortRedirect({
           HttpErrorCode::Transport,
           "HuxerUI Windows HTTP redirect target is invalid",
       });
@@ -583,7 +619,7 @@ private:
     }
     const std::string target_url = WideToUtf8(std::wstring_view(wide_url, length));
     if (target_url.empty()) {
-      Finish(HttpError{
+      AbortRedirect({
           HttpErrorCode::Transport,
           "HuxerUI Windows HTTP redirect target could not be decoded",
       });
@@ -605,7 +641,7 @@ private:
 
     const bool cross_origin = !SameHttpOrigin(previous_url, target_url);
     if (cross_origin && request_.redirect_policy == HttpRedirectPolicy::FollowSameOriginOnly) {
-      Finish(HttpError{
+      AbortRedirect({
           HttpErrorCode::Transport,
           "HuxerUI HTTP blocked cross-origin redirect",
       });
@@ -630,10 +666,10 @@ private:
     const int redirect_status = query_error == ERROR_SUCCESS ? static_cast<int>(status_code) : 307;
     const bool preserves_body = RedirectPreservesBody(redirect_status, previous_method);
     const std::string next_method = RedirectMethod(redirect_status, previous_method);
-    if (cross_origin && preserves_body && had_body) {
-      Finish(HttpError{
+    if (HttpBodyAccess::Stream(request_.body) && preserves_body && had_body) {
+      AbortRedirect({
           HttpErrorCode::Transport,
-          "HuxerUI HTTP refuses to forward a request body across origins during redirect",
+          "HuxerUI HTTP redirect requires replaying the upload",
       });
       return;
     }
@@ -665,7 +701,7 @@ private:
         return static_cast<DWORD>(ERROR_SUCCESS);
       });
       if (strip_error != ERROR_SUCCESS) {
-        Finish(WinHttpError(strip_error));
+        AbortRedirect(WinHttpError(strip_error));
         return;
       }
     }
@@ -678,23 +714,109 @@ private:
     }
   }
 
-  void PublishUploadProgress() {
-    std::function<void(std::uint64_t)> callback;
-    std::uint64_t body_size = 0;
+  void AbortRedirect(HttpError error) noexcept {
+    // WinHTTP checks whether the request handle was closed before sending the redirected request.
+    Finish(std::move(error), false, true);
+  }
+
+  void RequestUploadChunk() {
+    HttpUploadRead read;
     {
       std::scoped_lock lock(mutex_);
-      if (finished_ || request_.BodyBytes().empty()) {
-        return;
-      }
-      callback = callbacks_.upload_progress;
-      body_size = static_cast<std::uint64_t>(request_.BodyBytes().size());
+      read = callbacks_.read_upload;
     }
-    if (callback) {
-      callback(body_size);
+    if (read) {
+      read(kReadBufferSize, [weak = weak_from_this()](IoResult<Bytes> chunk) {
+        if (const auto self = weak.lock()) {
+          self->WriteUploadChunk(std::move(chunk));
+        }
+      });
     }
   }
 
-  [[nodiscard]] std::optional<std::uint64_t> ResponseBodySize(const HttpTransportResponse& response) const noexcept {
+  void WriteUploadChunk(IoResult<Bytes> chunk) {
+    if (!chunk.Succeeded()) {
+      auto error = std::move(chunk).Error();
+      Finish(HttpError{error.code == IoErrorCode::Timeout ? HttpErrorCode::Timeout : HttpErrorCode::Transport,
+                       std::move(error.message)});
+      return;
+    }
+    const Bytes bytes = std::move(chunk).Value();
+    const bool chunked = !HttpBodyAccess::Stream(request_.body)->content_length;
+    if (bytes.empty() && !chunked) {
+      ReceiveResponse();
+      return;
+    }
+    {
+      std::scoped_lock lock(mutex_);
+      if (finished_) {
+        return;
+      }
+      upload_payload_size_ = bytes.size();
+      // WinHTTP expects the caller to frame chunked request data, including the final empty chunk.
+      auto* buffer = reinterpret_cast<char*>(upload_buffer_.data());
+      auto* prefix_end = buffer;
+      if (chunked) {
+        prefix_end = std::to_chars(buffer, buffer + 16, bytes.size(), 16).ptr;
+        *prefix_end++ = '\r';
+        *prefix_end++ = '\n';
+      }
+      if (!bytes.empty()) {
+        std::memcpy(prefix_end, bytes.data(), bytes.size());
+      }
+      auto* end = prefix_end + bytes.size();
+      if (chunked) {
+        *end++ = '\r';
+        *end++ = '\n';
+      }
+      upload_wire_size_ = static_cast<DWORD>(end - buffer);
+    }
+    const DWORD error = WithRequestHandle([this](HINTERNET request) {
+      return WinHttpWriteData(request, upload_buffer_.data(), upload_wire_size_, nullptr) ? ERROR_SUCCESS
+                                                                                         : GetLastError();
+    });
+    if (error != ERROR_SUCCESS) {
+      Finish(WinHttpError(error));
+    }
+  }
+
+  void UploadWritten(DWORD size) {
+    std::size_t payload;
+    bool complete_write;
+    {
+      std::scoped_lock lock(mutex_);
+      if (finished_) {
+        return;
+      }
+      payload = upload_payload_size_;
+      complete_write = size == upload_wire_size_;
+    }
+    if (!complete_write) {
+      Finish(WinHttpError(ERROR_INVALID_DATA));
+    } else if (payload == 0) {
+      ReceiveResponse();
+    } else {
+      uploaded_ += payload;
+      PublishUploadProgress(uploaded_);
+      RequestUploadChunk();
+    }
+  }
+
+  void PublishUploadProgress(std::uint64_t transferred) {
+    std::function<void(std::uint64_t)> callback;
+    {
+      std::scoped_lock lock(mutex_);
+      if (finished_ || transferred == 0) {
+        return;
+      }
+      callback = callbacks_.upload_progress;
+    }
+    if (callback) {
+      callback(transferred);
+    }
+  }
+
+  std::optional<std::uint64_t> ResponseBodySize(const HttpTransportResponse& response) const noexcept {
     bool is_head = false;
     {
       std::scoped_lock lock(mutex_);
@@ -900,7 +1022,7 @@ private:
     return HttpError{WinHttpErrorCode(error), WinHttpErrorMessage(error)};
   }
 
-  void Finish(std::optional<HttpError> error, bool complete = false) noexcept {
+  void Finish(std::optional<HttpError> error, bool complete = false, bool abort_redirect = false) noexcept {
     HttpTransportCallbacks callbacks;
     std::shared_ptr<Win32HttpDeadline> deadline;
     HINTERNET request_handle = nullptr;
@@ -913,7 +1035,7 @@ private:
       callbacks = std::move(callbacks_);
       deadline = std::move(deadline_);
       close_requested_ = true;
-      if (native_calls_ == 0) {
+      if (abort_redirect || native_calls_ == 0) {
         request_handle = std::exchange(request_handle_, nullptr);
       }
     }
@@ -963,7 +1085,6 @@ private:
 
   std::shared_ptr<Win32HttpSession> session_;
   HttpRequest request_;
-  const bool require_incremental_response_;
   HttpTransportCallbacks callbacks_;
   mutable std::mutex mutex_;
   std::string current_url_;
@@ -974,6 +1095,10 @@ private:
   std::shared_ptr<Win32HttpRequest>* request_owner_ = nullptr;
   std::shared_ptr<Win32HttpDeadline> deadline_;
   std::array<std::byte, kReadBufferSize> read_buffer_{};
+  Bytes upload_buffer_;
+  std::uint64_t uploaded_ = 0;
+  std::size_t upload_payload_size_ = 0;
+  DWORD upload_wire_size_ = 0;
   std::size_t native_calls_ = 0;
   bool automatic_decompression_ = false;
   bool close_requested_ = false;
@@ -1001,10 +1126,8 @@ class Win32HttpTransport final : public HttpTransport {
 public:
   Win32HttpTransport() : session_(std::make_shared<Win32HttpSession>()) {}
 
-  std::shared_ptr<HttpTransportOperation>
-  Start(HttpRequest request, bool require_incremental_response, HttpTransportCallbacks callbacks) override {
-    auto operation = std::make_shared<Win32HttpRequest>(
-        session_, std::move(request), require_incremental_response, std::move(callbacks));
+  std::shared_ptr<HttpTransportOperation> Start(HttpRequest request, HttpTransportCallbacks callbacks) override {
+    auto operation = std::make_shared<Win32HttpRequest>(session_, std::move(request), std::move(callbacks));
     operation->Start();
     return operation;
   }

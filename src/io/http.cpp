@@ -2,13 +2,18 @@
 
 #include <algorithm>
 #include <functional>
+#ifndef __EMSCRIPTEN__
+#include <future>
+#endif
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 #include <utility>
+#include <variant>
 
 #include "http_internal.h"
 #include "application/application_internal.h"
@@ -85,16 +90,20 @@ bool EqualsAsciiCaseInsensitive(std::string_view first, std::string_view second)
   return true;
 }
 
-std::string UppercaseAscii(std::string_view value) {
-  std::string result;
-  result.reserve(value.size());
-  for (char character : value) {
-    if (character >= 'a' && character <= 'z') {
-      character = static_cast<char>(character - ('a' - 'A'));
-    }
-    result.push_back(character);
+bool StartsWithAsciiCaseInsensitive(std::string_view value, std::string_view prefix) noexcept {
+  if (value.size() < prefix.size()) {
+    return false;
   }
-  return result;
+  for (std::size_t index = 0; index < prefix.size(); ++index) {
+    unsigned char character = value[index];
+    if (character >= 'A' && character <= 'Z') {
+      character = static_cast<unsigned char>(character + ('a' - 'A'));
+    }
+    if (character != static_cast<unsigned char>(prefix[index])) {
+      return false;
+    }
+  }
+  return true;
 }
 
 std::string LowercaseAscii(std::string_view value) {
@@ -139,6 +148,40 @@ bool IsValidIpv6Character(unsigned char value) noexcept {
          value == ':' || value == '.';
 }
 
+struct HttpAuthority {
+  std::string_view host;
+  std::string_view port;
+  bool ipv6;
+};
+
+std::optional<HttpAuthority> SplitHttpAuthority(std::string_view authority) {
+  if (authority.empty()) {
+    return std::nullopt;
+  }
+  if (authority.front() == '[') {
+    const auto end = authority.find(']');
+    if (end == std::string_view::npos) {
+      return std::nullopt;
+    }
+    const auto host = authority.substr(1, end - 1);
+    const auto suffix = authority.substr(end + 1);
+    if (host.find(':') == std::string_view::npos || !std::ranges::all_of(host, IsValidIpv6Character) ||
+        (!suffix.empty() && suffix.front() != ':')) {
+      return std::nullopt;
+    }
+    return HttpAuthority{host, suffix.empty() ? std::string_view{} : suffix.substr(1), true};
+  }
+  const auto colon = authority.find(':');
+  const auto host = authority.substr(0, colon);
+  if (host.empty() || std::ranges::any_of(host, [](unsigned char character) {
+        return character <= 0x20U || character == 0x7FU || character == '[' || character == ']';
+      })) {
+    return std::nullopt;
+  }
+  return HttpAuthority{host, colon == std::string_view::npos ? std::string_view{} : authority.substr(colon + 1),
+                       false};
+}
+
 const char* StandardMethodName(HttpMethod method) noexcept {
   switch (method) {
   case HttpMethod::Get:
@@ -157,22 +200,6 @@ const char* StandardMethodName(HttpMethod method) noexcept {
     return "OPTIONS";
   }
   return "GET";
-}
-
-bool StartsWithAsciiCaseInsensitive(std::string_view value, std::string_view prefix) noexcept {
-  if (value.size() < prefix.size()) {
-    return false;
-  }
-  for (std::size_t index = 0; index < prefix.size(); ++index) {
-    unsigned char character = value[index];
-    if (character >= 'A' && character <= 'Z') {
-      character = static_cast<unsigned char>(character + ('a' - 'A'));
-    }
-    if (character != static_cast<unsigned char>(prefix[index])) {
-      return false;
-    }
-  }
-  return true;
 }
 
 void ValidateHttpMethod(HttpMethod method) {
@@ -211,7 +238,7 @@ void ValidateHttpRedirectPolicy(HttpRedirectPolicy policy) {
 
 void ValidateHttpRequest(const HttpRequest& request) {
   ValidateHttpMethod(request.method);
-  ValidateHttpProxyMode(request.proxy_mode);
+  ValidateHttpProxyMode(request.proxy.mode);
   ValidateHttpRedirectPolicy(request.redirect_policy);
   if (request.custom_method.has_value()) {
     if (request.custom_method->empty()) {
@@ -223,17 +250,12 @@ void ValidateHttpRequest(const HttpRequest& request) {
       }
     }
   }
-  if (request.proxy_mode == HttpProxyMode::Custom) {
-    if (!ParseHttpProxyUrl(request.proxy_url).has_value()) {
-      throw std::invalid_argument(
-          "HuxerUI HTTP custom proxy URL must be a valid http://, socks://, or socks5:// host:port URL"
-      );
+  if (request.proxy.mode == HttpProxyMode::Custom) {
+    if (!ParseHttpProxyUrl(request.proxy.url).has_value()) {
+      throw std::invalid_argument("HuxerUI HTTP custom proxy URL must contain a valid scheme, host, and port");
     }
-  } else if (!request.proxy_url.empty()) {
-    throw std::invalid_argument("HuxerUI HTTP proxy URL must be empty unless proxy_mode is Custom");
-  }
-  if (request.shared_body && !request.body.empty()) {
-    throw std::invalid_argument("HuxerUI HTTP request cannot have both owned and shared bodies");
+  } else if (!request.proxy.url.empty()) {
+    throw std::invalid_argument("HuxerUI HTTP proxy URL requires Custom mode");
   }
   if ((!StartsWithAsciiCaseInsensitive(request.url, "http://") &&
        !StartsWithAsciiCaseInsensitive(request.url, "https://")) ||
@@ -241,11 +263,19 @@ void ValidateHttpRequest(const HttpRequest& request) {
     throw std::invalid_argument("HuxerUI HTTP URL must be an absolute HTTP or HTTPS URL");
   }
   const std::string effective_method = ResolveHttpMethod(request);
-  if ((effective_method == "GET" || effective_method == "HEAD") && !request.BodyBytes().empty()) {
+  const auto* stream = HttpBodyAccess::Stream(request.body);
+  if ((effective_method == "GET" || effective_method == "HEAD") &&
+      (stream || !HttpBodyAccess::BufferedBytes(request.body).empty())) {
     throw std::invalid_argument("HuxerUI HTTP GET and HEAD requests must not contain a body");
   }
   if (request.timeout.has_value() && *request.timeout <= std::chrono::milliseconds::zero()) {
     throw std::invalid_argument("HuxerUI HTTP timeout must be positive when specified");
+  }
+  if (request.read_idle_timeout && *request.read_idle_timeout <= std::chrono::milliseconds::zero()) {
+    throw std::invalid_argument("HuxerUI HTTP read idle timeout must be positive");
+  }
+  if (stream && !stream->open) {
+    throw std::invalid_argument("HuxerUI HTTP upload requires a stream opener");
   }
   for (const HttpHeader& header : request.headers) {
     if (header.name.empty()) {
@@ -258,6 +288,10 @@ void ValidateHttpRequest(const HttpRequest& request) {
     }
     if (ContainsInvalidLineCharacter(header.value)) {
       throw std::invalid_argument("HuxerUI HTTP header value contains an invalid character");
+    }
+    if (stream && (EqualsAsciiCaseInsensitive(header.name, "Content-Length") ||
+                   EqualsAsciiCaseInsensitive(header.name, "Transfer-Encoding"))) {
+      throw std::invalid_argument("HuxerUI HTTP upload framing uses the source's content length");
     }
   }
 }
@@ -281,11 +315,17 @@ struct HttpOpenEvent {
 class HttpOperation final : public AsyncInputStreamBackend, public std::enable_shared_from_this<HttpOperation> {
 public:
   HttpOperation(std::weak_ptr<ApplicationRuntimeState> application, std::shared_ptr<HttpTransport> transport,
-                     HttpRequest request, bool require_incremental_response,
-                     std::function<void(HttpProgress)> progress)
+                HttpRequest request, std::function<void(HttpProgress)> progress)
       : application_(std::move(application)), transport_(std::move(transport)), request_(std::move(request)),
-        require_incremental_response_(require_incremental_response), progress_(std::move(progress)),
-        upload_total_(static_cast<std::uint64_t>(request_.BodyBytes().size())) {}
+        progress_(std::move(progress)), read_idle_timeout_(request_.read_idle_timeout),
+        max_response_bytes_(request_.max_response_bytes) {
+    if (auto* stream = HttpBodyAccess::Stream(request_.body)) {
+      upload_total_ = stream->content_length;
+      open_upload_ = std::move(stream->open);
+    } else {
+      upload_total_ = HttpBodyAccess::BufferedBytes(request_.body).size();
+    }
+  }
 
   ~HttpOperation() override {
     Cancel();
@@ -333,7 +373,7 @@ public:
       return HttpOpenEvent{.progress = std::nullopt, .response = true, .error = std::nullopt};
     }
     if (error_.has_value() && !response_.has_value()) {
-      return HttpOpenEvent{.progress = std::nullopt, .response = false, .error = *error_};
+      return HttpOpenEvent{.progress = std::nullopt, .response = false, .error = std::get<HttpError>(*error_)};
     }
     throw std::logic_error("HuxerUI HTTP request resumed without an event");
   }
@@ -341,6 +381,7 @@ public:
   void SuspendRead(TaskContinuation continuation) {
     std::shared_ptr<HttpTransportOperation> operation;
     TaskContinuation ready;
+    std::uint64_t read = 0;
     {
       std::scoped_lock lock(mutex_);
       if (canceled_) {
@@ -351,10 +392,23 @@ public:
         ready = std::exchange(continuation_, {});
       } else if (!read_request_pending_) {
         read_request_pending_ = true;
+        read = ++read_generation_;
         operation = operation_;
       }
     }
 
+    if (read != 0 && read_idle_timeout_) {
+      auto& runtime = *RequireHttpApplication(application_)->owner;
+      const auto now = runtime.TimerNow();
+      const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::time_point::max() - now);
+      cancel_idle_timer_ = runtime.ScheduleTimerAt(now + std::min(*read_idle_timeout_, remaining),
+                                                  [weak = weak_from_this(), read] {
+        if (const auto self = weak.lock()) {
+          self->OnReadTimeout(read);
+        }
+      });
+    }
     if (operation) {
       operation->RequestRead();
     }
@@ -362,6 +416,9 @@ public:
   }
 
   IoResult<Bytes> TakeReadEvent(std::size_t maximum_bytes) {
+    if (cancel_idle_timer_) {
+      std::exchange(cancel_idle_timer_, {})();
+    }
     std::scoped_lock lock(mutex_);
     if (body_offset_ < body_.size()) {
       const std::size_t size = std::min(maximum_bytes, body_.size() - body_offset_);
@@ -375,11 +432,15 @@ public:
       return IoResult<Bytes>(std::move(data));
     }
     if (error_.has_value()) {
+      if (const auto* error = std::get_if<IoError>(&*error_)) {
+        return IoResult<Bytes>(*error);
+      }
+      const auto& error = std::get<HttpError>(*error_);
       return IoResult<Bytes>(IoError{
-          error_->code == HttpErrorCode::Timeout       ? IoErrorCode::Timeout
-          : error_->code == HttpErrorCode::Unsupported ? IoErrorCode::Unsupported
-                                                       : IoErrorCode::Io,
-          error_->message});
+          error.code == HttpErrorCode::Timeout       ? IoErrorCode::Timeout
+          : error.code == HttpErrorCode::Unsupported ? IoErrorCode::Unsupported
+                                                      : IoErrorCode::Io,
+          error.message});
     }
     if (complete_) {
       return IoResult<Bytes>(Bytes{});
@@ -415,8 +476,8 @@ public:
     return Response().headers;
   }
 
-  [[nodiscard]] HttpResponseStream MakeResponseStream() {
-    return HttpResponseStream(shared_from_this());
+  HttpResponse MakeResponse() {
+    return HttpResponse(shared_from_this());
   }
 
   void ReportProgress(HttpProgress progress) {
@@ -452,12 +513,20 @@ public:
       cancel_operation = !transport_terminal_;
     }
     MarkFailed();
+    // Runtime timer cancellation is application-thread confined. A late callback holds only a weak reference.
+    if (const auto application = application_.lock();
+        application && application->thread == std::this_thread::get_id() && cancel_idle_timer_) {
+      std::exchange(cancel_idle_timer_, {})();
+    }
+    CancelUpload();
     if (operation && cancel_operation) {
       operation->Cancel();
     }
   }
 
 private:
+  using UploadReply = std::function<void(IoResult<Bytes>)>;
+
   void StartTransport() {
     std::weak_ptr<HttpOperation> weak = shared_from_this();
     HttpTransportCallbacks callbacks{
@@ -487,10 +556,19 @@ private:
           }
         },
     };
+    if (open_upload_) {
+      callbacks.read_upload = [weak](std::size_t maximum, UploadReply reply) {
+        if (auto self = weak.lock()) {
+          self->RequestUpload(maximum, std::move(reply));
+        } else {
+          reply(IoResult<Bytes>::Failure({IoErrorCode::Io, "HuxerUI HTTP upload operation ended"}));
+        }
+      };
+    }
 
     std::shared_ptr<HttpTransportOperation> operation;
     try {
-      operation = transport_->Start(std::move(request_), require_incremental_response_, std::move(callbacks));
+      operation = transport_->Start(std::move(request_), std::move(callbacks));
       if (!operation) {
         OnError(HttpError{HttpErrorCode::Transport, "HuxerUI HTTP transport did not start an operation"});
         return;
@@ -510,7 +588,7 @@ private:
     bool request_read = false;
     {
       std::scoped_lock lock(mutex_);
-      if (canceled_) {
+      if (canceled_ || (error_ && !transport_terminal_)) {
         cancel = true;
       } else {
         operation_ = operation;
@@ -524,14 +602,145 @@ private:
     }
   }
 
+  void RequestUpload(std::size_t maximum, UploadReply reply) {
+    auto application = application_.lock();
+    std::uint64_t generation = 0;
+    {
+      std::scoped_lock lock(mutex_);
+      if (application && !canceled_ && !error_ && !response_ && !upload_reply_) {
+        upload_reply_.swap(reply);
+        generation = ++upload_generation_;
+      }
+    }
+    if (reply) {
+      reply(IoResult<Bytes>::Failure({IoErrorCode::Io, "HuxerUI HTTP upload is no longer available"}));
+      return;
+    }
+    try {
+      application->Post([weak = weak_from_this(), maximum, generation] {
+        if (auto self = weak.lock()) {
+          self->StartUploadRead(maximum, generation);
+        }
+      });
+    } catch (const std::exception& exception) {
+      FinishUploadRead(IoResult<Bytes>::Failure({IoErrorCode::Io, exception.what()}));
+    }
+  }
+
+  void StartUploadRead(std::size_t maximum, std::uint64_t generation) {
+    {
+      std::scoped_lock lock(mutex_);
+      if (!upload_reply_) {
+        return;
+      }
+    }
+    try {
+      auto task = UseApplicationTaskScope().Launch(ReadUpload(shared_from_this(), maximum));
+      {
+        std::scoped_lock lock(mutex_);
+        if (upload_reply_ && upload_generation_ == generation) {
+          upload_task_ = task;
+          return;
+        }
+      }
+      task.Cancel();
+    } catch (const std::exception& exception) {
+      FinishUploadRead(IoResult<Bytes>::Failure({IoErrorCode::Io, exception.what()}));
+    }
+  }
+
+  static Task<void> ReadUpload(std::shared_ptr<HttpOperation> self, std::size_t maximum) {
+    try {
+      if (!self->upload_stream_) {
+        auto opened = co_await self->open_upload_();
+        if (!opened.Succeeded()) {
+          self->FinishUploadRead(IoResult<Bytes>::Failure(std::move(opened).Error()));
+          co_return;
+        }
+        self->upload_stream_.emplace(std::move(opened).Value());
+      }
+      auto chunk = co_await self->ReadUploadChunk(maximum);
+      self->FinishUploadRead(std::move(chunk));
+    } catch (const std::exception& exception) {
+      self->FinishUploadRead(IoResult<Bytes>::Failure({IoErrorCode::Io, exception.what()}));
+    } catch (...) {
+      self->FinishUploadRead(IoResult<Bytes>::Failure({IoErrorCode::Io, "HuxerUI HTTP upload reader failed"}));
+    }
+  }
+
+  Task<IoResult<Bytes>> ReadUploadChunk(std::size_t maximum) {
+    if (upload_eof_) {
+      co_return Bytes{};
+    }
+    auto& stream = *upload_stream_;
+    if (!upload_total_) {
+      auto chunk = co_await stream.ReadAsync(maximum);
+      upload_eof_ = chunk.Succeeded() && chunk->empty();
+      co_return chunk;
+    }
+    const auto remaining = *upload_total_ - uploaded_bytes_;
+    Bytes bytes;
+    if (remaining != 0) {
+      auto chunk = co_await stream.ReadAsync(static_cast<std::size_t>(std::min<std::uint64_t>(maximum, remaining)));
+      if (!chunk.Succeeded()) {
+        co_return std::move(chunk).Error();
+      }
+      bytes = std::move(chunk).Value();
+      if (bytes.empty()) {
+        co_return IoError{IoErrorCode::Io, "HuxerUI HTTP upload ended before its declared length"};
+      }
+      uploaded_bytes_ += bytes.size();
+    }
+    if (uploaded_bytes_ == *upload_total_) {
+      // A fixed-length transport may stop reading after the last byte. Check EOF before handing it that chunk.
+      auto end = co_await stream.ReadAsync(1);
+      if (!end.Succeeded()) {
+        co_return std::move(end).Error();
+      }
+      if (!end->empty()) {
+        co_return IoError{IoErrorCode::Io, "HuxerUI HTTP upload exceeded its declared length"};
+      }
+      upload_eof_ = true;
+    }
+    co_return bytes;
+  }
+
+  void FinishUploadRead(IoResult<Bytes> result) {
+    UploadReply reply;
+    {
+      std::scoped_lock lock(mutex_);
+      reply.swap(upload_reply_);
+      upload_task_ = {};
+    }
+    if (reply) {
+      reply(std::move(result));
+    }
+  }
+
+  void CancelUpload() noexcept {
+    UploadReply reply;
+    TaskHandle task;
+    {
+      std::scoped_lock lock(mutex_);
+      reply.swap(upload_reply_);
+      task = std::exchange(upload_task_, {});
+    }
+    task.Cancel();
+    if (reply) {
+      reply(IoResult<Bytes>::Failure({IoErrorCode::Io, "HuxerUI HTTP upload was canceled"}));
+    }
+  }
+
   void OnUploadProgress(std::uint64_t transferred_bytes) noexcept {
     TaskContinuation ready;
     {
       std::scoped_lock lock(mutex_);
-      if (canceled_ || response_.has_value() || !progress_) {
+      if (canceled_ || response_ || error_ || !progress_) {
         return;
       }
-      transferred_bytes = std::min(transferred_bytes, upload_total_);
+      if (upload_total_) {
+        transferred_bytes = std::min(transferred_bytes, *upload_total_);
+      }
       const std::uint64_t pending = pending_upload_progress_.value_or(reported_upload_progress_);
       if (transferred_bytes <= pending) {
         return;
@@ -555,6 +764,24 @@ private:
     ready.Resume();
   }
 
+  void OnReadTimeout(std::uint64_t read) noexcept {
+    std::shared_ptr<HttpTransportOperation> operation;
+    TaskContinuation ready;
+    {
+      std::scoped_lock lock(mutex_);
+      if (canceled_ || !read_request_pending_ || read_generation_ != read) {
+        return;
+      }
+      SetErrorLocked(IoError{IoErrorCode::Timeout, "HuxerUI HTTP response read timed out"});
+      operation = operation_;
+      ready = std::exchange(continuation_, {});
+    }
+    if (operation) {
+      operation->Cancel();
+    }
+    ready.Resume();
+  }
+
   void OnBody(Bytes body) noexcept {
     if (body.empty()) {
       OnError(HttpError{HttpErrorCode::Transport, "HuxerUI HTTP transport returned an empty body chunk"});
@@ -562,6 +789,7 @@ private:
     }
 
     TaskContinuation ready;
+    std::shared_ptr<HttpTransportOperation> cancel;
     {
       std::scoped_lock lock(mutex_);
       if (canceled_ || complete_ || error_.has_value()) {
@@ -572,7 +800,11 @@ private:
             HttpErrorCode::Transport,
             "HuxerUI HTTP transport returned body data before response metadata",
         });
+      } else if (max_response_bytes_ && body.size() > *max_response_bytes_ - received_bytes_) {
+        SetErrorLocked(IoError{IoErrorCode::TooLarge, "HuxerUI HTTP response exceeded its size limit"});
+        cancel = operation_;
       } else {
+        received_bytes_ = SaturatingAdd(received_bytes_, body.size());
         read_request_pending_ = false;
         if (body_offset_ == body_.size()) {
           body_ = std::move(body);
@@ -582,6 +814,9 @@ private:
         }
       }
       ready = std::exchange(continuation_, {});
+    }
+    if (cancel) {
+      cancel->Cancel();
     }
     ready.Resume();
   }
@@ -605,6 +840,7 @@ private:
       transport_terminal_ = true;
       ready = std::exchange(continuation_, {});
     }
+    CancelUpload();
     ready.Resume();
   }
 
@@ -619,10 +855,11 @@ private:
       transport_terminal_ = true;
       ready = std::exchange(continuation_, {});
     }
+    CancelUpload();
     ready.Resume();
   }
 
-  void SetErrorLocked(HttpError error) noexcept {
+  void SetErrorLocked(std::variant<HttpError, IoError> error) noexcept {
     read_request_pending_ = false;
     error_.emplace(std::move(error));
   }
@@ -638,7 +875,7 @@ private:
 
   [[nodiscard]] const HttpTransportResponse& Response() const {
     if (!response_.has_value()) {
-      throw std::logic_error("HuxerUI HTTP response stream has no response metadata");
+      throw std::logic_error("HuxerUI HTTP response metadata is unavailable");
     }
     return *response_;
   }
@@ -647,13 +884,24 @@ private:
   std::weak_ptr<ApplicationRuntimeState> application_;
   std::shared_ptr<HttpTransport> transport_;
   HttpRequest request_;
-  bool require_incremental_response_ = false;
   std::function<void(HttpProgress)> progress_;
-  const std::uint64_t upload_total_;
+  std::optional<std::uint64_t> upload_total_;
+  std::function<Task<IoResult<AsyncInputStream>>()> open_upload_;
+  std::optional<AsyncInputStream> upload_stream_;
+  std::uint64_t uploaded_bytes_ = 0;
+  bool upload_eof_ = false;
+  UploadReply upload_reply_;
+  TaskHandle upload_task_;
+  std::uint64_t upload_generation_ = 0;
+  const std::optional<std::chrono::milliseconds> read_idle_timeout_;
+  const std::optional<std::uint64_t> max_response_bytes_;
+  std::function<void()> cancel_idle_timer_;
+  std::uint64_t read_generation_ = 0;
+  std::uint64_t received_bytes_ = 0;
   std::shared_ptr<HttpTransportOperation> operation_;
   TaskContinuation continuation_;
   std::optional<HttpTransportResponse> response_;
-  std::optional<HttpError> error_;
+  std::optional<std::variant<HttpError, IoError>> error_;
   Bytes body_;
   std::size_t body_offset_ = 0;
   std::optional<std::uint64_t> pending_upload_progress_;
@@ -743,20 +991,23 @@ private:
   std::shared_ptr<HttpOperation> operation_;
 };
 
-Task<HttpResult<HttpResponseStream>> OpenHttpStream(std::weak_ptr<ApplicationRuntimeState> original,
-                                                    std::shared_ptr<HttpTransport> transport, HttpRequest request,
-                                                    bool require_incremental_response,
-                                                    std::function<void(HttpProgress)> progress) {
+Task<HttpResult<HttpResponse>> SendHttpRequest(std::weak_ptr<ApplicationRuntimeState> original,
+                                              std::shared_ptr<HttpTransport> transport, HttpRequest request,
+                                              std::function<void(HttpProgress)> progress) {
   const auto application = RequireHttpApplication(original);
   if (!transport) {
-    co_return HttpResult<HttpResponseStream>(HttpError{
+    co_return HttpResult<HttpResponse>(HttpError{
         HttpErrorCode::Unsupported,
         "HuxerUI HTTP is not supported by the current platform adapter",
     });
   }
+  if (request.proxy.mode == HttpProxyMode::Custom &&
+      ParseHttpProxyUrl(request.proxy.url)->scheme != HttpProxyScheme::Http) {
+    co_return HttpError{HttpErrorCode::Unsupported, "HuxerUI HTTP proxy scheme is not supported"};
+  }
 
   auto operation = std::make_shared<HttpOperation>(original, std::move(transport), std::move(request),
-                                                   require_incremental_response, std::move(progress));
+                                                   std::move(progress));
   std::erase_if(application->http_operations, [](const auto& pending) { return pending.expired(); });
   application->http_operations.push_back(operation);
   while (true) {
@@ -766,10 +1017,10 @@ Task<HttpResult<HttpResponseStream>> OpenHttpStream(std::weak_ptr<ApplicationRun
       continue;
     }
     if (event.error.has_value()) {
-      co_return HttpResult<HttpResponseStream>(std::move(*event.error));
+      co_return HttpResult<HttpResponse>(std::move(*event.error));
     }
     if (event.response) {
-      co_return HttpResult<HttpResponseStream>(operation->MakeResponseStream());
+      co_return HttpResult<HttpResponse>(operation->MakeResponse());
     }
   }
 }
@@ -777,47 +1028,14 @@ Task<HttpResult<HttpResponseStream>> OpenHttpStream(std::weak_ptr<ApplicationRun
 Task<IoResult<Bytes>> ReadHttpStream(HttpReadCancellation cancellation, std::size_t maximum_bytes) {
   cancellation.Operation()->RequireReadable();
   auto data = co_await TaskAwaiter<HttpReadAwaiter>(cancellation.Operation(), maximum_bytes);
-  if (!data.Succeeded() || data.Value().empty()) {
+  if (!data.Succeeded() || data->empty()) {
     cancellation.Finish(true);
     co_return data;
   }
-  auto progress = cancellation.Operation()->MakeDownloadProgress(data.Value().size());
+  auto progress = cancellation.Operation()->MakeDownloadProgress(data->size());
   cancellation.Operation()->ReportProgress(std::move(progress));
   cancellation.Finish(false);
   co_return data;
-}
-
-Task<HttpResult<HttpResponse>> SendHttpRequest(std::weak_ptr<ApplicationRuntimeState> application,
-                                               std::shared_ptr<HttpTransport> transport, HttpRequest request,
-                                               std::function<void(HttpProgress)> progress) {
-  HttpResult<HttpResponseStream> stream_result =
-      co_await OpenHttpStream(application, std::move(transport), std::move(request), false, std::move(progress));
-  if (!stream_result.Succeeded()) {
-    co_return HttpResult<HttpResponse>(std::move(stream_result.Error()));
-  }
-
-  HttpResponseStream stream = std::move(stream_result).Value();
-  HttpResponse response{
-      .url = stream.Url(),
-      .status_code = stream.StatusCode(),
-      .headers = std::vector<HttpHeader>(stream.Headers().begin(), stream.Headers().end()),
-      .body = {},
-  };
-  while (true) {
-    auto result = co_await stream.Body().ReadAsync(64U * 1024U);
-    if (!result.Succeeded()) {
-      auto error = std::move(result).Error();
-      const auto code = error.code == IoErrorCode::Timeout       ? HttpErrorCode::Timeout
-                        : error.code == IoErrorCode::Unsupported ? HttpErrorCode::Unsupported
-                                                                 : HttpErrorCode::Transport;
-      co_return HttpResult<HttpResponse>(HttpError{code, std::move(error.message)});
-    }
-    const auto& data = result.Value();
-    if (data.empty()) {
-      co_return HttpResult<HttpResponse>(std::move(response));
-    }
-    response.body.insert(response.body.end(), data.begin(), data.end());
-  }
 }
 
 } // namespace
@@ -825,6 +1043,28 @@ Task<HttpResult<HttpResponse>> SendHttpRequest(std::weak_ptr<ApplicationRuntimeS
 Task<IoResult<Bytes>> HttpOperation::ReadAsync(std::size_t maximum_bytes) {
   RequireReadable();
   return ReadHttpStream(HttpReadCancellation(shared_from_this()), maximum_bytes);
+}
+
+#ifndef __EMSCRIPTEN__
+IoResult<Bytes> ReadHttpUploadBlocking(const HttpUploadRead& read, std::size_t maximum_bytes) {
+  auto promise = std::make_shared<std::promise<IoResult<Bytes>>>();
+  auto result = promise->get_future();
+  try {
+    read(maximum_bytes, [promise = std::move(promise)](IoResult<Bytes> bytes) {
+      promise->set_value(std::move(bytes));
+    });
+    return result.get();
+  } catch (const std::exception& exception) {
+    return IoResult<Bytes>::Failure({IoErrorCode::Io, exception.what()});
+  }
+}
+#endif
+
+std::string ResolveHttpMethod(const HttpRequest& request) {
+  if (request.custom_method.has_value()) {
+    return *request.custom_method;
+  }
+  return StandardMethodName(request.method);
 }
 
 std::string ParsedHttpProxy::Authority() const {
@@ -835,29 +1075,7 @@ std::string ParsedHttpProxy::Authority() const {
 }
 
 std::string ParsedHttpProxy::CanonicalUri() const {
-  switch (scheme) {
-  case HttpProxyScheme::Http:
-    return "http://" + Authority();
-  case HttpProxyScheme::Socks:
-    return "socks://" + Authority();
-  case HttpProxyScheme::Socks5:
-    return "socks5://" + Authority();
-  }
   return "http://" + Authority();
-}
-
-std::string ResolveHttpMethod(const HttpRequest& request) {
-  if (request.custom_method.has_value()) {
-    return UppercaseAscii(*request.custom_method);
-  }
-  return StandardMethodName(request.method);
-}
-
-bool IsHttpMethodHead(const HttpRequest& request) noexcept {
-  if (request.custom_method.has_value()) {
-    return EqualsAsciiCaseInsensitive(*request.custom_method, "HEAD");
-  }
-  return request.method == HttpMethod::Head;
 }
 
 std::optional<ParsedHttpProxy> ParseHttpProxyUrl(std::string_view proxy_url) {
@@ -874,16 +1092,14 @@ std::optional<ParsedHttpProxy> ParseHttpProxyUrl(std::string_view proxy_url) {
     return std::nullopt;
   }
   const std::string scheme_text = LowercaseAscii(proxy_url.substr(0, scheme_separator));
-  HttpProxyScheme scheme = HttpProxyScheme::Http;
-  if (scheme_text == "http") {
-    scheme = HttpProxyScheme::Http;
-  } else if (scheme_text == "socks") {
-    scheme = HttpProxyScheme::Socks;
-  } else if (scheme_text == "socks5" || scheme_text == "socks5h") {
-    scheme = HttpProxyScheme::Socks5;
-  } else {
+  if (scheme_text.front() < 'a' || scheme_text.front() > 'z' ||
+      !std::ranges::all_of(scheme_text, [](char character) {
+        return (character >= 'a' && character <= 'z') || (character >= '0' && character <= '9') ||
+               character == '+' || character == '-' || character == '.';
+      })) {
     return std::nullopt;
   }
+  const auto scheme = scheme_text == "http" ? HttpProxyScheme::Http : HttpProxyScheme::Unsupported;
 
   std::string_view authority = proxy_url.substr(scheme_separator + 3U);
   if (!authority.empty() && authority.back() == '/') {
@@ -895,61 +1111,32 @@ std::optional<ParsedHttpProxy> ParseHttpProxyUrl(std::string_view proxy_url) {
     return std::nullopt;
   }
 
-  std::string_view host_part;
-  std::string_view port_part;
-  bool ipv6 = false;
-  if (authority.front() == '[') {
-    const std::size_t close_bracket = authority.find(']');
-    if (close_bracket == std::string_view::npos || close_bracket <= 1U || close_bracket + 2U >= authority.size() ||
-        authority[close_bracket + 1U] != ':') {
-      return std::nullopt;
-    }
-    host_part = authority.substr(1U, close_bracket - 1U);
-    if (host_part.find(':') == std::string_view::npos) {
-      return std::nullopt;
-    }
-    for (const unsigned char character : host_part) {
-      if (!IsValidIpv6Character(character)) {
-        return std::nullopt;
-      }
-    }
-    port_part = authority.substr(close_bracket + 2U);
-    ipv6 = true;
-  } else {
-    const std::size_t colon = authority.find(':');
-    if (colon == std::string_view::npos || colon == 0U || authority.find(':', colon + 1U) != std::string_view::npos) {
-      return std::nullopt;
-    }
-    host_part = authority.substr(0U, colon);
-    for (const unsigned char character : host_part) {
-      if (!IsValidProxyHostCharacter(character)) {
-        return std::nullopt;
-      }
-    }
-    port_part = authority.substr(colon + 1U);
+  const auto split = SplitHttpAuthority(authority);
+  if (!split || (!split->ipv6 && !std::ranges::all_of(split->host, IsValidProxyHostCharacter))) {
+    return std::nullopt;
   }
 
-  const std::optional<std::uint16_t> port = ParsePort(port_part);
+  const auto port = ParsePort(split->port);
   if (!port.has_value()) {
     return std::nullopt;
   }
   return ParsedHttpProxy{
       .scheme = scheme,
-      .host = LowercaseAscii(host_part),
-      .ipv6 = ipv6,
+      .host = LowercaseAscii(split->host),
+      .ipv6 = split->ipv6,
       .port = *port,
   };
 }
 
 std::optional<HttpOrigin> ParseHttpOrigin(std::string_view url) {
-  if (url.empty() || ContainsInvalidLineCharacter(url)) {
+  if (ContainsInvalidLineCharacter(url)) {
     return std::nullopt;
   }
   const std::size_t scheme_separator = url.find("://");
   if (scheme_separator == std::string_view::npos || scheme_separator == 0U) {
     return std::nullopt;
   }
-  const std::string scheme = LowercaseAscii(url.substr(0U, scheme_separator));
+  std::string scheme = LowercaseAscii(url.substr(0U, scheme_separator));
   if (scheme != "http" && scheme != "https") {
     return std::nullopt;
   }
@@ -957,75 +1144,25 @@ std::optional<HttpOrigin> ParseHttpOrigin(std::string_view url) {
   std::string_view rest = url.substr(scheme_separator + 3U);
   const std::size_t authority_end = rest.find_first_of("/?#");
   std::string_view authority = authority_end == std::string_view::npos ? rest : rest.substr(0U, authority_end);
+  if (authority.find('\\') != std::string_view::npos) {
+    return std::nullopt;
+  }
   if (const std::size_t at = authority.rfind('@'); at != std::string_view::npos) {
     authority.remove_prefix(at + 1U);
   }
-  if (authority.empty()) {
+  const auto split = SplitHttpAuthority(authority);
+  if (!split) {
+    return std::nullopt;
+  }
+  const auto port = split->port.empty() ? std::optional<std::uint16_t>(default_port) : ParsePort(split->port);
+  if (!port) {
     return std::nullopt;
   }
 
-  std::string host;
-  std::uint16_t port = default_port;
-  if (authority.front() == '[') {
-    const std::size_t close_bracket = authority.find(']');
-    if (close_bracket == std::string_view::npos || close_bracket <= 1U) {
-      return std::nullopt;
-    }
-    const std::string_view interior = authority.substr(1U, close_bracket - 1U);
-    if (interior.find(':') == std::string_view::npos) {
-      return std::nullopt;
-    }
-    for (const unsigned char character : interior) {
-      if (!IsValidIpv6Character(character)) {
-        return std::nullopt;
-      }
-    }
-    host = "[" + LowercaseAscii(interior) + "]";
-    const std::string_view trailing = authority.substr(close_bracket + 1U);
-    if (!trailing.empty()) {
-      if (trailing.front() != ':') {
-        return std::nullopt;
-      }
-      const std::string_view port_part = trailing.substr(1U);
-      if (!port_part.empty()) {
-        const std::optional<std::uint16_t> parsed_port = ParsePort(port_part);
-        if (!parsed_port.has_value()) {
-          return std::nullopt;
-        }
-        port = *parsed_port;
-      }
-    }
-  } else {
-    std::string_view host_part = authority;
-    if (const std::size_t colon = authority.find(':'); colon != std::string_view::npos) {
-      if (authority.find(':', colon + 1U) != std::string_view::npos) {
-        return std::nullopt;
-      }
-      host_part = authority.substr(0U, colon);
-      const std::string_view port_part = authority.substr(colon + 1U);
-      if (!port_part.empty()) {
-        const std::optional<std::uint16_t> parsed_port = ParsePort(port_part);
-        if (!parsed_port.has_value()) {
-          return std::nullopt;
-        }
-        port = *parsed_port;
-      }
-    }
-    if (host_part.empty()) {
-      return std::nullopt;
-    }
-    for (const unsigned char character : host_part) {
-      if (character <= 0x20U || character == 0x7FU || character == '[' || character == ']' || character == '\\') {
-        return std::nullopt;
-      }
-    }
-    host = LowercaseAscii(host_part);
-  }
-
   return HttpOrigin{
-      .scheme = scheme,
-      .host = std::move(host),
-      .port = port,
+      .scheme = std::move(scheme),
+      .host = LowercaseAscii(split->host),
+      .port = *port,
   };
 }
 
@@ -1056,7 +1193,7 @@ bool RedirectPreservesBody(int status_code, std::string_view method) noexcept {
     return false;
   case 301:
   case 302:
-    return !EqualsAsciiCaseInsensitive(method, "POST");
+    return method != "POST";
   case 307:
   case 308:
     return true;
@@ -1066,14 +1203,13 @@ bool RedirectPreservesBody(int status_code, std::string_view method) noexcept {
 }
 
 std::string RedirectMethod(int status_code, std::string_view method) {
-  std::string upper = UppercaseAscii(method);
   if (status_code == 303) {
-    return upper == "HEAD" ? "HEAD" : "GET";
+    return method == "HEAD" ? "HEAD" : "GET";
   }
-  if ((status_code == 301 || status_code == 302) && upper == "POST") {
+  if ((status_code == 301 || status_code == 302) && method == "POST") {
     return "GET";
   }
-  return upper;
+  return std::string(method);
 }
 
 void DisconnectHttpOperations(ApplicationRuntimeState& application) noexcept {
@@ -1087,13 +1223,38 @@ void DisconnectHttpOperations(ApplicationRuntimeState& application) noexcept {
 
 namespace huxerui {
 
-HttpResponseStream::HttpResponseStream(std::shared_ptr<detail::HttpOperation> operation)
+HttpBody::HttpBody(Bytes bytes) : value_(std::move(bytes)) {}
+
+HttpBody::HttpBody(const std::string& text) : HttpBody(std::string_view(text)) {}
+
+HttpBody::HttpBody(std::string_view text) {
+  const auto bytes = std::as_bytes(std::span(text.data(), text.size()));
+  std::get<Bytes>(value_).assign(bytes.begin(), bytes.end());
+}
+
+HttpBody::HttpBody(const char* text) : HttpBody(text ? std::string_view(text) : std::string_view{}) {
+  if (text == nullptr) {
+    throw std::invalid_argument("HuxerUI HTTP body text must not be null");
+  }
+}
+
+HttpBody HttpBody::FromStream(std::function<Task<IoResult<AsyncInputStream>>()> open,
+                              std::optional<std::uint64_t> content_length) {
+  if (!open) {
+    throw std::invalid_argument("HuxerUI HTTP upload requires a stream opener");
+  }
+  HttpBody body;
+  body.value_ = Stream{std::move(open), content_length};
+  return body;
+}
+
+HttpResponse::HttpResponse(std::shared_ptr<detail::HttpOperation> operation)
     : operation_(std::move(operation)), body_(detail::StreamAccess::MakeAsyncInputStream(operation_)) {}
 
-HttpResponseStream::HttpResponseStream(HttpResponseStream&& other) noexcept
+HttpResponse::HttpResponse(HttpResponse&& other) noexcept
     : operation_(std::move(other.operation_)), body_(std::move(other.body_)) {}
 
-HttpResponseStream& HttpResponseStream::operator=(HttpResponseStream&& other) noexcept {
+HttpResponse& HttpResponse::operator=(HttpResponse&& other) noexcept {
   if (this != &other) {
     operation_ = std::move(other.operation_);
     body_ = std::move(other.body_);
@@ -1101,34 +1262,42 @@ HttpResponseStream& HttpResponseStream::operator=(HttpResponseStream&& other) no
   return *this;
 }
 
-HttpResponseStream::~HttpResponseStream() = default;
+HttpResponse::~HttpResponse() = default;
 
-const std::string& HttpResponseStream::Url() const {
+const std::string& HttpResponse::Url() const {
   if (!operation_) {
-    throw std::logic_error("HuxerUI HTTP response stream has been moved from");
+    throw std::logic_error("HuxerUI HTTP response has been moved from");
   }
   return operation_->Url();
 }
 
-int HttpResponseStream::StatusCode() const {
+int HttpResponse::StatusCode() const {
   if (!operation_) {
-    throw std::logic_error("HuxerUI HTTP response stream has been moved from");
+    throw std::logic_error("HuxerUI HTTP response has been moved from");
   }
   return operation_->StatusCode();
 }
 
-std::span<const HttpHeader> HttpResponseStream::Headers() const {
+std::span<const HttpHeader> HttpResponse::Headers() const {
   if (!operation_) {
-    throw std::logic_error("HuxerUI HTTP response stream has been moved from");
+    throw std::logic_error("HuxerUI HTTP response has been moved from");
   }
   return operation_->Headers();
 }
 
-AsyncInputStream& HttpResponseStream::Body() {
+AsyncInputStream& HttpResponse::Body() {
   if (!operation_) {
-    throw std::logic_error("HuxerUI HTTP response stream has been moved from");
+    throw std::logic_error("HuxerUI HTTP response has been moved from");
   }
   return body_;
+}
+
+Task<IoResult<Bytes>> HttpResponse::ReadBytesAsync() {
+  return detail::StreamAccess::ReadBytesAsync(Body());
+}
+
+Task<IoResult<std::string>> HttpResponse::ReadStringAsync() {
+  return detail::StreamAccess::ReadStringAsync(Body());
 }
 
 HttpClient::HttpClient() : HttpClient(detail::CurrentApplicationRuntime()->http_transport) {}
@@ -1142,13 +1311,6 @@ Task<HttpResult<HttpResponse>> HttpClient::SendAsync(HttpRequest request, std::f
   HUXERUI_DISCARD(detail::RequireHttpApplication(application_));
   detail::ValidateHttpRequest(request);
   return detail::SendHttpRequest(application_, transport_, std::move(request), std::move(progress));
-}
-
-Task<HttpResult<HttpResponseStream>>
-HttpClient::SendStreamAsync(HttpRequest request, std::function<void(HttpProgress)> progress) const {
-  HUXERUI_DISCARD(detail::RequireHttpApplication(application_));
-  detail::ValidateHttpRequest(request);
-  return detail::OpenHttpStream(application_, transport_, std::move(request), true, std::move(progress));
 }
 
 } // namespace huxerui

@@ -14,7 +14,7 @@ The fork's `bd8fb056` layer-anchor transfer fix was removed during merge `c2f099
 
 ## Closed upstream pull requests
 
-The maintainer closed nine fork PRs; almost every one landed as an independent implementation, usually without a review comment.
+The maintainer closed these fork PRs; almost every one landed as an independent implementation, usually without a review comment.
 The fork tracks those upstream commits, so the corresponding preparation branches are retired; the exceptions are noted per row.
 
 | PR | Disposition | Upstream evidence |
@@ -30,6 +30,7 @@ The fork tracks those upstream commits, so the corresponding preparation branche
 | #193 | Closed by the maintainer without a review comment; implemented independently | `b235b074` |
 | #218 | Closed by the maintainer without a review comment; upstream adopted Cairo image-surface and shaped text-run caching | `7035dcae` |
 | #229 | Closed by the maintainer without a review comment; upstream adopted empty-damage GTK redraw skipping and `PlatformView` change tracking | `36b49d52` |
+| #234 | Closed by the maintainer without a review comment; upstream unified streaming HTTP requests/responses with `custom_method`, `HttpProxy` (`System`, `Direct`, `http://`), and `HttpRedirectPolicy` (without SOCKS/SOCKS5 proxies or Android raw-Socket WebDAV verb fallback) | `0780c244` |
 
 PRs #149 and #148 were closed by the fork after #150 absorbed them; #141 was later implemented upstream as `e0f49ceb`.
 PRs #139, #140, #138, and #118 were closed by the fork without an upstream equivalent.
@@ -53,6 +54,7 @@ PRs #139, #140, #138, and #118 were closed by the fork without an upstream equiv
 | #222 | `43f6079f` | Native Linux mcpp builds with the host sysroot (`/`) resolve distribution GTK 4 packages through host `pkg-config` while default xlings builds remain isolated. |
 
 The coverage registry records all merged PRs as covered. Upstream `c343f363` is integrated into `farna/main` (2026-12-09), adopting PRs #212, #213, #214, #216, #221, and #222 along with upstream's Linux rendering updates (`36b49d52` and `7035dcae`) and dropping the fork's superseded GSK render-node caching, native GPU primitives, fractional-Y translation split, and `120.0F` Linux wheel step override.
+Upstream `3fa4296a` (0.6.0) is integrated into `farna/main` (2026-12-11), adopting offscreen rendering and window snapshots (`e62db56f`) and the unified streaming HTTP client (`0780c244`) verbatim while removing the fork's superseded `HttpRequest::shared_body`, `SendStreamAsync`, `proxy_mode`/`proxy_url`, and PR #234 HTTP transport changes.
 
 ## Upstreamed installer work
 

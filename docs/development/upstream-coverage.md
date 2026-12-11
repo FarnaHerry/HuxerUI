@@ -7,8 +7,8 @@ Its purpose is to stop repeated audits and accidental re-submission of behavior 
 
 - Upstream remote: `upstream` (`https://github.com/HuxerUI/HuxerUI.git`).
 - Fork integration branch: `farna/main`.
-- Last merged upstream commit: `c343f363` (`fix(windows): avoid Direct2D text and shadow failures on Windows 7`).
-- Last audit date: 2026-12-09.
+- Last merged upstream commit: `3fa4296a` (`chore(release): bump version to 0.6.0`).
+- Last audit date: 2026-12-11.
 
 Line numbers and commit SHAs in this document are evidence at the baseline.
 Prefer symbol names and focused diff checks when the baseline moves.
@@ -83,6 +83,7 @@ That is a shell heuristic rather than a window state, so the framework cannot ma
 | Desktop floating windows | Upstream `17ba114b` adds `WindowChromeMode::None`, `transparent_background`, `always_on_top`, `activatable`, `pointer_pass_through`, `resizable`, application-level `WindowSupport()`, and a desktop lyrics example | The fork keeps its per-window contract: `WindowPresentation::Utility`, `WindowRequestResult`, `WindowNativeCapabilities`, `initial_position`, `SetPosition`, `SetClientSize`, `BeginMove`, and `WorkArea`. The duplicated stacking, pass-through, and activation entries were removed in favor of the upstream `SetAlwaysOnTop`/`SetPointerPassThrough`/`activatable` contract. Upstream's example and tests were adapted to that API; do not submit the fork API wholesale without an ownership decision. |
 | macOS per-key-window text input | Upstream lifecycle uses `window_.keyWindow`, but `ApplicationActiveChanged(bool active)` still passes only application-level active state to text input | `373ebdad` adds `active && window_.keyWindow && !input_blocked_` and blocked drag/drop checks. An upstream port keeps only the key-window gating; `input_blocked_` and the drag/drop checks are fork-only, and a native regression test is still missing. |
 | iOS app-target link closure | Upstream `dde77cf9` walks the declared `HUXERUI_LIBRARIES` graph transitively through `_huxerui_collect_library_dependencies` with cycle detection and collects those packages for resources, but it still does not read the app target's raw `LINK_LIBRARIES`/`INTERFACE_LINK_LIBRARIES` | `8fd9d0e1` still adds the app target's `LINK_LIBRARIES` transitive closure, `LINK_ONLY` handling, alias resolution, and `file(GENERATE)`. Its `-framework CoreMedia` addition serves the separate Lib-Camera and must be dropped from any upstream patch. Still fork-only. |
+| HTTP custom methods, per-request proxy, and redirect policy | Upstream `0780c244` unifies streaming `HttpBody`/`HttpResponse`, adds case-sensitive `HttpRequest::custom_method`, `HttpProxy` (`System`, `Direct`, `Custom` with `http://`), and `HttpRedirectPolicy` (`Follow`, `FollowSameOriginOnly`, `Manual`) with cross-origin credential stripping (`Authorization`, `Proxy-Authorization`, `Cookie`) | Adopted upstream `0780c244` verbatim on 2026-12-11; PR [#234](https://github.com/HuxerUI/HuxerUI/pull/234) was closed unmerged. Upstream rejects non-`http://` custom proxies (`socks://`/`socks5://`) with `HttpErrorCode::Unsupported` on all platforms, returns `HttpErrorCode::Unsupported` on Android when `HttpURLConnection.setRequestMethod` rejects WebDAV/non-standard verbs (`PROPFIND`, `MKCOL`, `PATCH`) without a raw `Socket`/`SSLSocket` fallback, returns `HttpErrorCode::Unsupported` for `Manual` on Web, and permits buffered-body replay on redirects. Re-layer SOCKS/SOCKS5 or Android WebDAV transport on top of 0.6.0 only if downstream applications need them. |
 
 ## Superseded upstream
 
@@ -92,6 +93,7 @@ These items should not be resubmitted because an upstream design change owns the
 |---|---|---|---|
 | Layer anchor transfer across structural replacement | `bd8fb056` | Upstream `1b227315` unified `FocusTarget` and presentation anchors through `ViewHandle`; anchor lifetime is owned by that handle instead of per-node mount identity. PR [#163](https://github.com/HuxerUI/HuxerUI/pull/163) was closed unmerged. | Do not resubmit. The fork fix was removed during merge `c2f099c1`; `TestAnchoredPresentationFollowsViewHandleAcrossReplacement` covers popup replacement with the unified handle. |
 | Backdrop and liquid-glass materials | `96a0b988` and follow-up fixes | Upstream `aece3744` (#206) adds cross-platform `Backdrop`, `BackdropFilter`, `BackdropShader`, and `DrawBackdropCommand` across all six backends, with liquid-glass moving to a separate library. | Adopted upstream and removed the fork's superseded `effects.h`, `LiquidGlass`, `GlassGroup`, `BackdropBlur`, `BackdropEffect`, `examples/liquid_glass`, component `backdrop_effect` fields, and fork-only glass renderers and tests on 2026-12-03. |
+| Immutable shared HTTP request body | `329d75e2` (`HttpRequest::shared_body`) | Upstream `0780c244` replaces `HttpRequest::body` (`Bytes`) with `HttpBody` supporting buffered values and `HttpBody::FromStream(...)` streaming uploads across all backends. | Adopted upstream `HttpBody` on 2026-12-11 and removed `HttpRequest::shared_body` and `BodyBytes()`. Do not reintroduce. |
 
 ## Checked and still fork-only
 
@@ -108,7 +110,6 @@ The list is a re-audit shortcut, not a roadmap or a promise to upstream every it
 | Window ownership and modality relationships | `6b34925e` and follow-up fixes | Fork-only capability |
 | Windowless startup (`AppOptions::create_initial_window`) | `a954965f`, `83617e66` | Fork-only capability |
 | Desktop touchpad paging | `00caf9a0` | Fork-only capability |
-| Immutable shared HTTP request body | `329d75e2` | Fork-only capability |
 | Unchanged-text measurement memo | `794c038`, `TextMeasurementMemo` | Removed in favor of upstream's platform paragraph cache (`ad28dd34`). Do not reintroduce a second cache layer at the mounted node. |
 | Pager release-distance and velocity thresholds | `329d75e2` | Fork-only interaction choice; the upstream author confirmed that configurable tuning will be opened later (2026-11-11). Do not submit a separate PR. |
 | Optional X11 linkage across CMake and mcpp | `ad73d2b7` | Fork-only Linux placement support. Pointer pass-through uses upstream GDK input regions. |
