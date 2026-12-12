@@ -1091,12 +1091,14 @@ private:
 };
 
 UINT HtmlFormat() { return RegisterClipboardFormatW(L"HTML Format"); }
+
 UINT PngFormat() { return RegisterClipboardFormatW(L"PNG"); }
 
 class ClipboardAccess {
 public:
   explicit ClipboardAccess(HWND window) : opened_(window && OpenClipboard(window)) {}
   ~ClipboardAccess() { if (opened_) CloseClipboard(); }
+
   explicit operator bool() const noexcept { return opened_; }
 
 private:
@@ -1535,6 +1537,7 @@ public:
   }
 
   bool SupportsMultipleWindows() const noexcept override { return true; }
+
   WindowCapabilities QueryWindowSupport() const noexcept override {
 #if defined(HUXERUI_WINDOWS_7_COMPAT)
     const HMODULE composition = LoadLibraryW(L"dcomp.dll");
@@ -1550,7 +1553,9 @@ public:
         .pointer_pass_through = true,
     };
   }
+
   std::unique_ptr<UiWindow> CreateUiWindow(ViewFactory content, const WindowOptions& options) override;
+
   int Run();
 
   void ReportFailure(std::exception_ptr failure) {
@@ -1564,6 +1569,7 @@ public:
   void Start(const Application& application, ApplicationActivation activation) {
     InitializeApplication(application, std::move(activation));
   }
+
   /// Aggregates visible, non-minimized process windows, including windows created outside HuxerUI.
   /// The facilities tool window is excluded; call on the Win32 application thread after native state changes.
   void UpdateLifecycleState() {
@@ -1584,6 +1590,7 @@ public:
     }, reinterpret_cast<LPARAM>(&lifecycle));
     Runtime::UpdateApplicationLifecycleState(lifecycle);
   }
+
   PlatformClipboard* Clipboard() noexcept override {
     return this;
   }

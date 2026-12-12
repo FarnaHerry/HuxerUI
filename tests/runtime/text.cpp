@@ -20,16 +20,6 @@ View AttributedParagraphApp() {
   }).With(Enabled{paragraph_enabled});
 }
 
-class ParagraphClipboard final : public PlatformClipboard {
-public:
-  std::optional<std::string> ReadText() override { return text; }
-  bool WriteText(std::string_view value) override {
-    text = value;
-    return true;
-  }
-  std::optional<std::string> text;
-};
-
 class ParagraphPlatform final : public TestPlatform {
 public:
   std::unique_ptr<detail::TextLayoutBackend> CreatePlatformTextLayout(
@@ -37,6 +27,7 @@ public:
     ++layouts;
     return TestPlatform::CreatePlatformTextLayout(text, style, width, options);
   }
+
   TextLayoutMetrics MeasureText(const AttributedText& text, const TextStyle& style, float width,
       const TextLayoutOptions& options) override {
     ++measurements;
@@ -55,6 +46,7 @@ public:
     result.size.width *= layout_scale;
     return result;
   }
+
   std::unique_ptr<detail::TextLayoutBackend> CreatePlatformTextLayout(
       const AttributedText& text, const TextStyle& style, float width, const TextLayoutOptions& options) override {
     class ScaledLayout final : public detail::TextLayoutBackend {
@@ -328,7 +320,7 @@ TEST_CASE("TextOverflowReusesLayoutWhenOnlyOmittedColorsChange") {
 
 TEST_CASE("TextOverflowPreservesSourceOffsetsAndLinkSemantics") {
   ParagraphPlatform platform;
-  ParagraphClipboard clipboard;
+  MemoryClipboard clipboard;
   platform.platform_clipboard = &clipboard;
   const auto source = AttributedText::FromRanges("Alignment.md", {},
       {{{3, 8}, Uri("https://example.com/hidden")}, {{8, 12}, Uri("https://example.com/extension")}});
@@ -474,7 +466,7 @@ TEST_CASE("AttributedParagraphLinksUseTypedPointerKeyboardAndSemanticActions") {
 TEST_CASE("AttributedParagraphDragSelectionDoesNotActivateLinks") {
   ResetParagraph();
   ParagraphPlatform platform;
-  ParagraphClipboard clipboard;
+  MemoryClipboard clipboard;
   platform.platform_clipboard = &clipboard;
   UiWindow runtime{AttributedParagraphApp, platform};
   runtime.SetWindowMetrics({.viewport = {220.0F, 100.0F}});
@@ -540,7 +532,7 @@ TEST_CASE("AttributedParagraphPaintOnlyChangesKeepMeasuredAncestors") {
 TEST_CASE("AttributedParagraphShiftClickExtendsExistingSelection") {
   ResetParagraph();
   ParagraphPlatform platform;
-  ParagraphClipboard clipboard;
+  MemoryClipboard clipboard;
   platform.platform_clipboard = &clipboard;
   UiWindow runtime{AttributedParagraphApp, platform};
   runtime.SetWindowMetrics({.viewport = {220.0F, 100.0F}});
@@ -561,7 +553,7 @@ TEST_CASE("AttributedParagraphLongPressSelectsWithoutActivatingLink") {
   ResetParagraph();
   ParagraphPlatform platform;
   platform.platform_resources = BuiltinTestResources();
-  ParagraphClipboard clipboard;
+  MemoryClipboard clipboard;
   platform.platform_clipboard = &clipboard;
   UiWindow runtime{AttributedParagraphApp, platform};
   runtime.SetWindowMetrics({.viewport = {220.0F, 100.0F}});
@@ -578,7 +570,7 @@ TEST_CASE("AttributedParagraphLongPressSelectsWithoutActivatingLink") {
 TEST_CASE("AttributedParagraphDoubleClickSelectsLinkWordWithoutSecondActivation") {
   ResetParagraph();
   ParagraphPlatform platform;
-  ParagraphClipboard clipboard;
+  MemoryClipboard clipboard;
   platform.platform_clipboard = &clipboard;
   UiWindow runtime{AttributedParagraphApp, platform};
   runtime.SetWindowMetrics({.viewport = {220.0F, 100.0F}});

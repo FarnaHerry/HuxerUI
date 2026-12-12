@@ -1029,14 +1029,19 @@ public:
     TestPlatform::RequestWindowCommand(command);
     if (command == WindowCommand::Close) huxerui::UiWindow::CloseWindow();
   }
+
   bool SetWindowAlwaysOnTop(bool enabled) override {
     always_on_top_requests.push_back(enabled);
     return true;
   }
+
   bool SetWindowPointerPassThrough(bool enabled) override {
     pass_through_requests.push_back(enabled);
     return true;
   }
+
+  bool UsesSystemMenuBar() const noexcept override { return uses_system_menu_bar; }
+
   void Frame() { huxerui::UiWindow::BuildFrame(); }
 
   Result<Bitmap, SnapshotError> CaptureClientFrame(const RenderFrame& frame, Size viewport, float scale) override {
@@ -1047,6 +1052,7 @@ public:
   std::vector<bool> always_on_top_requests;
   std::vector<bool> pass_through_requests;
   std::function<Result<Bitmap, SnapshotError>(const RenderFrame&, Size, float)> capture_client_frame;
+  bool uses_system_menu_bar = false;
 
 private:
   int& destroyed_;
@@ -1056,8 +1062,11 @@ class OwnedWindowPlatform final : public TestPlatform {
 public:
   using TestPlatform::TestPlatform;
   ~OwnedWindowPlatform() override { huxerui::Runtime::Retire(); }
+
   bool SupportsMultipleWindows() const noexcept override { return true; }
+
   WindowCapabilities QueryWindowSupport() const noexcept override { return window_support; }
+
   std::unique_ptr<huxerui::UiWindow> CreateUiWindow(ViewFactory content, const WindowOptions& options) override {
     ++creations;
     if (before_create) before_create();
@@ -1189,8 +1198,394 @@ TEST_CASE("RuntimeOpenWindowReclaimsRetiredHostsBeforeApplicationShutdown") {
   REQUIRE_FALSE(child.IsOpen());
   REQUIRE_FALSE(grandchild.IsOpen());
   REQUIRE(platform.application_quit_requests == 0);
-
 }
+
+TEST_CASE("Menu bars keep shortcuts and editor commands in their own window") {
+  class MenuClipboard final : public PlatformClipboard {
+  public:
+    std::optional<std::string> ReadText() override { return text; }
+    bool WriteText(std::string_view value) override { text = value; return true; }
+    std::optional<std::string> text;
+  } clipboard;
+
+  OwnedWindowPlatform platform;
+  platform.platform_clipboard = &clipboard;
+  platform.platform_resources = BuiltinTestResources();
+  int first_calls = 0;
+  int document_calls = 0;
+  const KeyModifiers modifiers{.control = true};
+  Application application(EmptyOwnedWindow, {.show_debug_overlay = false});
+  RuntimeLifetime runtime(application, platform);
+  std::optional<ViewHandle> editor;
+  auto enabled = State(true);
+  auto app = UseApplication();
+  const auto first_document = app.OpenWindow([&] {
+    return MenuBar({MenuItem("File", {MenuItem("Save", [&] { ++first_calls; }).Shortcut(Key::S, modifiers)})});
+  });
+  const auto document = app.OpenWindow([&] {
+    editor = UseViewHandle();
+    return Column {
+      WindowTitleBar {
+        MenuBar({
+            MenuItem("Edit", {MenuItem(TextEditingAction::Copy)}),
+            MenuItem("File", {MenuItem("Save", [&] { ++document_calls; }).Enabled(enabled.Get())
+                                  .Shortcut(Key::S, modifiers)}),
+        }),
+        Spacer(),
+      },
+      TextField(TextEditingValue{"document", {0, 8}, std::nullopt}).With(*editor),
+    };
+  }, {.chrome_mode = WindowChromeMode::Custom});
+  REQUIRE(first_document.IsOpen());
+  REQUIRE(document.IsOpen());
+  auto& first = *platform.windows[0];
+  auto& second = *platform.windows[1];
+  second.SetWindowMetrics({.viewport = {520, 360}, .title_bar = WindowTitleBarMetrics{.height = 40}});
+  first.Frame();
+  second.Frame();
+
+  const KeyEvent save{.type = KeyEventType::Down, .key = Key::S, .modifiers = modifiers};
+  REQUIRE(first.HandleKeyEvent(save));
+  REQUIRE(second.HandleKeyEvent(save));
+  CHECK(first_calls == 1);
+  CHECK(document_calls == 1);
+  enabled = false;
+  second.Frame();
+  CHECK_FALSE(second.HandleKeyEvent(save));
+  CHECK(document_calls == 1);
+
+  SECTION("Opening the menu with the keyboard preserves the editing target") {
+    REQUIRE(editor->RequestFocus());
+    REQUIRE(second.HandleKeyEvent({KeyEventType::Down, Key::F10}));
+    second.Frame();
+    REQUIRE(second.HandleKeyEvent({KeyEventType::Down, Key::Enter}));
+    CHECK(clipboard.text == "document");
+  }
+
+  SECTION("Clicking a heading preserves the editing target") {
+    REQUIRE(editor->RequestFocus());
+    const Point heading{12.0F, 20.0F};
+    CHECK_FALSE(second.IsWindowDragRegion(heading));
+    CHECK(second.IsWindowDragRegion({440.0F, 20.0F}));
+    second.HandlePointerEvent({PointerEventType::Down, 1, heading, PointerDeviceKind::Mouse,
+                               PointerButton::Primary, PointerButton::Primary});
+    second.HandlePointerEvent({PointerEventType::Up, 1, heading, PointerDeviceKind::Mouse, PointerButton::Primary});
+    second.Frame();
+    REQUIRE(second.HandleKeyEvent({KeyEventType::Down, Key::Enter}));
+    CHECK(clipboard.text == "document");
+  }
+
+  SECTION("Arrow keys switch between top-level menus") {
+    enabled = true;
+    second.Frame();
+    REQUIRE(second.HandleKeyEvent({KeyEventType::Down, Key::F10}));
+    second.Frame();
+    REQUIRE(second.HandleKeyEvent({KeyEventType::Down, Key::ArrowRight}));
+    second.Frame();
+    REQUIRE(second.HandleKeyEvent({KeyEventType::Down, Key::Enter}));
+    CHECK(document_calls == 2);
+  }
+}
+
+TEST_CASE("A window rejects duplicate menu declarations and shortcut ownership") {
+  OwnedWindowPlatform platform;
+  Application application(EmptyOwnedWindow, {.show_debug_overlay = false});
+  RuntimeLifetime runtime(application, platform);
+  auto app = UseApplication();
+  SECTION("Two menu bars cannot own the same window") {
+    const auto window = app.OpenWindow([] {
+      return Row {MenuBar({}), MenuBar({})};
+    });
+    REQUIRE(window.IsOpen());
+    CHECK_THROWS_AS(platform.windows[0]->Frame(), std::logic_error);
+  }
+  SECTION("A menu item and an explicit window shortcut cannot use the same key") {
+    const auto window = app.OpenWindow([] {
+      UseWindow().OnShortcut(Key::F8, {}, [] { return true; });
+      return MenuBar({MenuItem("File", {MenuItem("Save", [] {}).Shortcut(Key::F8)})});
+    });
+    REQUIRE(window.IsOpen());
+    CHECK_THROWS_AS(platform.windows[0]->Frame(), std::logic_error);
+  }
+}
+
+TEST_CASE("An in-window menu bar uses F10 after the application shortcut") {
+  OwnedWindowPlatform platform;
+  platform.platform_resources = BuiltinTestResources();
+  bool consume = true;
+  int shortcut_calls = 0;
+  int menu_calls = 0;
+  Application application(EmptyOwnedWindow, {.show_debug_overlay = false});
+  RuntimeLifetime runtime(application, platform);
+  const auto window = UseApplication().OpenWindow([&] {
+    UseWindow().OnShortcut(Key::F10, {}, [&] {
+      ++shortcut_calls;
+      return consume;
+    });
+    return MenuBar({MenuItem("File", {MenuItem("Run", [&] { ++menu_calls; })})});
+  });
+  REQUIRE(window.IsOpen());
+  auto& host = *platform.windows[0];
+  const KeyEvent f10{KeyEventType::Down, Key::F10};
+  const KeyEvent enter{KeyEventType::Down, Key::Enter};
+  host.Frame();
+  REQUIRE(host.HandleKeyEvent(f10));
+  host.Frame();
+  CHECK_FALSE(host.HandleKeyEvent(enter));
+  CHECK(menu_calls == 0);
+
+  consume = false;
+  REQUIRE(host.HandleKeyEvent(f10));
+  host.Frame();
+  REQUIRE(host.HandleKeyEvent(enter));
+  CHECK(shortcut_calls == 2);
+  CHECK(menu_calls == 1);
+}
+
+TEST_CASE("In-window menu bar headings highlight while hovered or expanded") {
+  TestPlatform platform;
+  platform.platform_resources = BuiltinTestResources();
+  static const Color highlight = Color::Rgb(12, 90, 160, 0.16F);
+  static const Color shortcut_color = Color::Rgb(150, 72, 18);
+  static int actions = 0;
+  actions = 0;
+  UiWindow runtime([]() -> View {
+    MenuStyle style;
+    style.shortcut_foreground = shortcut_color;
+    style.shortcut_spacing = 28.0F;
+    style.minimum_width = 0.0F;
+    style.item_indication.hover = IndicationLayer{.fill = highlight, .enter = SnapSpec{}, .exit = SnapSpec{}};
+    return MaterialTheme {
+      Theme {
+        ThemeDefinition{}.Set(style),
+        Column {
+          MenuBar({
+              MenuItem("File", {MenuItem("Run", [] { ++actions; }).Shortcut(Key::R, {.control = true})}),
+              MenuItem("Edit", {MenuItem("Copy", [] {})}),
+          }),
+          Spacer().With(Grow(1.0F)),
+        },
+      },
+    };
+  }, platform);
+  runtime.SetWindowMetrics({.viewport = {320.0F, 180.0F}});
+  const auto find_fill = [&](Color color) -> std::optional<Rect> {
+    return FindPresentedRectWithColor(runtime.BuildFrame(), color);
+  };
+  const auto expanded_state = [&](std::string_view label) -> std::optional<bool> {
+    const auto& frame = runtime.LastCommit().semantic_frame;
+    if (!frame) return std::nullopt;
+    const SemanticNode* node = FindSemanticNode(*frame, SemanticRole::MenuItem, label);
+    return node ? node->expanded : std::nullopt;
+  };
+  const auto find_mounted_heading_expanded = [&](std::string_view label) -> std::optional<bool> {
+    const auto visit = [&](const auto& self, const detail::MountedNode* node) -> std::optional<bool> {
+      if (!node) return std::nullopt;
+      if (node->author_semantics && node->author_semantics->role == SemanticRole::MenuItem &&
+          node->author_semantics->label == label) {
+        return node->author_semantics->expanded;
+      }
+      for (const auto& child : node->children) {
+        if (const auto found = self(self, child.get())) return found;
+      }
+      return std::nullopt;
+    };
+    return visit(visit, runtime.RootNode());
+  };
+
+  CHECK_FALSE(find_fill(MaterialLightThemeSpec().colors.primary).has_value());
+  CHECK_FALSE(find_fill(highlight).has_value());
+  CHECK(expanded_state("File") == std::optional<bool>{false});
+  CHECK(expanded_state("Edit") == std::optional<bool>{false});
+
+  runtime.HandlePointerEvent({PointerEventType::Move, 0, {20.0F, 16.0F}, PointerDeviceKind::Mouse});
+  CHECK(find_fill(highlight).has_value());
+  runtime.HandlePointerEvent({PointerEventType::Move, 0, {120.0F, 100.0F}, PointerDeviceKind::Mouse});
+  CHECK_FALSE(find_fill(highlight).has_value());
+
+  REQUIRE(runtime.HandleKeyEvent({KeyEventType::Down, Key::Tab}));
+  {
+    const FlattenedScene& focused = runtime.BuildFrame();
+    std::vector<Transform2D> transforms{Transform2D{}};
+    std::optional<Rect> active_clip;
+    std::optional<Rect> focus_ring;
+    for (const PaintCommand& command : focused.Commands()) {
+      if (const auto* push = std::get_if<PushTransformCommand>(&command)) {
+        transforms.push_back(detail::ComposeTransform(transforms.back(), push->transform));
+      } else if (std::holds_alternative<PopTransformCommand>(command)) {
+        transforms.pop_back();
+      } else if (const auto* clip = std::get_if<PushClipCommand>(&command)) {
+        active_clip = detail::TransformBounds(transforms.back(), clip->rect);
+      } else if (const auto* border = std::get_if<DrawBorderCommand>(&command)) {
+        focus_ring = detail::TransformBounds(transforms.back(), border->rect);
+        break;
+      }
+    }
+    REQUIRE(focus_ring.has_value());
+    REQUIRE(active_clip.has_value());
+    CHECK(focus_ring->x >= active_clip->x);
+    CHECK(focus_ring->y >= active_clip->y);
+    CHECK(focus_ring->x + focus_ring->width <= active_clip->x + active_clip->width);
+    CHECK(focus_ring->y + focus_ring->height <= active_clip->y + active_clip->height);
+  }
+
+  REQUIRE(runtime.HandleKeyEvent({KeyEventType::Down, Key::F10}));
+  const std::optional<Rect> file_highlight = find_fill(highlight);
+  REQUIRE(file_highlight.has_value());
+  CHECK(find_mounted_heading_expanded("File") == std::optional<bool>{true});
+  CHECK(find_mounted_heading_expanded("Edit") == std::optional<bool>{false});
+  const FlattenedScene& open_scene = runtime.BuildFrame();
+  CHECK(std::ranges::any_of(open_scene.Commands(), [&](const PaintCommand& command) {
+    const auto* text = std::get_if<DrawTextCommand>(&command);
+    return text && text->text.PlainText() == "Ctrl+R" && text->style.foreground == shortcut_color &&
+           text->style.font.Size() == MaterialLightThemeSpec().typography.body_small;
+  }));
+  const std::optional<Rect> run_rect = FindPresentedTextRect(open_scene, "Run");
+  const std::optional<Rect> shortcut_rect = FindPresentedTextRect(open_scene, "Ctrl+R");
+  REQUIRE(run_rect.has_value());
+  REQUIRE(shortcut_rect.has_value());
+  CHECK(shortcut_rect->x - (run_rect->x + run_rect->width) >= 28.0F);
+
+  REQUIRE(runtime.HandleKeyEvent({KeyEventType::Down, Key::ArrowRight}));
+  const std::optional<Rect> edit_highlight = find_fill(highlight);
+  REQUIRE(edit_highlight.has_value());
+  CHECK(edit_highlight->x > file_highlight->x);
+  CHECK(find_mounted_heading_expanded("File") == std::optional<bool>{false});
+  CHECK(find_mounted_heading_expanded("Edit") == std::optional<bool>{true});
+
+  const Point file_center{file_highlight->x + file_highlight->width * 0.5F,
+                          file_highlight->y + file_highlight->height * 0.5F};
+  runtime.HandlePointerEvent({PointerEventType::Down, 1, file_center, PointerDeviceKind::Mouse,
+                              PointerButton::Primary, PointerButton::Primary});
+  runtime.HandlePointerEvent({PointerEventType::Up, 1, file_center, PointerDeviceKind::Mouse,
+                              PointerButton::Primary});
+  CHECK(find_fill(highlight) == file_highlight);
+  CHECK(find_mounted_heading_expanded("File") == std::optional<bool>{true});
+  CHECK(find_mounted_heading_expanded("Edit") == std::optional<bool>{false});
+
+  REQUIRE(runtime.HandleKeyEvent({KeyEventType::Down, Key::Enter}));
+  CHECK(actions == 1);
+  CHECK_FALSE(find_fill(highlight).has_value());
+  CHECK(expanded_state("File") == std::optional<bool>{false});
+
+  REQUIRE(runtime.HandleKeyEvent({KeyEventType::Down, Key::F10}));
+  CHECK(find_fill(highlight).has_value());
+  REQUIRE(runtime.HandleKeyEvent({KeyEventType::Down, Key::Escape}));
+  CHECK_FALSE(find_fill(highlight).has_value());
+
+  REQUIRE(runtime.HandleKeyEvent({KeyEventType::Down, Key::F10}));
+  CHECK(find_fill(highlight).has_value());
+  runtime.HandlePointerEvent({PointerEventType::Down, 2, {300.0F, 160.0F}, PointerDeviceKind::Mouse,
+                              PointerButton::Primary, PointerButton::Primary});
+  runtime.HandlePointerEvent({PointerEventType::Up, 2, {300.0F, 160.0F}, PointerDeviceKind::Mouse,
+                              PointerButton::Primary});
+  CHECK_FALSE(find_fill(highlight).has_value());
+
+  TestPlatform invalid_platform;
+  invalid_platform.platform_resources = BuiltinTestResources();
+  UiWindow invalid_spacing([]() -> View {
+    MenuStyle style;
+    style.shortcut_spacing = -1.0F;
+    return Theme {
+      ThemeDefinition{}.Set(style),
+      MenuBar({MenuItem("File", {MenuItem("Run", [] {}).Shortcut(Key::R, {.control = true})})}),
+    };
+  }, invalid_platform);
+  invalid_spacing.SetWindowMetrics({.viewport = {320.0F, 180.0F}});
+  invalid_spacing.BuildFrame();
+  CHECK_THROWS_AS(invalid_spacing.HandleKeyEvent({KeyEventType::Down, Key::F10}), std::invalid_argument);
+}
+
+TEST_CASE("An open menu bar keeps focus and uses updated commands after recomposition") {
+  const bool nested = GENERATE(false, true);
+  OwnedWindowPlatform platform;
+  platform.platform_resources = BuiltinTestResources();
+  int invoked_revision = -1;
+  Application application(EmptyOwnedWindow, {.show_debug_overlay = false});
+  RuntimeLifetime runtime(application, platform);
+  auto revision = State(0);
+  const auto window = UseApplication().OpenWindow([&] {
+    const int current_revision = revision.Get();
+    MenuItem run("Run", [&, current_revision] { invoked_revision = current_revision; });
+    return Column {
+      MenuBar({MenuItem("File", {nested ? MenuItem("More", {std::move(run)}) : std::move(run)})}),
+      Text(std::to_string(current_revision)),
+    };
+  });
+  REQUIRE(window.IsOpen());
+  auto& host = *platform.windows[0];
+  host.Frame();
+  REQUIRE(host.HandleKeyEvent({KeyEventType::Down, Key::F10}));
+  host.Frame();
+  if (nested) {
+    REQUIRE(host.HandleKeyEvent({KeyEventType::Down, Key::ArrowRight}));
+    host.Frame();
+  }
+
+  revision = 1;
+  host.Frame();
+  host.Frame();
+  REQUIRE(host.HandleKeyEvent({KeyEventType::Down, Key::Enter}));
+  CHECK(invoked_revision == 1);
+}
+
+#if defined(__APPLE__) && TARGET_OS_OSX
+TEST_CASE("macOS application and window menus keep their shortcut ownership") {
+  OwnedWindowPlatform platform;
+  int application_calls = 0;
+  int fallback_calls = 0;
+  int window_calls = 0;
+  constexpr KeyModifiers command{.meta = true};
+  Application application(EmptyOwnedWindow, {
+      .show_debug_overlay = false,
+      .menu_bar = {
+          MenuItem("Application", {MenuItem("Settings", [&] { ++application_calls; }).Shortcut(Key::F8, command)})
+              .Role(MenuRole::Application),
+          MenuItem("File", {MenuItem("New Window", [&] { ++fallback_calls; }).Shortcut(Key::N, command)}),
+      },
+  });
+  RuntimeLifetime runtime(application, platform);
+  auto app = UseApplication();
+
+  SECTION("The fallback shortcut returns when a window removes its menu") {
+    auto show_menu = State(true);
+    const auto window = app.OpenWindow([&] {
+      if (!show_menu.Get()) return View{};
+      return MenuBar({MenuItem("File", {MenuItem("New Note", [&] { ++window_calls; }).Shortcut(Key::N, command)})});
+    });
+    REQUIRE(window.IsOpen());
+    auto& host = *platform.windows[0];
+    host.uses_system_menu_bar = true;
+    host.Frame();
+
+    const KeyEvent new_item{.type = KeyEventType::Down, .key = Key::N, .modifiers = command};
+    const KeyEvent settings{.type = KeyEventType::Down, .key = Key::F8, .modifiers = command};
+    CHECK(host.HandleKeyEvent(new_item));
+    CHECK(host.HandleKeyEvent(settings));
+    CHECK(window_calls == 1);
+    CHECK(application_calls == 1);
+    CHECK(fallback_calls == 0);
+
+    show_menu = false;
+    host.Frame();
+    CHECK(host.HandleKeyEvent(new_item));
+    CHECK(host.HandleKeyEvent(settings));
+    CHECK(window_calls == 1);
+    CHECK(application_calls == 2);
+    CHECK(fallback_calls == 1);
+  }
+
+  SECTION("A window menu cannot claim a shared application shortcut") {
+    const auto window = app.OpenWindow([command] {
+      return MenuBar({MenuItem("File", {MenuItem("Save", [] {}).Shortcut(Key::F8, command)})});
+    });
+    REQUIRE(window.IsOpen());
+    auto& host = *platform.windows[0];
+    host.uses_system_menu_bar = true;
+    CHECK_THROWS_AS(host.Frame(), std::logic_error);
+  }
+}
+#endif
 
 TEST_CASE("A host window session survives replacing its UI attachment") {
   OwnedWindowPlatform platform;

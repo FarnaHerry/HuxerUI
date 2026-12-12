@@ -7,8 +7,8 @@ Its purpose is to stop repeated audits and accidental re-submission of behavior 
 
 - Upstream remote: `upstream` (`https://github.com/HuxerUI/HuxerUI.git`).
 - Fork integration branch: `farna/main`.
-- Last merged upstream commit: `3fa4296a` (`chore(release): bump version to 0.6.0`).
-- Last audit date: 2026-12-11.
+- Last merged upstream commit: `30c54ab4` (`ci(release): parallelize SDK builds, add compiler caches, and speed up CMake tests`, `v0.6.1`).
+- Last audit date: 2026-12-12.
 
 Line numbers and commit SHAs in this document are evidence at the baseline.
 Prefer symbol names and focused diff checks when the baseline moves.

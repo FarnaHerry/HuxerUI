@@ -55,6 +55,7 @@ PRs #139, #140, #138, and #118 were closed by the fork without an upstream equiv
 
 The coverage registry records all merged PRs as covered. Upstream `c343f363` is integrated into `farna/main` (2026-12-09), adopting PRs #212, #213, #214, #216, #221, and #222 along with upstream's Linux rendering updates (`36b49d52` and `7035dcae`) and dropping the fork's superseded GSK render-node caching, native GPU primitives, fractional-Y translation split, and `120.0F` Linux wheel step override.
 Upstream `3fa4296a` (0.6.0) is integrated into `farna/main` (2026-12-11), adopting offscreen rendering and window snapshots (`e62db56f`) and the unified streaming HTTP client (`0780c244`) verbatim while removing the fork's superseded `HttpRequest::shared_body`, `SendStreamAsync`, `proxy_mode`/`proxy_url`, and PR #234 HTTP transport changes.
+Upstream `30c54ab4` (`v0.6.1`, 2026-12-12) is integrated into `farna/main`, adopting `MenuBar` / macOS application menus (`4ec5c94a`, `3dd5333c`), runtime test and documentation reorganization (`05614011`), `[[nodiscard]]` style normalization (`e12a4f4c`), SDK build/installer updates, and refreshed prebuilt host tools while retaining fork-only window relationships, utility geometry/placement, touchpad `Pager` tests (moved into [tests/runtime/pager.cpp](../../tests/runtime/pager.cpp)), and GTK `PlatformView` docs.
 
 ## Upstreamed installer work
 

@@ -1,5 +1,7 @@
 #include "runtime_test_support.h"
 
+#include <numeric>
+
 namespace huxerui::test {
 
 int virtual_item_factory_calls = 0;
@@ -257,7 +259,7 @@ private:
       initialized = true;
     }
 
-    [[nodiscard]] std::size_t FirstIndexInRow(std::size_t row) const {
+    std::size_t FirstIndexInRow(std::size_t row) const {
       const auto found =
           std::find_if(cells.begin(), cells.end(), [row](const GridCell& cell) { return cell.row >= row; });
       return found == cells.end() ? cells.size() : static_cast<std::size_t>(found - cells.begin());

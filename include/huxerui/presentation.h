@@ -11,7 +11,9 @@
 #include <vector>
 
 #include <huxerui/animation.h>
+#include <huxerui/clipboard.h>
 #include <huxerui/color.h>
+#include <huxerui/event.h>
 #include <huxerui/geometry.h>
 #include <huxerui/indication.h>
 #include <huxerui/layer.h>
@@ -31,6 +33,7 @@ class BottomSheetService;
 class DialogExtension;
 class DialogService;
 class MenuService;
+struct MenuBarModel;
 class SystemTrayService;
 class PopupService;
 class SnackBarService;
@@ -283,6 +286,8 @@ struct MenuStyle {
   VisualFill background = Color::White();
   /// Default item label color.
   Color foreground = Color::Rgb(31, 35, 40);
+  /// Default item shortcut label color.
+  Color shortcut_foreground = Color::Rgb(87, 96, 106, 0.68F);
   /// Default item icon tint.
   Color icon_tint = Color::Rgb(31, 35, 40);
   /// Item hover, press, focus, and disabled indication.
@@ -304,6 +309,8 @@ struct MenuStyle {
   EdgeInsets item_padding = EdgeInsets::Symmetric(12.0F, 8.0F);
   /// Spacing between an item's icon, label, state, and submenu indicator in DIPs.
   float item_content_spacing = 8.0F;
+  /// Minimum spacing between an item's content and its shortcut label in DIPs.
+  float shortcut_spacing = 24.0F;
   /// Item icon size in DIPs.
   float icon_size = 18.0F;
   /// Menu surface shadow.
@@ -343,6 +350,7 @@ class ToastHandle {
 public:
   /// Presents a localized message and returns its new LayerId.
   LayerId Show(StringVariant message, ToastOptions options = {}) const;
+
   /// Dismisses a matching Toast and returns false for a stale identifier.
   bool Dismiss(LayerId id) const;
 
@@ -428,7 +436,7 @@ struct DialogOptions {
 class DialogContext {
 public:
   /// Returns the owning Dialog's LayerId.
-  [[nodiscard]] LayerId Id() const noexcept {
+  LayerId Id() const noexcept {
     return id_;
   }
 
@@ -470,6 +478,7 @@ public:
       std::function<void()> on_positive_click = {},
       DialogOptions options = {}
   ) const;
+
   /// Presents a standard Dialog with positive and negative actions and returns its LayerId.
   LayerId Show(
       StringVariant title,
@@ -480,8 +489,10 @@ public:
       std::function<void()> on_negative_click = {},
       DialogOptions options = {}
   ) const;
+
   /// Presents custom Dialog content that does not need its owning context.
   LayerId Show(ViewFactory content, DialogOptions options = {}) const;
+
   /// Presents custom Dialog content with access to its owning context.
   LayerId Show(DialogFactory content, DialogOptions options = {}) const;
 
@@ -499,6 +510,7 @@ public:
 
   /// Replaces custom Dialog content and returns false for a stale identifier.
   bool Update(LayerId id, ViewFactory content) const;
+
   /// Replaces context-aware custom Dialog content and returns false for a stale identifier.
   bool Update(LayerId id, DialogFactory content) const;
 
@@ -547,7 +559,7 @@ struct BottomSheetOptions {
 class BottomSheetContext {
 public:
   /// Returns the owning BottomSheet's LayerId.
-  [[nodiscard]] LayerId Id() const noexcept {
+  LayerId Id() const noexcept {
     return id_;
   }
 
@@ -585,6 +597,7 @@ class BottomSheetHandle {
 public:
   /// Presents content that does not need its owning context and returns its LayerId.
   LayerId Show(ViewFactory content, BottomSheetOptions options = {}) const;
+
   /// Presents content with access to its owning context and returns its LayerId.
   LayerId Show(BottomSheetFactory content, BottomSheetOptions options = {}) const;
 
@@ -735,7 +748,7 @@ struct MenuOptions {
 class PopupContext {
 public:
   /// Returns the owning Popup's LayerId.
-  [[nodiscard]] LayerId Id() const noexcept {
+  LayerId Id() const noexcept {
     return id_;
   }
 
@@ -768,22 +781,28 @@ public:
   /// Presents content relative to a mounted target and returns its LayerId.
   /// @throws std::logic_error If the target is unavailable or belongs to another window.
   LayerId Show(const ViewHandle& target, ViewFactory content, PopupOptions options = {}) const;
+
   /// Presents context-aware content relative to the tracked anchor and returns its LayerId.
   LayerId Show(const ViewHandle& target, PopupFactory content, PopupOptions options = {}) const;
+
   /// Presents content relative to node-local bounds associated with the tracked anchor.
   /// The bounds may extend outside the anchor View.
   LayerId ShowAtAnchor(
       const ViewHandle& target, Rect local_anchor, ViewFactory content, PopupOptions options = {}
   ) const;
+
   /// Presents context-aware content relative to node-local bounds associated with the tracked anchor.
   /// The bounds may extend outside the anchor View.
   LayerId ShowAtAnchor(
       const ViewHandle& target, Rect local_anchor, PopupFactory content, PopupOptions options = {}
   ) const;
+
   /// Replaces anchored Popup content and returns false for a stale identifier.
   bool Update(LayerId id, ViewFactory content) const;
+
   /// Replaces context-aware anchored Popup content and returns false for a stale identifier.
   bool Update(LayerId id, PopupFactory content) const;
+
   /// Repositions a Popup shown by ShowAtAnchor() without replacing its layer or content, or returns false when stale.
   bool UpdateAnchor(LayerId id, Rect local_anchor) const;
 
@@ -824,6 +843,7 @@ public:
 
   /// Presents content relative to a window point and returns its LayerId.
   LayerId ShowAt(Point point, ViewFactory content, PopupOptions options = {}) const;
+
   /// Presents context-aware content relative to a window point and returns its LayerId.
   LayerId ShowAt(Point point, PopupFactory content, PopupOptions options = {}) const;
 
@@ -870,15 +890,22 @@ class MenuEntry;
 /// The active MenuStyle decides whether a MenuSection paints a separator.
 struct MenuSection {};
 
+/// Identifies a top-level menu with a conventional role in the host's main menu.
+enum class MenuRole {
+  Application, ///< macOS application commands shared across windows. Declare in AppOptions::menu_bar.
+  Window,      ///< Window management commands and, where supported, the host-maintained window list.
+  Help,        ///< Help commands and the host's help-menu facilities.
+};
+
 /// Describes one actionable item or submenu in a Menu model.
 class MenuItem {
 public:
+  /// Creates a localized editing command for the focused editor or selection client.
+  explicit MenuItem(TextEditingAction action);
   MenuItem(StringVariant label, std::function<void()> on_item_click);
   MenuItem(ImageVariant icon, StringVariant label, std::function<void()> on_item_click);
-
   MenuItem(StringVariant label, std::vector<MenuEntry> children);
   MenuItem(ImageVariant icon, StringVariant label, std::vector<MenuEntry> children);
-
   MenuItem(const MenuItem& other);
   MenuItem(MenuItem&& other) noexcept;
   MenuItem& operator=(const MenuItem& other);
@@ -887,13 +914,23 @@ public:
 
   /// Returns this item with activation and focus eligibility set to enabled.
   MenuItem Enabled(bool enabled) &&;
+
   /// Returns this item with a visible checked or unchecked state.
   MenuItem Checked(bool checked) &&;
+
   /// Returns this item with an icon tint that overrides MenuStyle::icon_tint.
   MenuItem IconTint(Color tint) &&;
 
+  /// Assigns the role of a top-level submenu in a menu bar.
+  MenuItem Role(MenuRole role) &&;
+
+  /// Binds a non-repeating shortcut while this action belongs to the active menu bar.
+  /// Modifiers use exact key matching. Conflicting menu or window bindings are configuration errors.
+  /// A shortcut in the macOS system menu bar requires an AppKit key equivalent.
+  MenuItem Shortcut(Key key, KeyModifiers modifiers = {}) &&;
+
 private:
-  using Destination = std::variant<std::function<void()>, std::vector<MenuEntry>>;
+  using Destination = std::variant<std::function<void()>, std::vector<MenuEntry>, TextEditingAction>;
 
   StringVariant label_;
   std::optional<ImageVariant> icon_;
@@ -901,10 +938,13 @@ private:
   bool enabled_ = true;
   std::optional<bool> checked_;
   std::optional<Color> icon_tint_;
+  std::optional<MenuRole> role_;
+  std::optional<std::pair<Key, KeyModifiers>> shortcut_;
 
   friend class MenuEntry;
   friend class detail::MenuService;
   friend class detail::SystemTrayService;
+  friend struct detail::MenuBarModel;
 };
 
 /// Stores either a MenuItem or a MenuSection in an ordered Menu model.
@@ -918,7 +958,15 @@ private:
 
   friend class detail::MenuService;
   friend class detail::SystemTrayService;
+  friend struct detail::MenuBarModel;
 };
+
+/// Declares the menu bar for the current window during composition.
+/// Each element must be a submenu. Declare at most one MenuBar in a window's active composition.
+/// A macOS top-level window publishes these menus alongside the shared application menu and returns an empty View.
+/// Other hosts present the menu at its declared position. In shared code, apply Theme and layout modifiers to a
+/// containing View such as WindowTitleBar.
+View MenuBar(std::vector<MenuItem> menus);
 
 /// Presents a semantic Menu relative to a retained anchor or a window point.
 /// @code
@@ -933,8 +981,10 @@ public:
   /// Presents entries relative to a mounted target and returns the root Menu LayerId.
   /// @throws std::logic_error If the target is unavailable or belongs to another window.
   LayerId Show(const ViewHandle& target, std::vector<MenuEntry> entries, MenuOptions options = {}) const;
+
   /// Presents entries relative to a window point and returns the root Menu LayerId.
   LayerId ShowAt(Point point, std::vector<MenuEntry> entries, MenuOptions options = {}) const;
+
   /// Dismisses the whole matching Menu chain and returns false for a stale identifier.
   bool Dismiss(LayerId id) const;
 

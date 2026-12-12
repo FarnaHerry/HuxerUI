@@ -4,10 +4,12 @@
 #include <memory>
 #include <map>
 #include <optional>
+#include <span>
 #include <tuple>
 #include <utility>
 
 #include <huxerui/window.h>
+#include <huxerui/presentation.h>
 
 namespace huxerui {
 
@@ -18,9 +20,41 @@ namespace detail {
 
 struct MountedNode;
 struct ApplicationRuntimeState;
+struct ExecutionContext;
+
+struct MenuBarModel {
+  struct Item {
+    const StringVariant& label;
+    std::optional<MenuRole> role;
+    bool enabled;
+    std::optional<bool> checked;
+    std::optional<std::pair<Key, KeyModifiers>> shortcut;
+    std::span<const MenuEntry> children;
+    const std::function<void()>* action;
+    std::optional<TextEditingAction> editing_action;
+  };
+
+  std::vector<MenuItem> menus;
+  std::shared_ptr<ExecutionContext> context;
+
+  static Item Inspect(const MenuItem& item);
+
+  static const MenuItem* AsItem(const MenuEntry& entry);
+
+  static Key EditingKey(TextEditingAction action) noexcept;
+
+  static void Validate(std::span<const MenuItem> menus, bool application,
+                       std::span<const MenuItem> application_menus = {});
+
+  static const MenuItem* FindShortcut(std::span<const MenuItem> menus, Key key, KeyModifiers modifiers,
+                                      bool application_only = false, bool enabled_only = false);
+
+  static bool Invoke(const MenuItem& item, UiWindow* window, const std::shared_ptr<ExecutionContext>& context);
+};
 
 void ValidateWindowOptions(const WindowOptions& options);
 int ResolveWindowPositionCoordinate(double coordinate, int minimum, int maximum);
+
 void ValidateWindowSupport(const WindowOptions& options, const WindowCapabilities& support);
 
 
@@ -59,55 +93,100 @@ class WindowService : public std::enable_shared_from_this<WindowService> {
 public:
   explicit WindowService(UiWindow& ui_window);
   explicit WindowService(std::function<void(WindowCommand)> session_command);
+
   WindowHandle Handle();
 
   void Attach(UiWindow& ui_window);
+
   void Disconnect() noexcept;
+
   void EndSession() noexcept;
 
   /// Borrows the initialized attachment on the original application's thread without observing window state.
   static UiWindow* AttachedWindow(const WindowHandle& window);
 
-  [[nodiscard]] bool IsOpen() const;
+  bool IsOpen() const;
+
   bool IsFullscreen() const;
+
   void Open();
+
   void BeginClose();
 
   void Request(WindowCommand command);
-  [[nodiscard]] UiWindow* NativeWindow() const;
+  UiWindow* NativeWindow() const;
+
   /// Applies one relationship change resolved by the Runtime after validation.
   /// @param owner Service of the new owner window, or null for an independent window.
   /// @param modal Whether the window blocks user input to the windows its relationship covers.
   /// @throws std::invalid_argument If the relationship is cyclic.
   /// @throws std::logic_error If the target or owner window has retired.
   void ApplyRelationship(const std::shared_ptr<WindowService>& owner, bool modal);
+
   bool SetAlwaysOnTop(bool enabled);
+
   bool SetPointerPassThrough(bool enabled);
 
   void RequestKeyboard(bool show);
+
   std::optional<Rect> KeyboardBounds() const;
+
   void UpdateKeyboardBounds(std::optional<Rect> bounds);
+
   void RequestFullscreen(bool fullscreen);
+
   void UpdateFullscreen(bool fullscreen);
 
   bool HandleShortcut(const KeyEvent& event);
+
+  bool HandleDefaultMenuShortcut(const KeyEvent& event);
+
   std::function<void()> ConnectShortcut(Key key, KeyModifiers modifiers, std::function<bool()> handler);
 
-  [[nodiscard]] bool HandleRequest(WindowCommand command);
+  static bool HasMenuShortcut(const UiWindow& window, const KeyEvent& event);
+
+  bool UsesSystemMenuBar() const noexcept;
+
+  std::span<const MenuItem> ApplicationMenus() const;
+
+  static std::shared_ptr<const MenuBarModel> AttachedMenuBar(const UiWindow& window);
+
+  std::function<void()> ConnectMenuBar(std::shared_ptr<const MenuBarModel> menu, std::function<bool()> open = {});
+
+  void ValidateFallbackMenuShortcuts() const;
+
+  void MoveMenuFocus(bool reverse);
+
+  std::optional<std::uint64_t> FocusedNodeId() const noexcept;
+
+  std::optional<Point> MenuInteractionOrigin() const noexcept;
+
+  bool RestoreMenuFocus(std::optional<std::uint64_t> focus);
+
+  bool CanEditTextFromMenu(TextEditingAction action) const;
+
+  void EditTextFromMenu(TextEditingAction action, std::optional<std::uint64_t> focus);
+
+  bool HandleRequest(WindowCommand command);
+
   [[nodiscard]] std::function<void()>
   ConnectRequest(WindowCommand command, std::function<bool()> handler);
+
   void ClearHandlers() noexcept;
 
   /// Reads the current native window state and subscribes active composition.
   /// @return This window's state, independent of application foreground aggregation.
-  [[nodiscard]] WindowLifecycleState LifecycleState() const;
+  WindowLifecycleState LifecycleState() const;
+
   /// Reads the current native window origin through the attached UiWindow.
   /// @return The window's logical screen position, or std::nullopt when disconnected or unsupported.
-  [[nodiscard]] std::optional<Point> Position() const;
+  std::optional<Point> Position() const;
+
   /// Updates this window and queues distinct transitions through the original application dispatcher.
   /// @param state Native window/scene state on the application thread; equal values produce no event.
   /// Recipient identities are captured at submission so later observers do not receive earlier transitions.
   void UpdateLifecycleState(WindowLifecycleState state);
+
   /// Connects one observer to future window transitions.
   /// @param handler Nonempty application-thread callback; the current value is not replayed.
   /// @return Idempotent disconnection callback using weak service ownership; retiring the window also drops delivery.
@@ -120,6 +199,7 @@ private:
   };
 
   RequestHandler& Handler(WindowCommand command);
+
   void DisconnectRequest(WindowCommand command, std::uint64_t connection) noexcept;
 
   UiWindow* ui_window_ = nullptr;
@@ -131,6 +211,8 @@ private:
   RequestHandler minimize_handler_;
   RequestHandler close_handler_;
   std::map<std::tuple<Key, bool, bool, bool, bool>, std::shared_ptr<std::function<bool()>>> shortcuts_;
+  std::shared_ptr<const MenuBarModel> menu_bar_;
+  std::function<bool()> open_menu_bar_;
   std::uint64_t next_connection_ = 1;
   State<WindowLifecycleState> lifecycle_state_{WindowLifecycleState::Background};
   std::map<std::uint64_t, std::function<void(WindowLifecycleState)>> lifecycle_handlers_;
@@ -144,7 +226,9 @@ View MakeWindowControls(
     std::shared_ptr<const Environment> environment,
     bool visible
 );
+
 bool IsWindowControlsNode(const MountedNode& node) noexcept;
+
 bool IsValidSystemBarsAppearance(const SystemBarsAppearance& appearance) noexcept;
 
 } // namespace detail

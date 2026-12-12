@@ -18,15 +18,6 @@ namespace huxerui::test {
 
 namespace {
 
-Bytes BytesFromString(std::string_view value) {
-  Bytes bytes;
-  bytes.reserve(value.size());
-  for (const char character : value) {
-    bytes.push_back(static_cast<std::byte>(character));
-  }
-  return bytes;
-}
-
 class TestFileReferenceBackend final : public detail::FileReferenceBackend {
 public:
   explicit TestFileReferenceBackend(Bytes bytes) : bytes(std::move(bytes)) {}
@@ -95,11 +86,11 @@ public:
     std::shared_ptr<std::atomic<bool>> canceled;
   };
 
-  [[nodiscard]] bool CanOpenFiles() const noexcept override {
+  bool CanOpenFiles() const noexcept override {
     return can_open_files;
   }
 
-  [[nodiscard]] bool CanSaveFiles() const noexcept override {
+  bool CanSaveFiles() const noexcept override {
     return can_save_files;
   }
 

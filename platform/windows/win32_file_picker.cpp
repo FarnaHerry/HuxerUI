@@ -423,7 +423,7 @@ private:
     }
   }
 
-  [[nodiscard]] bool Canceled() const noexcept {
+  bool Canceled() const noexcept {
     std::scoped_lock lock(mutex_);
     return canceled_;
   }
@@ -468,11 +468,11 @@ public:
     }
   }
 
-  [[nodiscard]] bool CanOpenFiles() const noexcept override {
+  bool CanOpenFiles() const noexcept override {
     return true;
   }
 
-  [[nodiscard]] bool CanSaveFiles() const noexcept override {
+  bool CanSaveFiles() const noexcept override {
     return true;
   }
 
