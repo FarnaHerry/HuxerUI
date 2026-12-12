@@ -7,7 +7,7 @@ Its purpose is to stop repeated audits and accidental re-submission of behavior 
 
 - Upstream remote: `upstream` (`https://github.com/HuxerUI/HuxerUI.git`).
 - Fork integration branch: `farna/main`.
-- Last merged upstream commit: `e9dc5af8` (`feat(gesture): support desktop trackpad pinch and rotate in TransformGesture`).
+- Last merged upstream commit: `e042914e` (`fix(apple): use linear sRGB input color space for sRGB MetalTexture formats`).
 - Last audit date: 2026-12-12.
 
 Line numbers and commit SHAs in this document are evidence at the baseline.

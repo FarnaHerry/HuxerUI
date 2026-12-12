@@ -173,7 +173,6 @@ private:
   bool observing_ = false;
 };
 
-
 enum class MouseTrackingArea {
   None,
   Client,
