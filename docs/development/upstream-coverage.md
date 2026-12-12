@@ -7,7 +7,7 @@ Its purpose is to stop repeated audits and accidental re-submission of behavior 
 
 - Upstream remote: `upstream` (`https://github.com/HuxerUI/HuxerUI.git`).
 - Fork integration branch: `farna/main`.
-- Last merged upstream commit: `30c54ab4` (`ci(release): parallelize SDK builds, add compiler caches, and speed up CMake tests`, `v0.6.1`).
+- Last merged upstream commit: `e9dc5af8` (`feat(gesture): support desktop trackpad pinch and rotate in TransformGesture`).
 - Last audit date: 2026-12-12.
 
 Line numbers and commit SHAs in this document are evidence at the baseline.
@@ -109,7 +109,7 @@ The list is a re-audit shortcut, not a roadmap or a promise to upstream every it
 | Windows application icon resource and handle lifetime | `bcead3fe`, `446a5a90` | Fork-only |
 | Window ownership and modality relationships | `6b34925e` and follow-up fixes | Fork-only capability |
 | Windowless startup (`AppOptions::create_initial_window`) | `a954965f`, `83617e66` | Fork-only capability |
-| Desktop touchpad paging | `00caf9a0` | Fork-only capability |
+| Desktop touchpad paging | `00caf9a0` | Fork-only capability; Win32 `Win32DirectManipulation` unifies `Touchpad` scrolling and inertia with upstream `e9dc5af8` `TransformGesture` scaling. |
 | Unchanged-text measurement memo | `794c038`, `TextMeasurementMemo` | Removed in favor of upstream's platform paragraph cache (`ad28dd34`). Do not reintroduce a second cache layer at the mounted node. |
 | Pager release-distance and velocity thresholds | `329d75e2` | Fork-only interaction choice; the upstream author confirmed that configurable tuning will be opened later (2026-11-11). Do not submit a separate PR. |
 | Optional X11 linkage across CMake and mcpp | `ad73d2b7` | Fork-only Linux placement support. Pointer pass-through uses upstream GDK input regions. |

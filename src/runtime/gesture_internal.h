@@ -310,6 +310,13 @@ struct PointerSession {
   bool quarantined = false;
 };
 
+struct TransformInputSession {
+  NodeExtensionHandle extension;
+  PointerDeviceKind device_kind = PointerDeviceKind::Trackpad;
+  Transform2D frozen_node_to_window;
+  Point last_position;
+};
+
 void ValidateGestureSettings(const GestureSettings& settings);
 
 } // namespace huxerui::detail

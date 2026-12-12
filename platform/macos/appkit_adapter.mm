@@ -18,6 +18,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <numbers>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -159,6 +160,10 @@ std::optional<NSRect> MacPrimaryScreenFrame() {
   __strong NSEvent* huxeruiDragPress;
   std::shared_ptr<huxerui::detail::WindowDrag> huxeruiOutgoingDrag;
   std::shared_ptr<huxerui::detail::WindowDrag> huxeruiIncomingDrag;
+  BOOL huxeruiMagnifyActive;
+  BOOL huxeruiRotateActive;
+  BOOL huxeruiTransformConsumed;
+  NSPoint huxeruiTransformPosition;
 }
 - (void)sendPointerEvent:(NSEvent*)event type:(huxerui::PointerEventType)type;
 
@@ -167,6 +172,8 @@ std::optional<NSRect> MacPrimaryScreenFrame() {
 - (void)resourceConfigurationDidChange:(NSNotification*)notification;
 
 - (void)cancelPointer;
+
+- (void)cancelTrackpadTransform;
 
 - (void)setHuxerUIPointerCursor:(NSCursor*)cursor;
 
@@ -1330,7 +1337,10 @@ public:
     if (window_.ignoresMouseEvents == enabled && input_passthrough_ == enabled) return true;
     input_passthrough_ = enabled;
     ApplyMouseEvents();
-    if (enabled) [view_ cancelPointer];
+    if (enabled) {
+      [view_ cancelPointer];
+      [view_ cancelTrackpadTransform];
+    }
     return true;
   }
 
@@ -2553,6 +2563,28 @@ NSWindow* GetAppKitWindow(UiWindow& ui_window) {
   });
 }
 
+- (void)cancelTrackpadTransform {
+  const BOOL wasConsumed = huxeruiTransformConsumed;
+  huxeruiMagnifyActive = NO;
+  huxeruiRotateActive = NO;
+  huxeruiTransformConsumed = NO;
+  if (!wasConsumed || huxeruiWindow == nullptr || !huxeruiWindow->IsInitialized()) {
+    return;
+  }
+  HUXERUI_DISCARD(huxeruiWindow->HandleTransformInput({
+      huxerui::TransformInputPhase::Cancel,
+      {
+          static_cast<float>(huxeruiTransformPosition.x),
+          static_cast<float>(huxeruiTransformPosition.y),
+      },
+      {},
+      1.0F,
+      0.0F,
+      huxerui::PointerDeviceKind::Trackpad,
+      {},
+  }));
+}
+
 - (BOOL)sendKeyEvent:(NSEvent*)event type:(huxerui::KeyEventType)type {
   huxerui::detail::ExecutionGuard guard(huxeruiWindow == nullptr ? nullptr :
       huxerui::detail::InternalAccess::WindowExecution(*huxeruiWindow));
@@ -2742,9 +2774,123 @@ NSWindow* GetAppKitWindow(UiWindow& ui_window) {
 - (void)viewWillMoveToWindow:(NSWindow*)newWindow {
   if (newWindow == nil) {
     [self cancelPointer];
+    [self cancelTrackpadTransform];
     huxeruiModifierKeys = 0;
   }
   [super viewWillMoveToWindow:newWindow];
+}
+
+- (BOOL)handleTrackpadTransform:(NSEvent*)event isRotate:(BOOL)isRotate {
+  huxerui::detail::ExecutionGuard guard(huxeruiWindow == nullptr ? nullptr :
+      huxerui::detail::InternalAccess::WindowExecution(*huxeruiWindow));
+  if (huxeruiWindow == nullptr || !huxeruiWindow->IsInitialized()) {
+    return NO;
+  }
+
+  const NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
+  const huxerui::Point position{
+      static_cast<float>(point.x),
+      static_cast<float>(point.y),
+  };
+  const huxerui::KeyModifiers modifiers{
+      (event.modifierFlags & NSEventModifierFlagShift) != 0,
+      (event.modifierFlags & NSEventModifierFlagControl) != 0,
+      (event.modifierFlags & NSEventModifierFlagOption) != 0,
+      (event.modifierFlags & NSEventModifierFlagCommand) != 0,
+  };
+  const float scale = isRotate ? 1.0F : std::clamp(1.0F + static_cast<float>(event.magnification), 0.01F, 100.0F);
+  const float rotation =
+      isRotate ? static_cast<float>(-event.rotation * (std::numbers::pi / 180.0)) : 0.0F;
+
+  const NSEventPhase phase = event.phase;
+  BOOL& channelActive = isRotate ? huxeruiRotateActive : huxeruiMagnifyActive;
+  const BOOL hadAny = huxeruiMagnifyActive || huxeruiRotateActive;
+
+  if (phase == NSEventPhaseBegan || (!channelActive && (phase == NSEventPhaseChanged || phase == NSEventPhaseNone))) {
+    channelActive = YES;
+    huxeruiTransformPosition = point;
+    if (!hadAny) {
+      huxeruiTransformConsumed = huxeruiWindow->HandleTransformInput({
+          huxerui::TransformInputPhase::Begin,
+          position,
+          {},
+          scale,
+          rotation,
+          huxerui::PointerDeviceKind::Trackpad,
+          modifiers,
+      }) ? YES : NO;
+    } else if (huxeruiTransformConsumed) {
+      huxeruiTransformConsumed = huxeruiWindow->HandleTransformInput({
+          huxerui::TransformInputPhase::Update,
+          position,
+          {},
+          scale,
+          rotation,
+          huxerui::PointerDeviceKind::Trackpad,
+          modifiers,
+      }) ? YES : NO;
+    }
+    return huxeruiTransformConsumed;
+  }
+
+  if (phase == NSEventPhaseEnded || phase == NSEventPhaseCancelled) {
+    channelActive = NO;
+    huxeruiTransformPosition = point;
+    const BOOL hasAny = huxeruiMagnifyActive || huxeruiRotateActive;
+    if (!huxeruiTransformConsumed) {
+      return NO;
+    }
+    if (hasAny) {
+      huxeruiTransformConsumed = huxeruiWindow->HandleTransformInput({
+          huxerui::TransformInputPhase::Update,
+          position,
+          {},
+          scale,
+          rotation,
+          huxerui::PointerDeviceKind::Trackpad,
+          modifiers,
+      }) ? YES : NO;
+      return YES;
+    }
+    huxeruiTransformConsumed = NO;
+    HUXERUI_DISCARD(huxeruiWindow->HandleTransformInput({
+        phase == NSEventPhaseCancelled ? huxerui::TransformInputPhase::Cancel : huxerui::TransformInputPhase::End,
+        position,
+        {},
+        scale,
+        rotation,
+        huxerui::PointerDeviceKind::Trackpad,
+        modifiers,
+    }));
+    return YES;
+  }
+
+  huxeruiTransformPosition = point;
+  if (!huxeruiTransformConsumed) {
+    return NO;
+  }
+  huxeruiTransformConsumed = huxeruiWindow->HandleTransformInput({
+      huxerui::TransformInputPhase::Update,
+      position,
+      {},
+      scale,
+      rotation,
+      huxerui::PointerDeviceKind::Trackpad,
+      modifiers,
+  }) ? YES : NO;
+  return huxeruiTransformConsumed;
+}
+
+- (void)magnifyWithEvent:(NSEvent*)event {
+  if (![self handleTrackpadTransform:event isRotate:NO]) {
+    [super magnifyWithEvent:event];
+  }
+}
+
+- (void)rotateWithEvent:(NSEvent*)event {
+  if (![self handleTrackpadTransform:event isRotate:YES]) {
+    [super rotateWithEvent:event];
+  }
 }
 
 - (void)scrollWheel:(NSEvent*)event {
