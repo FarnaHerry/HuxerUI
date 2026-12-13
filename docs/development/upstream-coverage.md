@@ -7,7 +7,7 @@ Its purpose is to stop repeated audits and accidental re-submission of behavior 
 
 - Upstream remote: `upstream` (`https://github.com/HuxerUI/HuxerUI.git`).
 - Fork integration branch: `farna/main`.
-- Last merged upstream commit: `b13379a6` (`feat(graphics): render canvas painters directly to bitmaps`).
+- Last merged upstream commit: `06900e76` (`build(tools): refresh prebuilt host tools`, `v0.7.0`).
 - Last audit date: 2026-12-13.
 
 Line numbers and commit SHAs in this document are evidence at the baseline.

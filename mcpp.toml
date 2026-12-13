@@ -8,7 +8,7 @@
 [package]
 name        = "huxerui"
 namespace   = "huxerui"
-version     = "0.6.2"
+version     = "0.7.0"
 # mcpp's default. A build program is compiled at its package's standard, and the
 # official `mcpp:plugins` members the rules import need C++23. CMake keeps its
 # own C++20 floor.
@@ -95,8 +95,11 @@ defines = ["HUXERUI_LINUX_X11=1"]
 # the host's glibc instead, and build.mcpp probes the host's pkg-config so
 # distribution packages (`mcpp pack --sysroot path:/ --mode system`) link the
 # distribution's shared GTK libraries. `provision = "on-request"` keeps these
-# payloads from being downloaded in that mode while preserving zero-setup
-# provisioning for the default xlings build.
+# payloads from being downloaded in host sysroot mode while preserving
+# zero-setup provisioning for the default xlings build. Because on-request
+# payloads may reside in the payload store without symlinks in
+# `subos/default/lib`, build.mcpp also publishes their shared-library
+# directories via `mcpp::runtime_search_dir()` in default xlings mode.
 #
 # The list is the transitive .pc closure of GTK, epoxy, libsoup and custom-font support, pinned. A
 # missing entry surfaces as `Package <x> was not found in the pkg-config search
