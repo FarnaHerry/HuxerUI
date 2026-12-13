@@ -87,8 +87,8 @@ Explore more components in the [UI Gallery](examples/ui_gallery/) and complete a
 | Platform | Platform integration | Renderer |
 |---|---|---|
 | Windows | Win32 | Direct2D and DirectWrite |
-| macOS (preview) | AppKit | Core Graphics and Core Text |
-| Linux | GTK 4.14 | GSK, Cairo, and Pango |
+| macOS | AppKit | Core Graphics and Core Text |
+| [Linux](docs/guide/platforms.md#linux) | GTK 4.14+, glibc 2.38+ | GSK, Cairo, and Pango |
 | Web | Emscripten and browser APIs | Canvas 2D |
 | Android | Android View and InputConnection | Android Canvas |
 | iOS | UIKit and UITextInput | Core Graphics and Core Text |

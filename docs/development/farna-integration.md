@@ -61,6 +61,8 @@ Upstream `e042914e` (2026-12-12) is integrated into `farna/main`, adopting deskt
 Upstream `b13379a6` (`0.6.2+`, 2026-12-13) is integrated into `farna/main` (including `origin/farna/main` merges up to `d9c63677`), adopting `PaintSequence` -> `Drawing` (`539c2b87`), `0.6.2` release metadata and refreshed Windows host tools (`c2c5083c`, `494e2f3e`), and `Bitmap::Render()` (`b13379a6`), while confirming HTTP and Android networking remain verbatim aligned with upstream (clients handle complex Android HTTP requests directly with OkHttp).
 Upstream `06900e76` (`v0.7.0`, 2026-12-13) is integrated into `farna/main`, adopting PR #236 (`a49c2c3b` runtime search dirs for Linux xlings payloads while retaining fork-only `x11` probing), refreshed branding/icons (`3730c01c`), `0.7.0` release metadata (`54d5ce9b`), and refreshed host tools (`06900e76`).
 
+Upstream `3bec6a5a` (2026-12-13) is integrated into `farna/main`, adopting Linux AppImage runtime dependency bundling fixes (`73434a06`) and clarified Linux distribution/validation documentation (`3bec6a5a`).
+
 ## Upstreamed installer work
 
 Upstream `adea3ba8` (authored by FarnaHerry) supersedes the fork's installer upgrade and unattended-run work.
