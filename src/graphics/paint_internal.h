@@ -70,6 +70,8 @@ bool CanReplayOffscreen(const RenderNode* root);
 
 Size BitmapDimensions(Rect bounds, float scale);
 
+Result<Bitmap, SnapshotError> RenderDrawing(const RenderNode& node, Rect bounds, float scale);
+
 struct BackdropAccess {
   struct ShaderSource {
     BackdropShader::Language language;
@@ -88,7 +90,7 @@ struct BackdropAccess {
 
   static Rect SampleBounds(const DrawBackdropCommand& command) noexcept;
 
-  static bool HasCommands(const PaintSequence& sequence) noexcept;
+  static bool HasCommands(const Drawing& drawing) noexcept;
 };
 
 bool RenderSceneHasBackdrop(const RenderNode* root);
