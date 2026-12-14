@@ -63,6 +63,8 @@ Upstream `06900e76` (`v0.7.0`, 2026-12-13) is integrated into `farna/main`, adop
 
 Upstream `3bec6a5a` (2026-12-13) is integrated into `farna/main`, adopting Linux AppImage runtime dependency bundling fixes (`73434a06`) and clarified Linux distribution/validation documentation (`3bec6a5a`).
 
+Upstream `d38b2b70` (`v0.7.1`, 2026-12-14) is integrated into `farna/main`, adopting the macOS custom title-bar drag-region double-click fix (`d469de3b`, retaining fork-only `input_blocked_` and `CaptureWindowDragEvent` guards in [platform/macos/appkit_adapter.mm](../../platform/macos/appkit_adapter.mm)) and `0.7.1` release version metadata (`d38b2b70`).
+
 ## Upstreamed installer work
 
 Upstream `adea3ba8` (authored by FarnaHerry) supersedes the fork's installer upgrade and unattended-run work.

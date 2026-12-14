@@ -1283,6 +1283,7 @@ public:
     case WindowCommand::Minimize:
       performing_minimize_ = true;
       [window_ miniaturize:nil];
+      performing_minimize_ = false;
       break;
     case WindowCommand::Maximize:
       if (![window_ isZoomed]) {
@@ -1400,16 +1401,76 @@ public:
     }
   }
 
-  bool BeginWindowDrag(NSEvent* event) {
+  void ClearDragRegionDoubleClickState() noexcept {
+    last_drag_region_click_stationary_ = false;
+  }
+
+  void NoteWindowMoved() noexcept {
+    drag_region_window_moved_ = true;
+    ClearDragRegionDoubleClickState();
+  }
+
+  void HandleTitleBarDoubleClick() {
+    NSString* preference = [[NSUserDefaults standardUserDefaults] stringForKey:@"AppleActionOnDoubleClick"];
+    const char* preference_utf8 = preference != nil ? preference.UTF8String : nullptr;
+    const std::optional<std::string_view> preference_value =
+        preference_utf8 == nullptr ? std::nullopt : std::optional<std::string_view>{preference_utf8};
+    const MacTitleBarDoubleClickAction action = ResolveMacTitleBarDoubleClickBehavior(
+        custom_chrome_,
+        (window_.styleMask & NSWindowStyleMaskFullScreen) != 0,
+        activatable_,
+        (window_.styleMask & NSWindowStyleMaskResizable) != 0,
+        (window_.styleMask & NSWindowStyleMaskMiniaturizable) != 0,
+        preference_value
+    );
+    switch (action) {
+    case MacTitleBarDoubleClickAction::None:
+      return;
+    case MacTitleBarDoubleClickAction::Zoom:
+      [window_ zoom:nil];
+      UpdateWindowLifecycleState();
+      return;
+    case MacTitleBarDoubleClickAction::Minimize:
+      if (AllowWindowRequest(WindowCommand::Minimize)) {
+        RequestWindowCommand(WindowCommand::Minimize);
+      }
+      return;
+    }
+  }
+
+  bool HandleWindowDragRegionMouseDown(NSEvent* event) {
     if (input_blocked_ || (!custom_chrome_ && !borderless_) || !IsInitialized() || view_ == nil || window_ == nil ||
         event == nil || (window_.styleMask & NSWindowStyleMaskFullScreen) != 0) {
+      ClearDragRegionDoubleClickState();
       return false;
     }
     const NSPoint point = [view_ convertPoint:event.locationInWindow fromView:nil];
     if (!IsWindowDragRegion({static_cast<float>(point.x), static_cast<float>(point.y)})) {
+      ClearDragRegionDoubleClickState();
       return false;
     }
+    const NSEventModifierFlags disallowed_modifiers =
+        NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagShift;
+    if (ShouldHandleMacTitleBarDoubleClick(
+            custom_chrome_,
+            static_cast<std::int64_t>(event.clickCount),
+            (event.modifierFlags & disallowed_modifiers) != 0,
+            last_drag_region_click_stationary_
+        )) {
+      ClearDragRegionDoubleClickState();
+      HandleTitleBarDoubleClick();
+      return true;
+    }
+    ClearDragRegionDoubleClickState();
+    const NSPoint origin_before = window_.frame.origin;
+    drag_region_window_moved_ = false;
     [window_ performWindowDragWithEvent:event];
+    // Record a stationary first click so a follow-up clickCount == 2 triggers the title-bar action while
+    // clicks after dragging or after clicking an interactive control do not misfire.
+    if (IsInitialized() && window_ != nil && event.clickCount == 1 && !drag_region_window_moved_ &&
+        NSEqualPoints(window_.frame.origin, origin_before)) {
+      last_drag_region_click_stationary_ = true;
+    }
     return true;
   }
 
@@ -1896,6 +1957,8 @@ private:
   bool pointer_cancel_pending_ = false;
   MacRuntime* runtime_ = nullptr;
   bool fullscreen_transition_ = false;
+  bool last_drag_region_click_stationary_ = false;
+  bool drag_region_window_moved_ = false;
   std::optional<bool> pending_fullscreen_;
 };
 
@@ -2604,7 +2667,7 @@ NSWindow* GetAppKitWindow(UiWindow& ui_window) {
       huxerui::detail::InternalAccess::WindowExecution(*huxeruiWindow));
   if (huxeruiWindow != nullptr) {
     huxeruiWindow->CaptureWindowDragEvent(event);
-    if (huxeruiWindow->BeginWindowDrag(event)) {
+    if (huxeruiWindow->HandleWindowDragRegionMouseDown(event)) {
       return;
     }
   }
@@ -2632,7 +2695,10 @@ NSWindow* GetAppKitWindow(UiWindow& ui_window) {
 }
 
 - (void)rightMouseDown:(NSEvent*)event {
-  if (huxeruiWindow != nullptr) huxeruiWindow->CaptureWindowDragEvent(event);
+  if (huxeruiWindow != nullptr) {
+    huxeruiWindow->CaptureWindowDragEvent(event);
+    huxeruiWindow->ClearDragRegionDoubleClickState();
+  }
   if (self.window.canBecomeKeyWindow) [self.window makeFirstResponder:self];
   [self sendPointerEvent:event type:huxerui::PointerEventType::Down];
 }
@@ -2647,7 +2713,10 @@ NSWindow* GetAppKitWindow(UiWindow& ui_window) {
 }
 
 - (void)otherMouseDown:(NSEvent*)event {
-  if (huxeruiWindow != nullptr) huxeruiWindow->CaptureWindowDragEvent(event);
+  if (huxeruiWindow != nullptr) {
+    huxeruiWindow->CaptureWindowDragEvent(event);
+    huxeruiWindow->ClearDragRegionDoubleClickState();
+  }
   if (self.window.canBecomeKeyWindow) [self.window makeFirstResponder:self];
   [self sendPointerEvent:event type:huxerui::PointerEventType::Down];
 }
@@ -3040,6 +3109,7 @@ NSWindow* GetAppKitWindow(UiWindow& ui_window) {
   huxerui::detail::ExecutionGuard guard(huxeruiWindow == nullptr ? nullptr :
       huxerui::detail::InternalAccess::WindowExecution(*huxeruiWindow));
   if (huxeruiWindow != nullptr && huxeruiWindow->IsInitialized()) {
+    huxeruiWindow->NoteWindowMoved();
     huxeruiWindow->InvalidateTextInputGeometry();
   }
 }
@@ -3056,6 +3126,7 @@ NSWindow* GetAppKitWindow(UiWindow& ui_window) {
   huxerui::detail::ExecutionGuard guard(huxeruiWindow == nullptr ? nullptr :
       huxerui::detail::InternalAccess::WindowExecution(*huxeruiWindow));
   if (huxeruiWindow != nullptr && huxeruiWindow->IsInitialized()) {
+    huxeruiWindow->ClearDragRegionDoubleClickState();
     huxeruiWindow->WindowGeometryChanged();
   }
 }
@@ -3106,6 +3177,7 @@ NSWindow* GetAppKitWindow(UiWindow& ui_window) {
   huxerui::detail::ExecutionGuard guard(huxeruiWindow == nullptr ? nullptr :
       huxerui::detail::InternalAccess::WindowExecution(*huxeruiWindow));
   if (huxeruiWindow != nullptr && huxeruiWindow->IsInitialized()) {
+    huxeruiWindow->ClearDragRegionDoubleClickState();
     huxeruiWindow->UpdateWindowLifecycleState();
     huxeruiWindow->SystemMenuBarChanged();
   }
