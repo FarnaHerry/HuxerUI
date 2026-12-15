@@ -53,6 +53,7 @@ PRs #139, #140, #138, and #118 were closed by the fork without an upstream equiv
 | #221 | `9aca06fc` | Large backdrop Gaussian blurs downsample through a separable pyramid across Android, Linux, and Windows to prevent grid aliasing. |
 | #222 | `43f6079f` | Native Linux mcpp builds with the host sysroot (`/`) resolve distribution GTK 4 packages through host `pkg-config` while default xlings builds remain isolated. |
 | #236 | `a49c2c3b` | `build.mcpp` publishes xlings Linux payload shared-library directories through `mcpp::runtime_search_dir()` so artifacts satisfy ELF runtime closure checks without `subos/default/lib` symlinks. |
+| #238 | `d307c6f1` | Single-line `TextField` lays out unbounded from physical left across LTR/RTL (without inspecting masked secret text), applying non-overflow alignment and horizontal scroll in `TextOrigin`. |
 
 The coverage registry records all merged PRs as covered. Upstream `c343f363` is integrated into `farna/main` (2026-12-09), adopting PRs #212, #213, #214, #216, #221, and #222 along with upstream's Linux rendering updates (`36b49d52` and `7035dcae`) and dropping the fork's superseded GSK render-node caching, native GPU primitives, fractional-Y translation split, and `120.0F` Linux wheel step override.
 Upstream `3fa4296a` (0.6.0) is integrated into `farna/main` (2026-12-11), adopting offscreen rendering and window snapshots (`e62db56f`) and the unified streaming HTTP client (`0780c244`) verbatim while removing the fork's superseded `HttpRequest::shared_body`, `SendStreamAsync`, `proxy_mode`/`proxy_url`, and PR #234 HTTP transport changes.
@@ -66,6 +67,8 @@ Upstream `3bec6a5a` (2026-12-13) is integrated into `farna/main`, adopting Linux
 Upstream `d38b2b70` (`v0.7.1`, 2026-12-14) is integrated into `farna/main`, adopting the macOS custom title-bar drag-region double-click fix (`d469de3b`, retaining fork-only `input_blocked_` and `CaptureWindowDragEvent` guards in [platform/macos/appkit_adapter.mm](../../platform/macos/appkit_adapter.mm)) and `0.7.1` release version metadata (`d38b2b70`).
 
 Upstream `0abfc186` (2026-12-15) is integrated into `farna/main`, adopting desktop system global shortcuts (`2b97a42b`), updated README/localized README documentation (`1f43b857`, `24ce7912`, `1ac9051c`), and official library catalog skill documentation (`0abfc186`).
+
+Upstream `bc6d2e34` (2026-12-15) is integrated into `farna/main`, adopting bundled platform SDK installers (`ffd2e1de`), streamlined CMake app/library/resource/template helpers (`39ee4aab`, retaining fork-only `_HUXERUI_APP_FRAMEWORK_TARGET_OVERRIDE` static-CRT optimization in [cmake/HuxerUIWindowsInstaller.cmake](../../cmake/HuxerUIWindowsInstaller.cmake)), PR #238 (`d307c6f1`, adopting upstream's secure-direction hardening verbatim), Windows 7 compatibility STL fixes (`b42b8763`), and updated README/ecosystem docs (`aeccccc0`, `bc6d2e34`).
 
 ## Upstreamed installer work
 
@@ -210,6 +213,9 @@ The same day, the remaining superseded preparation branches and their worktrees 
 
 On 2026-12-09, after merging `upstream/main` (`c343f363`), the six merged PR branches (`fix/android-gradient-brush-alpha`, `fix/runtime-empty-view-reconcile`, `fix/runtime-context-menu-route`, `fix/linux-scroll-input`, `fix/backdrop-gaussian-blur-pyramid`, and `feat/mcpp-linux-system-sysroot`) and the two closed Linux performance PR branches (`pr/linux-renderer-scroll-perf` and `perf/linux-gsk-incremental-rendering`, along with its clean worktree `HuxerUI-upstream-linux-gsk-perf`) were deleted locally and on `origin`, and stale prunable worktree entries were pruned.
 `feat/window-relationship` (open PR [#217](https://github.com/HuxerUI/HuxerUI/pull/217)) and `probe/ui-perf` remain available.
+
+On 2026-12-15, after merging `upstream/main` (`bc6d2e34`), the merged PR branches `fix/mcpp-linux-runtime-search-dir` (PR [#236](https://github.com/HuxerUI/HuxerUI/pull/236), worktree `HuxerUI-upstream-mcpp-rpath`) and `fix/text-field-aligned-horizontal-scroll` (PR [#238](https://github.com/HuxerUI/HuxerUI/pull/238), worktree `HuxerUI-upstream-text-field-scroll`) were removed locally and on `origin`, the closed PR [#231](https://github.com/HuxerUI/HuxerUI/pull/231) remote branch `perf/windows-installer-startup` was deleted on `origin`, and stale prunable worktree entries were pruned.
+`feat/window-relationship` (open PR [#217](https://github.com/HuxerUI/HuxerUI/pull/217)), `fix/unix-sdk-install-symlink` (open PR [#237](https://github.com/HuxerUI/HuxerUI/pull/237), worktree `HuxerUI-upstream-sdk-install`), and `probe/ui-perf` remain available.
 
 ## llm-switch patch intake
 

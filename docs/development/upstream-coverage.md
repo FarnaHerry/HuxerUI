@@ -7,7 +7,7 @@ Its purpose is to stop repeated audits and accidental re-submission of behavior 
 
 - Upstream remote: `upstream` (`https://github.com/HuxerUI/HuxerUI.git`).
 - Fork integration branch: `farna/main`.
-- Last merged upstream commit: `0abfc186` (`docs(skill): document official HuxerUI library catalog and reuse guidance`).
+- Last merged upstream commit: `bc6d2e34` (`docs(readme): add Android Studio plugin support and update JetBrains links`).
 - Last audit date: 2026-12-15.
 
 Line numbers and commit SHAs in this document are evidence at the baseline.
