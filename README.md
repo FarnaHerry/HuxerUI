@@ -4,6 +4,14 @@
 
 <p align="center"><strong>Build human-centered user experiences.</strong></p>
 
+<p align="center">
+  <strong>English</strong> ·
+  <a href="docs/i18n/README.zh-CN.md">简体中文</a> ·
+  <a href="docs/i18n/README.zh-TW.md">繁體中文</a> ·
+  <a href="docs/i18n/README.ja.md">日本語</a> ·
+  <a href="docs/i18n/README.ko.md">한국어</a>
+</p>
+
 HuxerUI is a declarative, cross-platform UI framework for C++20. The name *Huxer* combines **H** for *Human*, **UX** for *User Experience*, and **-er** for the person who creates that experience.
 
 ## Quick Start
@@ -95,6 +103,15 @@ Explore more components in the [UI Gallery](examples/ui_gallery/) and complete a
 
 For build requirements and backend capabilities, see [Platform Support](docs/guide/platforms.md).
 
+## IDE Support
+
+Official plugins for Visual Studio Code and CLion live in [IDE-Plugins](https://github.com/HuxerUI/IDE-Plugins), providing project creation, SDK management, multi-platform run and debug, `[[huxerui::composable]]` and resource completion, and live `View` previews.
+
+| IDE | Version | Install |
+|---|---|---|
+| [Visual Studio Code](https://github.com/HuxerUI/IDE-Plugins/blob/main/VSCode/README.md) | 1.96+ | [Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=huxerui.huxerui) |
+| [CLion](https://github.com/HuxerUI/IDE-Plugins/blob/main/CLion/README.md) | 2025.3+ | Search **HuxerUI** in **Settings → Plugins → Marketplace** |
+
 ## Official Libraries
 
 ### UI, Editors, and Documents
@@ -105,8 +122,10 @@ For build requirements and backend capabilities, see [Platform Support](docs/gui
 | [Lib-CodeEditor](https://github.com/HuxerUI/Lib-CodeEditor) | Provides a code editor with syntax highlighting, completion, and search. |
 | [Lib-CSS](https://github.com/HuxerUI/Lib-CSS) | Applies CSS declarations to HuxerUI views with `.With(Css("..."))`. |
 | [Lib-DataTable](https://github.com/HuxerUI/Lib-DataTable) | Displays virtualized tables with resizable columns and application-controlled sorting, selection, and editing. |
+| [Lib-Icons](https://github.com/HuxerUI/Lib-Icons) | Provides out-of-the-box Lucide vector icons with link-time dead-stripping and theme integration. |
 | [Lib-Interaction](https://github.com/HuxerUI/Lib-Interaction) | Provides interactive animation widgets including pressables, hover lifts, pulses, and press ripples. |
 | [Lib-Markdown](https://github.com/HuxerUI/Lib-Markdown) | Parses CommonMark with GFM extensions and renders themed Markdown views. |
+| [Lib-Office](https://github.com/HuxerUI/Lib-Office) | Parses, streams, exports, and displays OOXML documents (DOCX, XLSX, PPTX) with interactive views. |
 | [Lib-PDF](https://github.com/HuxerUI/Lib-PDF) | Displays PDF pages and supports asynchronous rendering, text extraction, and search. |
 | [Lib-RichEditor](https://github.com/HuxerUI/Lib-RichEditor) | Edits structured rich-text documents with Markdown and JSON import and export. |
 | [Lib-Terminal](https://github.com/HuxerUI/Lib-Terminal) | Embeds a cross-platform terminal with desktop shell sessions, app-defined commands, and custom I/O transports. |
@@ -125,6 +144,7 @@ For build requirements and backend capabilities, see [Platform Support](docs/gui
 | [Lib-Media](https://github.com/HuxerUI/Lib-Media) | Plays audio and video and provides encoding, decoding, and container I/O. |
 | [Lib-QRCode](https://github.com/HuxerUI/Lib-QRCode) | Generates and decodes QR codes and barcodes with declarative views and SVG export. |
 | [Lib-ScreenCapture](https://github.com/HuxerUI/Lib-ScreenCapture) | Captures screens and windows for screenshots and screen recording. |
+| [Lib-Speech](https://github.com/HuxerUI/Lib-Speech) | Provides native speech recognition (STT) and text-to-speech (TTS) across platforms. |
 
 ### AI, Plugins, and Runtime
 
@@ -143,6 +163,7 @@ For build requirements and backend capabilities, see [Platform Support](docs/gui
 | [Lib-Archive](https://github.com/HuxerUI/Lib-Archive) | Reads and writes ZIP, TAR, tar.gz, and tar.zst archives with streaming gzip and Zstandard compression. |
 | [Lib-Git](https://github.com/HuxerUI/Lib-Git) | Provides a coroutine-friendly Git library for HuxerUI applications. |
 | [Lib-Print](https://github.com/HuxerUI/Lib-Print) | Prints PDFs, images, and application-generated documents across platforms. |
+| [Lib-SecureStorage](https://github.com/HuxerUI/Lib-SecureStorage) | Stores credentials securely with platform keychains and biometric authentication. |
 | [Lib-SQLite](https://github.com/HuxerUI/Lib-SQLite) | Maps C++ records to SQLite with typed queries, transactions, and schema migrations. |
 
 ### System, Connectivity, and Hardware
@@ -150,12 +171,18 @@ For build requirements and backend capabilities, see [Platform Support](docs/gui
 | Library | Purpose |
 |---|---|
 | [Lib-Bluetooth](https://github.com/HuxerUI/Lib-Bluetooth) | Supports device discovery, BLE GATT, and Bluetooth Classic RFCOMM/SPP. |
+| [Lib-DesktopUpdater](https://github.com/HuxerUI/Lib-DesktopUpdater) | Provides automatic application updates for Windows, macOS, and Linux desktops. |
 | [Lib-DeviceIO](https://github.com/HuxerUI/Lib-DeviceIO) | Provides USB host access and serial port communication. |
 | [Lib-Haptics](https://github.com/HuxerUI/Lib-Haptics) | Provides cross-platform haptic feedback and vibration APIs. |
 | [Lib-LiveActivities](https://github.com/HuxerUI/Lib-LiveActivities) | Displays ongoing task progress with iOS Live Activities and Android Live Updates. |
 | [Lib-LocalNetwork](https://github.com/HuxerUI/Lib-LocalNetwork) | Provides LAN connectivity with bidirectional streams, service discovery, Wi-Fi hotspot access, and secure device pairing. |
+| [Lib-Location](https://github.com/HuxerUI/Lib-Location) | Provides location services with capability queries, one-shot fixes, and lifecycle-aware continuous updates. |
 | [Lib-NFC](https://github.com/HuxerUI/Lib-NFC) | Provides cross-platform NFC capabilities for HuxerUI applications. |
 | [Lib-Sensors](https://github.com/HuxerUI/Lib-Sensors) | Exposes cross-platform accelerometer and gyroscope sensor data. |
+| [Lib-SystemCalendar](https://github.com/HuxerUI/Lib-SystemCalendar) | Accesses native system calendars through Apple EventKit and Android CalendarContract. |
+| [Lib-SystemContacts](https://github.com/HuxerUI/Lib-SystemContacts) | Accesses native OS contacts and provides a privacy-friendly contact picker. |
+| [Lib-SystemShare](https://github.com/HuxerUI/Lib-SystemShare) | Presents native system share sheets across platforms. |
+| [Lib-WebSocket](https://github.com/HuxerUI/Lib-WebSocket) | Provides a cross-platform WebSocket client for real-time bidirectional messaging. |
 
 ## Documentation
 

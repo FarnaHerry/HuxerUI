@@ -1069,6 +1069,10 @@ public:
     return CreateLinuxHttpTransport();
   }
 
+  std::shared_ptr<GlobalShortcutTransport> CreateGlobalShortcutTransport() override {
+    return CreateLinuxGlobalShortcutTransport();
+  }
+
   std::shared_ptr<SystemTrayTransport> CreateSystemTrayTransport() override {
     return std::make_shared<LinuxSystemTrayTransport>();
   }

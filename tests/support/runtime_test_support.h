@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "application/application_internal.h"
+#include "application/global_shortcut_internal.h"
 #include "application/system_tray_internal.h"
 #include "internal_access.h"
 #include "runtime/ui_window_internal.h"
@@ -551,6 +552,8 @@ public:
 
   ScrollPhysics ScrollDefaults() const noexcept override;
 
+  std::shared_ptr<huxerui::detail::GlobalShortcutTransport> CreateGlobalShortcutTransport() override;
+
   std::shared_ptr<huxerui::detail::SystemTrayTransport> CreateSystemTrayTransport() override;
 
   std::shared_ptr<huxerui::detail::PermissionTransport> CreatePermissionTransport() override;
@@ -585,6 +588,7 @@ public:
   std::vector<TestPlatform*> created_windows;
   std::optional<GestureSettings> gesture_defaults;
   std::optional<ScrollPhysics> scroll_defaults;
+  std::shared_ptr<huxerui::detail::GlobalShortcutTransport> global_shortcut_transport;
   std::shared_ptr<TestSystemTrayTransport> system_tray_transport;
   std::shared_ptr<TestPermissionTransport> permission_transport;
   std::shared_ptr<huxerui::detail::FilePickerTransport> file_picker_transport;
