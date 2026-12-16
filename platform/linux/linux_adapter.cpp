@@ -1074,7 +1074,34 @@ public:
   }
 
   std::shared_ptr<SystemTrayTransport> CreateSystemTrayTransport() override {
-    return std::make_shared<LinuxSystemTrayTransport>();
+    return std::make_shared<LinuxSystemTrayTransport>(
+        std::nullopt,
+        [this](std::string token) { StoreActivationToken(std::move(token)); }
+    );
+  }
+
+  /// Stores a single-use host-issued activation token (such as Wayland xdg_activation_v1) for the next window
+  /// activation on the GTK application thread.
+  void StoreActivationToken(std::string token) {
+    if (stopped_ || token.empty()) {
+      return;
+    }
+    pending_activation_token_ = std::move(token);
+    pending_activation_token_time_ = std::chrono::steady_clock::now();
+  }
+
+  /// Consumes the pending activation token if it has not expired.
+  std::optional<std::string> TakeActivationToken() {
+    if (!pending_activation_token_.has_value()) {
+      return std::nullopt;
+    }
+    std::string token = std::move(*pending_activation_token_);
+    pending_activation_token_.reset();
+    constexpr auto max_age = std::chrono::seconds(5);
+    if (std::chrono::steady_clock::now() - pending_activation_token_time_ > max_age) {
+      return std::nullopt;
+    }
+    return token;
   }
 
   std::shared_ptr<SystemTaskTransport> CreateSystemTaskTransport() override {
@@ -1312,6 +1339,7 @@ private:
 
   void OnRuntimeStopped() override {
     StopObservingLifecycle();
+    pending_activation_token_.reset();
     stopped_ = true;
   }
   std::shared_ptr<LinuxUiThreadDispatcher> dispatcher_;
@@ -1319,6 +1347,8 @@ private:
   GtkCssProvider* transparent_window_style_ = nullptr;
   GListModel* windows_ = nullptr;
   std::vector<GObject*> observed_windows_;
+  std::optional<std::string> pending_activation_token_;
+  std::chrono::steady_clock::time_point pending_activation_token_time_{};
   bool stopped_ = false;
   bool clipboard_read_active_ = false;
   std::exception_ptr failure_;
@@ -1690,7 +1720,12 @@ public:
       }
       break;
     case WindowCommand::Activate:
-      gtk_widget_set_visible(GTK_WIDGET(window_), TRUE);
+      if (minimized_ && gtk_widget_get_visible(GTK_WIDGET(window_))) {
+        gtk_window_unminimize(window_);
+      }
+      if (const auto token = static_cast<LinuxRuntime&>(ApplicationRuntime()).TakeActivationToken()) {
+        gtk_window_set_startup_id(window_, token->c_str());
+      }
       gtk_window_present(window_);
       host_draw_pending_ = true;
       RequestFrameAt(Now());
