@@ -2483,10 +2483,14 @@ void detail::PointerInteraction::HandlePointerCancel(const PointerEvent& event) 
   if (captured == pointer_sessions_.end()) {
     return;
   }
+  const PointerSession* session = &captured->second;
   if (!captured->second.quarantined) {
     CancelPointerSession(captured->second, event);
   }
-  pointer_sessions_.erase(captured);
+  captured = pointer_sessions_.find(event.pointer_id);
+  if (captured != pointer_sessions_.end() && &captured->second == session) {
+    pointer_sessions_.erase(captured);
+  }
 }
 
 void detail::PointerInteraction::HandlePointerUp(const PointerEvent& event) {
@@ -2524,6 +2528,10 @@ void detail::PointerInteraction::HandlePointerUp(const PointerEvent& event) {
 
   if (session.chorded) {
     DispatchChordPointerEvent(session, event);
+    captured = pointer_sessions_.find(event.pointer_id);
+    if (captured == pointer_sessions_.end() || &captured->second != &session) {
+      return;
+    }
     session.last_position = event.position;
     if (final_release) {
       pointer_sessions_.erase(captured);
@@ -2563,7 +2571,10 @@ void detail::PointerInteraction::HandlePointerUp(const PointerEvent& event) {
       }
     } else {
       HUXERUI_DISCARD(UpdatePointerRecognition(session, *owner, event));
-      if (std::holds_alternative<ExtensionRecognitionState>(recognition.state)) {
+      if (!continue_release()) {
+        return;
+      }
+      if (std::holds_alternative<ExtensionRecognitionState>(session.recognitions[*owner].state)) {
         CommitPendingPointerFocus(session, event);
         if (!continue_release()) {
           return;
@@ -2571,9 +2582,15 @@ void detail::PointerInteraction::HandlePointerUp(const PointerEvent& event) {
       }
     }
     EndPointerInteraction(session, InteractionEvent::Type::Release, event);
-    recognition.active = false;
+    if (!continue_release()) {
+      return;
+    }
+    session.recognitions[*owner].active = false;
   } else {
     EndPointerInteraction(session, InteractionEvent::Type::Release, event);
+    if (!continue_release()) {
+      return;
+    }
     for (std::size_t index = 0; index < session.recognitions.size(); ++index) {
       PointerRecognition& recognition = session.recognitions[index];
       if (!recognition.active || std::holds_alternative<TapRecognitionState>(recognition.state) ||
@@ -2583,11 +2600,16 @@ void detail::PointerInteraction::HandlePointerUp(const PointerEvent& event) {
         continue;
       }
       const GestureDecision decision = UpdatePointerRecognition(session, index, event);
+      if (!continue_release()) {
+        return;
+      }
       if (decision == GestureDecision::Accept) {
-        AcceptPointerRecognition(session, index, event);
+        if (!AcceptPointerRecognition(session, index, event) || !continue_release()) {
+          return;
+        }
         break;
       }
-      recognition.active = false;
+      session.recognitions[index].active = false;
     }
     if (!session.owner.has_value()) {
       CommitPendingPointerFocus(session, event);
@@ -2618,6 +2640,9 @@ void detail::PointerInteraction::HandlePointerUp(const PointerEvent& event) {
         if (detail::MountedNode* target = FindNode(*runtime_state_.mounted_root_, *raw_target);
             target && target->interaction.enabled) {
           EmitEvent<ViewEvents::Pointer>(target->event_bindings, event);
+          if (!continue_release()) {
+            return;
+          }
         }
       }
       for (std::size_t index = 0; index < session.recognitions.size(); ++index) {
@@ -2627,17 +2652,31 @@ void detail::PointerInteraction::HandlePointerUp(const PointerEvent& event) {
           continue;
         }
         const GestureDecision decision = UpdatePointerRecognition(session, index, event);
+        if (!continue_release()) {
+          return;
+        }
         if (decision == GestureDecision::Accept) {
-          AcceptPointerRecognition(session, index, event);
-          if (auto* tap = std::get_if<TapRecognitionState>(&session.recognitions[index].state)) {
-            PublishTap(*tap, event);
+          if (!AcceptPointerRecognition(session, index, event) || !continue_release()) {
+            return;
+          }
+          if (const auto* tap = std::get_if<TapRecognitionState>(&session.recognitions[index].state)) {
+            TapRecognitionState tap_copy = *tap;
+            PublishTap(tap_copy, event);
           } else {
-            PublishContextMenu(std::get<ContextMenuRecognitionState>(session.recognitions[index].state), event);
+            ContextMenuRecognitionState context_menu_copy =
+                std::get<ContextMenuRecognitionState>(session.recognitions[index].state);
+            PublishContextMenu(context_menu_copy, event);
+          }
+          if (!continue_release()) {
+            return;
           }
           break;
         } else {
           const PointerEvent cancellation = CancellationEvent(event);
           CancelPointerRecognition(session.recognitions[index], cancellation);
+          if (!continue_release()) {
+            return;
+          }
         }
       }
     }
@@ -2674,6 +2713,9 @@ void detail::PointerInteraction::HandlePointerUp(const PointerEvent& event) {
         break;
       }
     }
+  }
+  if (!continue_release()) {
+    return;
   }
   if (final_release) {
     pointer_sessions_.erase(captured);
