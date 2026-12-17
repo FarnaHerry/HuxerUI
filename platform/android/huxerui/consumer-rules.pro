@@ -33,8 +33,7 @@
     private float backdropDensity();
     private android.graphics.Canvas beginBackdropCanvas(android.graphics.Canvas, int);
     private void finishBackdropCanvas(android.graphics.Canvas, android.graphics.Canvas, float);
-    private java.nio.ByteBuffer backdropPixels(android.graphics.Canvas);
-    private int backdropStride(android.graphics.Canvas);
+    private java.nio.ByteBuffer backdropCropPixels(android.graphics.Canvas, int, int, int, int);
     private android.graphics.Bitmap makeBackdropBitmap(int, int, java.nio.ByteBuffer);
     private void drawBackdropBitmap(android.graphics.Canvas, android.graphics.Bitmap, float, float);
     private boolean reuseGpuBackdrop(android.graphics.Canvas, long);
@@ -43,6 +42,12 @@
     private android.graphics.Canvas beginGpuBackdrop(int, int);
     private void pushGpuBackdropTile(android.graphics.Canvas, int, int, int, int, int, int);
     private int endGpuBackdrop(android.graphics.Canvas, long, boolean);
+    private int renderNodeCacheGeneration(android.graphics.Canvas);
+    private boolean drawCachedRenderNode(android.graphics.Canvas, long);
+    private android.graphics.Canvas beginCachedRenderNode(long, int, int, int, int);
+    private void endCachedRenderNode(android.graphics.Canvas, long, boolean);
+    private void evictCachedRenderNode(long);
+    private void pushTranslate(android.graphics.Canvas, float, float);
 }
 -keepclassmembers class org.huxerui.HuxerUITextLayout {
     float[] measure();

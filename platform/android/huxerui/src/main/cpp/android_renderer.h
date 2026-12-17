@@ -129,7 +129,7 @@ private:
   // Bitmap-backed Canvas capture, pixel access, and replacement.
   jmethodID begin_backdrop_ = nullptr;
   jmethodID finish_backdrop_ = nullptr;
-  jmethodID backdrop_pixels_ = nullptr;
+  jmethodID backdrop_crop_pixels_ = nullptr;
   jmethodID make_backdrop_bitmap_ = nullptr;
   jmethodID draw_backdrop_ = nullptr;
 
