@@ -1,6 +1,10 @@
 #include <catch2/catch_amalgamated.hpp>
 
+#include <algorithm>
 #include <cstdint>
+#include <functional>
+#include <memory>
+#include <unordered_map>
 #include <vector>
 
 #include <huxerui/paint.h>
@@ -81,7 +85,10 @@ TEST_CASE("AndroidRenderCachePlannerTracksSubtreeFingerprintsAcrossOuterTransfor
   CHECK_FALSE(with_backdrop[1].cacheable);
 }
 
-TEST_CASE("AndroidRenderCacheIndexReusesInPlaceSlotsEvictsLruAndClearsOnGenerationChange") {
+TEST_CASE("AndroidRenderCacheIndexAllocatesFreshHandlesOnMissEvictsLruAndClearsOnGenerationChange") {
+  CHECK(detail::AndroidRenderCacheIndex::default_max_drawings == 2048U);
+  CHECK(detail::AndroidRenderCacheIndex::default_max_subtrees == 1024U);
+
   detail::AndroidRenderCacheIndex cache(/*max_drawings=*/2, /*max_subtrees=*/2);
   REQUIRE(cache.SyncGeneration(1));
   REQUIRE_FALSE(cache.SyncGeneration(1));
@@ -98,29 +105,43 @@ TEST_CASE("AndroidRenderCacheIndexReusesInPlaceSlotsEvictsLruAndClearsOnGenerati
   REQUIRE(hit_1.has_value());
   CHECK(*hit_1 == draw_1);
 
-  // Updating slot 10 to revision 2 reuses the same RenderNode handle in place without evicting slot 20.
+  // Updating slot 10 to revision 2 allocates a fresh immutable RenderNode handle and retires old draw_1
+  // from the Java lookup table without evicting sibling slot 20.
   CHECK_FALSE(cache.LookupDrawing(10, false, 2, 3, bounds).has_value());
   const auto updated_1 = cache.AcquireDrawingSlot(10, false, 2, 3, bounds, evicted);
-  CHECK(updated_1 == draw_1);
-  CHECK(evicted.empty());
+  CHECK(updated_1 != draw_1);
+  CHECK(updated_1 != draw_2);
+  REQUIRE(evicted.size() == 1U);
+  CHECK(evicted.front() == draw_1);
 
-  // Inserting a third drawing evicts LRU slot 20 and reports its handle to Java for discardDisplayList().
+  // Inserting a third drawing evicts LRU slot 20 while keeping MRU updated_1.
+  evicted.clear();
   const auto draw_3 = cache.AcquireDrawingSlot(30, false, 1, 3, bounds, evicted);
-  CHECK(draw_3 != draw_1);
+  CHECK(draw_3 != updated_1);
   REQUIRE(evicted.size() == 1U);
   CHECK(evicted.front() == draw_2);
+  CHECK(cache.LookupDrawing(10, false, 2, 3, bounds) == updated_1);
 
-  // Subtree handles stay distinct from drawing handles and clear on generation change.
+  // Subtree handles also allocate a fresh handle on update and clear on generation change.
   evicted.clear();
   const auto sub_1 = cache.AcquireSubtreeSlot(10, 0x1111ULL, 0x2222ULL, 4U, evicted);
-  CHECK(sub_1 != draw_1);
+  const auto sub_2 = cache.AcquireSubtreeSlot(20, 0x3333ULL, 0x4444ULL, 2U, evicted);
+  CHECK(evicted.empty());
+  CHECK(sub_1 != updated_1);
   REQUIRE(cache.LookupSubtree(10, 0x1111ULL, 0x2222ULL, 4U) == sub_1);
+
+  const auto updated_sub_1 = cache.AcquireSubtreeSlot(10, 0x5555ULL, 0x6666ULL, 4U, evicted);
+  CHECK(updated_sub_1 != sub_1);
+  REQUIRE(evicted.size() == 1U);
+  CHECK(evicted.front() == sub_1);
+  CHECK(cache.LookupSubtree(10, 0x5555ULL, 0x6666ULL, 4U) == updated_sub_1);
+  CHECK(cache.LookupSubtree(20, 0x3333ULL, 0x4444ULL, 2U) == sub_2);
 
   REQUIRE(cache.SyncGeneration(2));
   CHECK(cache.DrawingCount() == 0U);
   CHECK(cache.SubtreeCount() == 0U);
   CHECK_FALSE(cache.LookupDrawing(10, false, 2, 3, bounds).has_value());
-  CHECK_FALSE(cache.LookupSubtree(10, 0x1111ULL, 0x2222ULL, 4U).has_value());
+  CHECK_FALSE(cache.LookupSubtree(10, 0x5555ULL, 0x6666ULL, 4U).has_value());
 }
 
 TEST_CASE("AndroidBackdropCaptureRectComputesTightClampedSampleBounds") {
@@ -240,6 +261,461 @@ TEST_CASE("AndroidRenderCacheIndexProtectsActiveRecordingHandlesFromLruEviction"
   CHECK(evicted.front() == inactive_draw);
   CHECK(cache.LookupDrawing(10, false, 1, 1, bounds) == active_draw);
   cache.EndRecording(active_draw);
+}
+
+namespace {
+
+struct SimRenderNode {
+  struct Op {
+    std::uint64_t draw_tag = 0;
+    std::shared_ptr<SimRenderNode> child_node;
+  };
+
+  bool has_display_list = false;
+  bool committed_once = false;
+  bool mutated_after_commit = false;
+  std::vector<Op> ops;
+
+  void DiscardDisplayList() noexcept {
+    if (committed_once) {
+      mutated_after_commit = true;
+    }
+    has_display_list = false;
+    ops.clear();
+  }
+};
+
+struct SimulatedApi29RenderNodeCache {
+  std::unordered_map<std::int64_t, std::shared_ptr<SimRenderNode>> nodes;
+  std::vector<std::shared_ptr<SimRenderNode>> recording_stack;
+  std::function<bool(std::int64_t, detail::AndroidRenderNodeBounds)> should_fail_begin;
+
+  bool Draw(SimRenderNode* canvas, std::int64_t key) const {
+    const auto found = nodes.find(key);
+    if (found == nodes.end() || !found->second || !found->second->has_display_list) {
+      return false;
+    }
+    canvas->ops.push_back({0, found->second});
+    return true;
+  }
+
+  SimRenderNode* BeginRecording(std::int64_t key, detail::AndroidRenderNodeBounds bounds) {
+    if (bounds.Empty() || (should_fail_begin && should_fail_begin(key, bounds))) {
+      return nullptr;
+    }
+    auto node = std::make_shared<SimRenderNode>();
+    nodes[key] = node;
+    recording_stack.push_back(node);
+    return node.get();
+  }
+
+  void EndRecording(SimRenderNode* parent, std::int64_t key, bool commit) {
+    if (recording_stack.empty()) {
+      return;
+    }
+    auto node = recording_stack.back();
+    recording_stack.pop_back();
+    node->has_display_list = !node->ops.empty();
+    if (commit && parent != nullptr && node->has_display_list) {
+      node->committed_once = true;
+      parent->ops.push_back({0, node});
+    } else if (!commit) {
+      node->DiscardDisplayList();
+      if (const auto found = nodes.find(key); found != nodes.end() && found->second == node) {
+        nodes.erase(found);
+      }
+    } else if (!node->has_display_list) {
+      if (const auto found = nodes.find(key); found != nodes.end() && found->second == node) {
+        nodes.erase(found);
+      }
+    }
+  }
+
+  void Evict(std::int64_t key) {
+    const auto found = nodes.find(key);
+    if (found != nodes.end() && std::ranges::find(recording_stack, found->second) == recording_stack.end()) {
+      nodes.erase(found);
+    }
+  }
+
+  void Clear() {
+    nodes.clear();
+    recording_stack.clear();
+  }
+};
+
+void FlattenDisplayList(const SimRenderNode& node, std::vector<std::uint64_t>& output) {
+  CHECK_FALSE(node.mutated_after_commit);
+  for (const auto& op : node.ops) {
+    if (op.child_node) {
+      CHECK(op.child_node->has_display_list);
+      FlattenDisplayList(*op.child_node, output);
+    } else {
+      output.push_back(op.draw_tag);
+    }
+  }
+}
+
+struct SimulatedRange {
+  std::size_t first = 0;
+  std::size_t end = 0;
+  std::size_t cursor = 0;
+  bool use_render_node_cache = true;
+  const std::vector<detail::AndroidRenderSubtreePlan>* plans = nullptr;
+};
+
+struct SimulatedCacheHost {
+  SimulatedApi29RenderNodeCache& hwui;
+  SimRenderNode* canvas = nullptr;
+
+  SimRenderNode* TargetCanvas() const noexcept {
+    return canvas;
+  }
+
+  bool HasException() const noexcept {
+    return false;
+  }
+
+  bool DrawCached(std::int64_t handle) const {
+    return hwui.Draw(canvas, handle);
+  }
+
+  SimRenderNode* BeginRecording(std::int64_t handle, detail::AndroidRenderNodeBounds bounds) const {
+    return hwui.BeginRecording(handle, bounds);
+  }
+
+  bool IsValidCanvas(SimRenderNode* recording) const noexcept {
+    return recording != nullptr;
+  }
+
+  SimRenderNode* UnwrapCanvas(SimRenderNode* recording) const noexcept {
+    return recording;
+  }
+
+  bool EndRecording(std::int64_t handle, bool ok) const {
+    hwui.EndRecording(ok ? canvas : nullptr, handle, ok);
+    return ok;
+  }
+};
+
+bool RenderSimulatedDrawing(
+    detail::AndroidRenderCacheIndex& cache, std::vector<std::int64_t>& evicted_handles,
+    SimulatedApi29RenderNodeCache& hwui, SimRenderNode* canvas, const Drawing& drawing, std::uint64_t node_id,
+    bool foreground, SimulatedRange& range
+) {
+  SimulatedCacheHost host{hwui, canvas};
+  return detail::ReplayAndroidCachedDrawing(
+      cache,
+      evicted_handles,
+      drawing,
+      node_id,
+      foreground,
+      &range,
+      host,
+      [&](SimRenderNode* target) {
+        for (const PaintCommand& command : drawing.Commands()) {
+          if (std::holds_alternative<PlacePlatformViewCommand>(command)) {
+            continue;
+          }
+          const bool selected = range.cursor >= range.first && range.cursor < range.end;
+          ++range.cursor;
+          if (!selected) {
+            continue;
+          }
+          const std::uint64_t tag =
+              (node_id << 16U) | (static_cast<std::uint64_t>(drawing.Revision()) << 4U) | (foreground ? 1ULL : 0ULL);
+          target->ops.push_back({tag, nullptr});
+        }
+        return true;
+      }
+  );
+}
+
+bool RenderSimulatedTree(
+    detail::AndroidRenderCacheIndex& cache, std::vector<std::int64_t>& evicted_handles,
+    SimulatedApi29RenderNodeCache& hwui, SimRenderNode* canvas, const RenderNode& node, SimulatedRange& range,
+    std::size_t plan_index
+) {
+  if (!node.visible || node.opacity <= 0.0F) {
+    return true;
+  }
+  const bool has_plan = range.plans != nullptr && plan_index < range.plans->size();
+  const detail::AndroidRenderSubtreePlan* plan = has_plan ? &(*range.plans)[plan_index] : nullptr;
+  if (plan != nullptr && (plan->end_command <= range.first || plan->first_command >= range.end)) {
+    range.cursor = plan->end_command;
+    return true;
+  }
+  SimulatedCacheHost host{hwui, canvas};
+  return detail::ReplayAndroidCachedSubtree(
+      cache,
+      evicted_handles,
+      node,
+      plan,
+      &range,
+      host,
+      [&](SimRenderNode* target) {
+        if (!RenderSimulatedDrawing(cache, evicted_handles, hwui, target, node.content, node.id, false, range)) {
+          return false;
+        }
+        std::size_t child_plan = has_plan ? plan_index + 1 : 0;
+        for (const RenderNode* child : node.children) {
+          if (child == nullptr || !child->visible || child->opacity <= 0.0F) {
+            continue;
+          }
+          if (!RenderSimulatedTree(cache, evicted_handles, hwui, target, *child, range, child_plan)) {
+            return false;
+          }
+          if (has_plan) {
+            child_plan = (*range.plans)[child_plan].next_sibling_plan;
+          }
+        }
+        return RenderSimulatedDrawing(cache, evicted_handles, hwui, target, node.foreground, node.id, true, range);
+      }
+  );
+}
+
+void RecordSolidCard(Drawing& drawing, Color color) {
+  PaintContext paint(drawing, {0.0F, 0.0F, 120.0F, 40.0F});
+  paint.DrawRect({0.0F, 0.0F, 120.0F, 40.0F}, color, 8.0F);
+  paint.Finish();
+}
+
+} // namespace
+
+TEST_CASE("AndroidRenderCachePreservesParentReferencedAndSameFrameRenderNodesAcrossLruEviction") {
+  detail::AndroidRenderCacheIndex cache(/*max_drawings=*/3, /*max_subtrees=*/6);
+  REQUIRE(cache.SyncGeneration(1));
+  SimulatedApi29RenderNodeCache hwui;
+  std::vector<std::int64_t> evicted_handles;
+
+  // Settings section with two nested row subtrees and leaf drawings.
+  RenderNode row_a_leaf;
+  row_a_leaf.id = 111;
+  RecordSolidCard(row_a_leaf.content, Color::Rgb(240, 80, 80));
+  RenderNode row_a;
+  row_a.id = 11;
+  row_a.children = {&row_a_leaf};
+
+  RenderNode row_b_leaf;
+  row_b_leaf.id = 112;
+  RecordSolidCard(row_b_leaf.content, Color::Rgb(80, 180, 240));
+  RenderNode row_b;
+  row_b.id = 12;
+  row_b.children = {&row_b_leaf};
+
+  RenderNode settings_section;
+  settings_section.id = 10;
+  RecordSolidCard(settings_section.content, Color::Rgb(250, 250, 252));
+  settings_section.children = {&row_a, &row_b};
+
+  std::vector<RenderNode> list_leaves(6);
+  std::vector<RenderNode> list_rows(6);
+  for (std::size_t index = 0; index < list_rows.size(); ++index) {
+    list_leaves[index].id = 300 + index;
+    RecordSolidCard(list_leaves[index].content, Color::Rgb(100, 120, static_cast<std::uint8_t>(index * 30)));
+    list_rows[index].id = 200 + index;
+    list_rows[index].children = {&list_leaves[index]};
+  }
+
+  std::vector<detail::AndroidRenderSubtreePlan> last_plans;
+  auto render_frame = [&](const std::vector<const RenderNode*>& visible_list_rows) {
+    RenderNode list_container;
+    list_container.id = 20;
+    list_container.children = visible_list_rows;
+
+    RenderNode root;
+    root.id = 1;
+    root.children = {&settings_section, &list_container};
+
+    detail::PrepareAndroidSubtreePlans(root, last_plans);
+    REQUIRE_FALSE(last_plans.empty());
+
+    auto frame_root = std::make_shared<SimRenderNode>();
+    SimulatedRange range{0, last_plans[0].end_command, 0, true, &last_plans};
+    REQUIRE(RenderSimulatedTree(cache, evicted_handles, hwui, frame_root.get(), root, range, 0));
+    CHECK(range.cursor == last_plans[0].end_command);
+
+    // Flush evictions before returning, matching DrawSlice's EvictionFlusher running before RenderThread syncs.
+    for (const std::int64_t evicted : evicted_handles) {
+      hwui.Evict(evicted);
+    }
+    evicted_handles.clear();
+    return frame_root;
+  };
+
+  const auto tag_for = [](std::uint64_t node_id, std::uint64_t revision = 1) {
+    return (node_id << 16U) | (revision << 4U);
+  };
+
+  // Frame 1 populates settings_section (and nested row_a/row_b) plus one list row.
+  const auto frame_1 = render_frame({&list_rows[0]});
+  const auto row_a_plan = last_plans[2];
+  const auto row_b_plan = last_plans[4];
+  std::vector<std::uint64_t> pixels_1;
+  FlattenDisplayList(*frame_1, pixels_1);
+  CHECK(pixels_1 == std::vector<std::uint64_t>{tag_for(10), tag_for(111), tag_for(112), tag_for(300)});
+
+  // Frame 2 hits settings_section (moving parent to MRU without refreshing row_a/row_b) while scrolling three new
+  // list rows evicts row_a, row_b, and their leaf drawings from the cache and Java table.
+  const std::uint64_t hits_before = cache.GetStats().subtree_hits;
+  const auto frame_2 = render_frame({&list_rows[1], &list_rows[2], &list_rows[3]});
+  CHECK(cache.GetStats().subtree_hits == hits_before + 1);
+  CHECK_FALSE(cache.LookupSubtree(11, row_a_plan.hash_hi, row_a_plan.hash_lo, row_a_plan.visible_children).has_value());
+  CHECK_FALSE(cache.LookupSubtree(12, row_b_plan.hash_hi, row_b_plan.hash_lo, row_b_plan.visible_children).has_value());
+  CHECK_FALSE(cache.LookupDrawing(111, false, row_a_leaf.content.Revision(), 1, row_a_leaf.content.Bounds()).has_value());
+  CHECK_FALSE(cache.LookupDrawing(112, false, row_b_leaf.content.Revision(), 1, row_b_leaf.content.Bounds()).has_value());
+
+  // Frame 3 hits settings_section again after its children were evicted; nested DisplayLists remain intact.
+  const auto frame_3 = render_frame({&list_rows[2], &list_rows[3], &list_rows[4]});
+  CHECK(cache.GetStats().subtree_hits >= hits_before + 2);
+  std::vector<std::uint64_t> pixels_3;
+  FlattenDisplayList(*frame_3, pixels_3);
+  CHECK(
+      pixels_3 ==
+      std::vector<std::uint64_t>{
+          tag_for(10),
+          tag_for(111),
+          tag_for(112),
+          tag_for(302),
+          tag_for(303),
+          tag_for(304),
+      }
+  );
+
+  // Frame 4 renders 10 subtrees and 9 drawings in a single frame (exceeding both max_subtrees=6 and max_drawings=3
+  // within the same frame and flushing evictions immediately); earlier nodes in the same frame stay intact.
+  const auto overflow_frame =
+      render_frame({&list_rows[0], &list_rows[1], &list_rows[2], &list_rows[3], &list_rows[4], &list_rows[5]});
+  CHECK(hwui.nodes.size() <= 9U);
+  std::vector<std::uint64_t> overflow_pixels;
+  FlattenDisplayList(*overflow_frame, overflow_pixels);
+  CHECK(
+      overflow_pixels ==
+      std::vector<std::uint64_t>{
+          tag_for(10),
+          tag_for(111),
+          tag_for(112),
+          tag_for(300),
+          tag_for(301),
+          tag_for(302),
+          tag_for(303),
+          tag_for(304),
+          tag_for(305),
+      }
+  );
+
+  // Re-recording row_a_leaf on Frame 5 allocates fresh handles without mutating in-flight frames,
+  // and clearing the cache leaves in-flight frame trees intact.
+  const std::uint64_t old_rev = row_a_leaf.content.Revision();
+  RecordSolidCard(row_a_leaf.content, Color::Rgb(40, 220, 120));
+  const std::uint64_t new_rev = row_a_leaf.content.Revision();
+  REQUIRE(new_rev != old_rev);
+
+  const auto frame_5 = render_frame({&list_rows[4], &list_rows[5]});
+  hwui.Clear();
+
+  std::vector<std::uint64_t> pixels_2_after_clear;
+  FlattenDisplayList(*frame_2, pixels_2_after_clear);
+  CHECK(
+      pixels_2_after_clear ==
+      std::vector<std::uint64_t>{
+          tag_for(10, old_rev),
+          tag_for(111, old_rev),
+          tag_for(112, old_rev),
+          tag_for(301),
+          tag_for(302),
+          tag_for(303),
+      }
+  );
+
+  std::vector<std::uint64_t> pixels_5_after_clear;
+  FlattenDisplayList(*frame_5, pixels_5_after_clear);
+  CHECK(
+      pixels_5_after_clear ==
+      std::vector<std::uint64_t>{
+          tag_for(10, old_rev),
+          tag_for(111, new_rev),
+          tag_for(112, old_rev),
+          tag_for(304),
+          tag_for(305),
+      }
+  );
+}
+
+TEST_CASE("AndroidRenderCacheFallsBackToDirectReplayAndAdvancesCursorWhenBeginRecordingReturnsNull") {
+  detail::AndroidRenderCacheIndex cache;
+  REQUIRE(cache.SyncGeneration(1));
+  SimulatedApi29RenderNodeCache hwui;
+  std::vector<std::int64_t> evicted_handles;
+
+  RenderNode leaf_a;
+  leaf_a.id = 51;
+  RecordSolidCard(leaf_a.content, Color::Rgb(200, 60, 60));
+  RenderNode subtree_a;
+  subtree_a.id = 50;
+  RecordSolidCard(subtree_a.content, Color::Rgb(240, 240, 240));
+  subtree_a.children = {&leaf_a};
+
+  RenderNode leaf_b;
+  leaf_b.id = 61;
+  RecordSolidCard(leaf_b.content, Color::Rgb(60, 200, 60));
+  RenderNode subtree_b;
+  subtree_b.id = 60;
+  RecordSolidCard(subtree_b.content, Color::Rgb(220, 220, 220));
+  subtree_b.children = {&leaf_b};
+
+  RenderNode trailing_leaf;
+  trailing_leaf.id = 70;
+  RecordSolidCard(trailing_leaf.content, Color::Rgb(60, 60, 200));
+
+  RenderNode root;
+  root.id = 1;
+  root.children = {&subtree_a, &subtree_b, &trailing_leaf};
+
+  std::vector<detail::AndroidRenderSubtreePlan> plans;
+  detail::PrepareAndroidSubtreePlans(root, plans);
+  REQUIRE_FALSE(plans.empty());
+  REQUIRE(plans[0].end_command == 5U);
+
+  // Fail BeginRecording for root (call 1), subtree_a (call 2), and subtree_b's content drawing (call 6, after
+  // subtree_b itself succeeds on call 5), exercising both subtree-level and drawing-level null-recording fallback.
+  std::size_t begin_calls = 0;
+  hwui.should_fail_begin = [&](std::int64_t, detail::AndroidRenderNodeBounds) {
+    ++begin_calls;
+    return begin_calls == 1U || begin_calls == 2U || begin_calls == 6U;
+  };
+
+  SimRenderNode frame_root;
+  SimulatedRange range{0, plans[0].end_command, 0, true, &plans};
+  REQUIRE(RenderSimulatedTree(cache, evicted_handles, hwui, &frame_root, root, range, 0));
+  CHECK(range.cursor == 5U);
+  CHECK(evicted_handles.size() == 3U);
+
+  // Failed slots were cleaned up from the cache index while successful siblings remained cached.
+  CHECK_FALSE(cache.LookupSubtree(subtree_a.id, plans[1].hash_hi, plans[1].hash_lo, plans[1].visible_children).has_value());
+  CHECK_FALSE(
+      cache.LookupDrawing(subtree_b.id, false, subtree_b.content.Revision(), 1, subtree_b.content.Bounds()).has_value()
+  );
+  CHECK(
+      cache.LookupDrawing(trailing_leaf.id, false, trailing_leaf.content.Revision(), 1, trailing_leaf.content.Bounds())
+          .has_value()
+  );
+
+  const auto tag_for = [](std::uint64_t node_id) {
+    return (node_id << 16U) | (1ULL << 4U);
+  };
+  std::vector<std::uint64_t> rendered_ops;
+  FlattenDisplayList(frame_root, rendered_ops);
+  CHECK(
+      rendered_ops ==
+      std::vector<std::uint64_t>{
+          tag_for(50),
+          tag_for(51),
+          tag_for(60),
+          tag_for(61),
+          tag_for(70),
+      }
+  );
 }
 
 } // namespace huxerui::test

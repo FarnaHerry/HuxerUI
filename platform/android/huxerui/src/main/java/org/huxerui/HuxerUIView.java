@@ -190,6 +190,7 @@ public final class HuxerUIView extends ViewGroup {
 
     // Keep a complete base slice visible until the TextureView consumes this activation's first output buffer.
     private HuxerUIBackdropLayer backdropLayer;
+    private Canvas activeGpuBackdropCanvas;
     private boolean backdropActive;
     private boolean captureBackdropBootstrap;
     private Bitmap backdropBootstrap;
@@ -2260,6 +2261,7 @@ public final class HuxerUIView extends ViewGroup {
 
     private Canvas beginGpuBackdrop(int width, int height) {
         final Canvas canvas = backdropLayer.beginCapture(width, height);
+        activeGpuBackdropCanvas = canvas;
         if (canvas != null) canvas.drawColor(0, android.graphics.PorterDuff.Mode.SRC);
         return canvas;
     }
@@ -2272,6 +2274,9 @@ public final class HuxerUIView extends ViewGroup {
     }
 
     private int endGpuBackdrop(Canvas canvas, long revision, boolean complete) {
+        if (activeGpuBackdropCanvas == canvas) {
+            activeGpuBackdropCanvas = null;
+        }
         final int generation = backdropLayer.endCapture(canvas, revision, complete);
         backdropActive = generation != 0;
         return generation;
@@ -2303,6 +2308,7 @@ public final class HuxerUIView extends ViewGroup {
     }
 
     private void clearBackdropFallbackPools() {
+        activeGpuBackdropCanvas = null;
         readyBackdropCanvases.clear();
         inFlightBackdropCanvases.clear();
         backdropRegionBitmap = null;
@@ -2323,7 +2329,8 @@ public final class HuxerUIView extends ViewGroup {
     }
 
     private int renderNodeCacheGeneration(Canvas canvas) {
-        if (Build.VERSION.SDK_INT < 29 || !canvas.isHardwareAccelerated()) {
+        if (Build.VERSION.SDK_INT < 29 || canvas == null || canvas == activeGpuBackdropCanvas
+                || !canvas.isHardwareAccelerated()) {
             return 0;
         }
         if (renderNodeCache == null) {
@@ -2374,17 +2381,15 @@ public final class HuxerUIView extends ViewGroup {
             if (width <= 0 || height <= 0) {
                 return null;
             }
-            android.graphics.RenderNode node = nodes.get(key);
-            if (node == null) {
-                node = new android.graphics.RenderNode("huxerui-node");
-                nodes.put(key, node);
-            }
+            // Treat committed RenderNodes as immutable so ancestor DisplayLists and in-flight frames stay intact.
+            android.graphics.RenderNode node = new android.graphics.RenderNode("huxerui-node");
             node.setClipToBounds(false);
             node.setPosition(left, top, right, bottom);
             Canvas canvas = node.beginRecording(width, height);
             if (left != 0 || top != 0) {
                 canvas.translate(-left, -top);
             }
+            nodes.put(key, node);
             recordingStack.add(node);
             return canvas;
         }
@@ -2399,6 +2404,10 @@ public final class HuxerUIView extends ViewGroup {
                 parent.drawRenderNode(node);
             } else if (!commit) {
                 node.discardDisplayList();
+                if (nodes.get(key) == node) {
+                    nodes.remove(key);
+                }
+            } else if (!node.hasDisplayList() && nodes.get(key) == node) {
                 nodes.remove(key);
             }
         }
@@ -2406,15 +2415,11 @@ public final class HuxerUIView extends ViewGroup {
         void evict(long key) {
             android.graphics.RenderNode node = nodes.get(key);
             if (node != null && !recordingStack.contains(node)) {
-                node.discardDisplayList();
                 nodes.remove(key);
             }
         }
 
         void clear() {
-            for (int index = 0; index < nodes.size(); ++index) {
-                nodes.valueAt(index).discardDisplayList();
-            }
             nodes.clear();
             recordingStack.clear();
         }

@@ -1416,111 +1416,107 @@ jbyteArray AndroidRenderer::EmptyByteArray(
 }
 
 void AndroidRenderer::FlushRenderNodeEvictions(JNIEnv* environment, jobject view) {
-  for (const std::int64_t evicted : evicted_handles_) {
-    environment->CallVoidMethod(view, evict_cached_render_node_, static_cast<jlong>(evicted));
+  std::size_t flushed = 0;
+  for (; flushed < evicted_handles_.size(); ++flushed) {
+    environment->CallVoidMethod(view, evict_cached_render_node_, static_cast<jlong>(evicted_handles_[flushed]));
     if (environment->ExceptionCheck()) {
       break;
     }
   }
-  evicted_handles_.clear();
+  evicted_handles_.erase(evicted_handles_.begin(), evicted_handles_.begin() + static_cast<std::ptrdiff_t>(flushed));
 }
+
+namespace {
+
+struct JniRenderNodeCacheHost {
+  JNIEnv* environment;
+  jobject view;
+  jobject canvas;
+  jmethodID draw_cached;
+  jmethodID begin_cached;
+  jmethodID end_cached;
+
+  jobject TargetCanvas() const noexcept {
+    return canvas;
+  }
+
+  bool HasException() const {
+    return environment->ExceptionCheck() == JNI_TRUE;
+  }
+
+  bool DrawCached(std::int64_t handle) const {
+    return environment->CallBooleanMethod(view, draw_cached, canvas, static_cast<jlong>(handle)) == JNI_TRUE;
+  }
+
+  android::LocalRef<jobject> BeginRecording(std::int64_t handle, AndroidRenderNodeBounds bounds) const {
+    return {
+        environment,
+        environment->CallObjectMethod(
+            view,
+            begin_cached,
+            static_cast<jlong>(handle),
+            static_cast<jint>(bounds.left),
+            static_cast<jint>(bounds.top),
+            static_cast<jint>(bounds.right),
+            static_cast<jint>(bounds.bottom)
+        ),
+    };
+  }
+
+  bool IsValidCanvas(const android::LocalRef<jobject>& recording) const noexcept {
+    return static_cast<bool>(recording);
+  }
+
+  jobject UnwrapCanvas(const android::LocalRef<jobject>& recording) const noexcept {
+    return recording.Get();
+  }
+
+  bool EndRecording(std::int64_t handle, bool ok) const {
+    const auto exception = android::LocalRef<jthrowable>(environment, environment->ExceptionOccurred());
+    if (exception) {
+      environment->ExceptionClear();
+    }
+    const bool commit = ok && !exception;
+    environment->CallVoidMethod(
+        view, end_cached, commit ? canvas : nullptr, static_cast<jlong>(handle), static_cast<jboolean>(commit)
+    );
+    if (exception) {
+      if (environment->ExceptionCheck()) {
+        environment->ExceptionClear();
+      }
+      environment->Throw(exception.Get());
+      return false;
+    }
+    return commit && !environment->ExceptionCheck();
+  }
+};
+
+} // namespace
 
 bool AndroidRenderer::ReplayDrawing(
     JNIEnv* environment, jobject view, jobject canvas, const Drawing& drawing, std::uint64_t node_identity,
     bool foreground, CommandRange* range
 ) {
-  if (drawing.Commands().empty()) {
-    return true;
-  }
-  const std::size_t raster_count = AndroidRasterCommandCount(drawing);
-  bool full_drawing = range == nullptr;
-  if (range != nullptr) {
-    if (range->cursor + raster_count <= range->first || range->cursor >= range->end) {
-      range->cursor += raster_count;
-      return true;
-    }
-    full_drawing = range->cursor >= range->first && range->cursor + raster_count <= range->end;
-  }
-
-  if (range != nullptr && range->use_render_node_cache && full_drawing && node_identity != 0 &&
-      AndroidDrawingIsCacheable(drawing)) {
-    const std::uint64_t revision = drawing.Revision();
-    const std::size_t command_count = drawing.Commands().size();
-    const Rect bounds = drawing.Bounds();
-    const AndroidRenderNodeBounds node_bounds = QuantizeAndroidRenderNodeBounds(bounds);
-    if (!node_bounds.Empty()) {
-      if (const auto hit = render_cache_.LookupDrawing(node_identity, foreground, revision, command_count, bounds)) {
-        const jboolean drawn =
-            environment->CallBooleanMethod(view, draw_cached_render_node_, canvas, static_cast<jlong>(*hit));
-        if (environment->ExceptionCheck()) {
-          return false;
-        }
-        if (drawn == JNI_TRUE) {
-          range->cursor += raster_count;
-          return true;
-        }
+  const JniRenderNodeCacheHost cache_host{
+      environment,
+      view,
+      canvas,
+      draw_cached_render_node_,
+      begin_cached_render_node_,
+      end_cached_render_node_,
+  };
+  return ReplayAndroidCachedDrawing(
+      render_cache_,
+      evicted_handles_,
+      drawing,
+      node_identity,
+      foreground,
+      range,
+      cache_host,
+      [&](jobject target_canvas) {
+        return ReplayDrawingDirect(environment, view, target_canvas, drawing, node_identity, foreground, range);
       }
-
-      const std::int64_t handle = render_cache_.AcquireDrawingSlot(
-          node_identity, foreground, revision, command_count, bounds, evicted_handles_
-      );
-      auto recording = android::LocalRef<jobject>(
-          environment,
-          environment->CallObjectMethod(
-              view,
-              begin_cached_render_node_,
-              static_cast<jlong>(handle),
-              static_cast<jint>(node_bounds.left),
-              static_cast<jint>(node_bounds.top),
-              static_cast<jint>(node_bounds.right),
-              static_cast<jint>(node_bounds.bottom)
-          )
-      );
-      if (!recording || environment->ExceptionCheck()) {
-        render_cache_.EraseDrawingSlot(node_identity, foreground);
-        evicted_handles_.push_back(handle);
-        return !environment->ExceptionCheck();
-      }
-      render_cache_.BeginRecording(handle);
-
-      const std::size_t saved_first = range->first;
-      const std::size_t saved_end = range->end;
-      const std::size_t saved_cursor = range->cursor;
-      const bool saved_cache = std::exchange(range->use_render_node_cache, false);
-      range->first = 0;
-      range->end = raster_count;
-      range->cursor = 0;
-      const bool ok = ReplayDrawingDirect(environment, view, recording.Get(), drawing, node_identity, foreground, range);
-      range->first = saved_first;
-      range->end = saved_end;
-      range->cursor = saved_cursor + raster_count;
-      range->use_render_node_cache = saved_cache;
-
-      const auto exception = android::LocalRef<jthrowable>(environment, environment->ExceptionOccurred());
-      if (exception) {
-        environment->ExceptionClear();
-      }
-      const bool commit = ok && !exception;
-      environment->CallVoidMethod(
-          view, end_cached_render_node_, commit ? canvas : nullptr, static_cast<jlong>(handle),
-          static_cast<jboolean>(commit)
-      );
-      render_cache_.EndRecording(handle);
-      if (!commit) {
-        render_cache_.EraseDrawingSlot(node_identity, foreground);
-      }
-      if (exception) {
-        if (environment->ExceptionCheck()) {
-          environment->ExceptionClear();
-        }
-        environment->Throw(exception.Get());
-        return false;
-      }
-      return ok && !environment->ExceptionCheck();
-    }
-  }
-
-  return ReplayDrawingDirect(environment, view, canvas, drawing, node_identity, foreground, range);
+  );
 }
 
 bool AndroidRenderer::ReplayDrawingDirect(
@@ -1643,88 +1639,28 @@ bool AndroidRenderer::RenderSceneNode(
     }
   }
 
-  bool rendered = true;
-  const bool full_node =
-      has_plan && range->first <= range->plans[plan_index].first_command &&
-      range->plans[plan_index].end_command <= range->end;
-  const AndroidRenderNodeBounds subtree_bounds =
-      has_plan ? QuantizeAndroidRenderNodeBounds(range->plans[plan_index].bounds) : AndroidRenderNodeBounds{};
-  if (has_plan && range->use_render_node_cache && full_node && range->plans[plan_index].cacheable &&
-      !node.children.empty() && !subtree_bounds.Empty()) {
-    const auto& plan = range->plans[plan_index];
-    bool hit_drawn = false;
-    if (const auto hit = render_cache_.LookupSubtree(node.id, plan.hash_hi, plan.hash_lo, plan.visible_children)) {
-      const jboolean drawn =
-          environment->CallBooleanMethod(view, draw_cached_render_node_, canvas, static_cast<jlong>(*hit));
-      if (environment->ExceptionCheck()) {
-        return false;
+  const JniRenderNodeCacheHost cache_host{
+      environment,
+      view,
+      canvas,
+      draw_cached_render_node_,
+      begin_cached_render_node_,
+      end_cached_render_node_,
+  };
+  const AndroidRenderSubtreePlan* plan = has_plan ? &range->plans[plan_index] : nullptr;
+  const bool rendered = ReplayAndroidCachedSubtree(
+      render_cache_,
+      evicted_handles_,
+      node,
+      plan,
+      range,
+      cache_host,
+      [&](jobject target_canvas) {
+        return RenderSceneNodeInner(environment, view, target_canvas, node, range, plan_index);
       }
-      if (drawn == JNI_TRUE) {
-        range->cursor = plan.end_command;
-        hit_drawn = true;
-      }
-    }
-    if (!hit_drawn) {
-      const std::int64_t handle = render_cache_.AcquireSubtreeSlot(
-          node.id, plan.hash_hi, plan.hash_lo, plan.visible_children, evicted_handles_
-      );
-      auto recording = android::LocalRef<jobject>(
-          environment,
-          environment->CallObjectMethod(
-              view,
-              begin_cached_render_node_,
-              static_cast<jlong>(handle),
-              static_cast<jint>(subtree_bounds.left),
-              static_cast<jint>(subtree_bounds.top),
-              static_cast<jint>(subtree_bounds.right),
-              static_cast<jint>(subtree_bounds.bottom)
-          )
-      );
-      if (!recording || environment->ExceptionCheck()) {
-        render_cache_.EraseSubtreeSlot(node.id);
-        evicted_handles_.push_back(handle);
-        return !environment->ExceptionCheck();
-      }
-      render_cache_.BeginRecording(handle);
-      const std::size_t saved_first = range->first;
-      const std::size_t saved_end = range->end;
-      range->first = plan.first_command;
-      range->end = plan.end_command;
-      range->cursor = plan.first_command;
-      rendered = RenderSceneNodeInner(environment, view, recording.Get(), node, range, plan_index);
-      range->first = saved_first;
-      range->end = saved_end;
-      range->cursor = plan.end_command;
-
-      const auto exception = android::LocalRef<jthrowable>(environment, environment->ExceptionOccurred());
-      if (exception) {
-        environment->ExceptionClear();
-      }
-      const bool commit = rendered && !exception;
-      environment->CallVoidMethod(
-          view, end_cached_render_node_, commit ? canvas : nullptr, static_cast<jlong>(handle),
-          static_cast<jboolean>(commit)
-      );
-      render_cache_.EndRecording(handle);
-      if (!commit) {
-        render_cache_.EraseSubtreeSlot(node.id);
-      }
-      if (exception) {
-        if (environment->ExceptionCheck()) {
-          environment->ExceptionClear();
-        }
-        environment->Throw(exception.Get());
-        return false;
-      }
-      if (!rendered || environment->ExceptionCheck()) {
-        return false;
-      }
-    }
-  } else {
-    rendered = RenderSceneNodeInner(environment, view, canvas, node, range, plan_index);
-    if (!rendered) {
-      return false;
-    }
+  );
+  if (!rendered) {
+    return false;
   }
 
   if (translucent) {
@@ -2406,33 +2342,18 @@ bool AndroidRenderer::CaptureGpuBackdrop(JNIEnv* environment, jobject view, jobj
     return environment->ExceptionCheck() ? 0 : generation;
   };
   bool rendered = true;
-  const jint capture_cache_generation =
-      environment->CallIntMethod(view, render_node_cache_generation_, capture.Get());
-  if (environment->ExceptionCheck()) {
-    finish_capture(false);
-    return false;
-  }
-  const bool capture_use_cache = capture_cache_generation > 0;
-  if (capture_use_cache) {
-    render_cache_.SyncGeneration(capture_cache_generation);
-    if (subtree_plans_.empty()) {
-      PrepareAndroidSubtreePlans(root, subtree_plans_);
-    }
-  }
   try {
     for (const auto& tile : atlas.tiles) {
       const auto& bounds = tile.bounds;
       if (bounds.Empty()) continue;
       environment->CallVoidMethod(view, push_gpu_backdrop_tile_, capture.Get(), bounds.x, bounds.y, bounds.width,
                                   bounds.height, tile.atlas_x, tile.atlas_y);
+      // HuxerUIBackdropLayer records onto an independent Surface.lockHardwareCanvas() HardwareRenderer;
+      // never share cached RenderNodes across HardwareRenderer instances or asynchronous capture posts.
       CommandRange pass{tile.first, tile.end, 0};
       pass.replay_stacks = true;
-      pass.use_render_node_cache = capture_use_cache;
-      if (capture_use_cache) {
-        pass.plans = subtree_plans_;
-      } else {
-        pass.subtrees = subtrees;
-      }
+      pass.use_render_node_cache = false;
+      pass.subtrees = subtrees;
       if (!RenderSceneNode(environment, view, capture.Get(), root, &pass)) {
         rendered = false;
         break;

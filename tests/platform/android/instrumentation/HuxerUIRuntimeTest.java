@@ -15,6 +15,7 @@ import android.media.ImageReader;
 import android.text.Layout;
 import android.text.TextPaint;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 
@@ -443,6 +444,136 @@ public final class HuxerUIRuntimeTest extends Instrumentation {
                             }
                         }
                         hostMethod("clearRenderNodeCache").invoke(host);
+
+                        // Active HuxerUIBackdropLayer capture canvases must never share the main View's RenderNode
+                        // cache across independent HardwareRenderer instances.
+                        Field activeBackdropField = HuxerUIView.class.getDeclaredField("activeGpuBackdropCanvas");
+                        activeBackdropField.setAccessible(true);
+                        Method evictNode = hostMethod("evictCachedRenderNode", long.class);
+                        Method clearCache = hostMethod("clearRenderNodeCache");
+
+                        // Verify same-frame over-capacity LRU eviction (exceeding 2,048 nodes before syncAndDraw),
+                        // cross-frame parent subtree hits after child RenderNodes were evicted, in-place key
+                        // replacement immutability, and in-flight safety across clearRenderNodeCache().
+                        for (int evictionFrame = 0; evictionFrame < 2; ++evictionFrame) {
+                            Canvas rootCanvas = rootNode.beginRecording(surfaceWidth, surfaceHeight);
+                            try {
+                                rootCanvas.drawColor(0xFF000000);
+                                if (evictionFrame == 0) {
+                                    activeBackdropField.set(host, rootCanvas);
+                                    check(((Integer) generation.invoke(host, rootCanvas)) == 0,
+                                            "GPU backdrop capture canvas must bypass main View RenderNode cache");
+                                    activeBackdropField.set(host, null);
+                                    check(((Integer) generation.invoke(host, rootCanvas)) > 0,
+                                            "Main hardware canvas re-enables RenderNode cache");
+
+                                    // Nested cached parent (300) -> child subtree (301) -> cyan leaf (302).
+                                    Canvas parentSubtree = (Canvas) beginNode.invoke(host, 300L, 8, 8, 76, 60);
+                                    Canvas childSubtree = (Canvas) beginNode.invoke(host, 301L, 10, 10, 74, 58);
+                                    Canvas childLeaf = (Canvas) beginNode.invoke(host, 302L, 12, 12, 72, 56);
+                                    drawBrushRect.invoke(host, childLeaf, 14.0F, 14.0F, 56.0F, 40.0F, 1,
+                                            0xFF00FFFF, null, null, null, 0.0F);
+                                    endNode.invoke(host, childSubtree, 302L, true);
+                                    endNode.invoke(host, parentSubtree, 301L, true);
+                                    endNode.invoke(host, rootCanvas, 300L, true);
+
+                                    // Standalone early-frame yellow leaf (303) drawn directly to rootCanvas.
+                                    Canvas earlyLeaf = (Canvas) beginNode.invoke(host, 303L, 86, 12, 152, 56);
+                                    drawBrushRect.invoke(host, earlyLeaf, 88.0F, 14.0F, 60.0F, 40.0F, 1,
+                                            0xFFFFFF00, null, null, null, 0.0F);
+                                    endNode.invoke(host, rootCanvas, 303L, true);
+
+                                    // Exceed the 2,048-node LRU capacity and evict child and early-frame handles
+                                    // before onDraw/endRecording returns and before RenderThread syncs the frame.
+                                    for (long churnKey = 10000L; churnKey < 12150L; ++churnKey) {
+                                        Canvas churnCanvas = (Canvas) beginNode.invoke(host, churnKey, 0, 116, 4, 120);
+                                        drawBrushRect.invoke(host, churnCanvas, 0.0F, 116.0F, 2.0F, 2.0F, 1,
+                                                0xFF101010, null, null, null, 0.0F);
+                                        endNode.invoke(host, rootCanvas, churnKey, true);
+                                        evictNode.invoke(host, churnKey);
+                                    }
+                                    evictNode.invoke(host, 301L);
+                                    evictNode.invoke(host, 302L);
+                                    evictNode.invoke(host, 303L);
+                                    check(!(Boolean) drawNode.invoke(host, rootCanvas, 301L),
+                                            "Evicted child subtree handle is removed from Java lookup table");
+                                    check(!(Boolean) drawNode.invoke(host, rootCanvas, 302L),
+                                            "Evicted child leaf handle is removed from Java lookup table");
+                                    check(!(Boolean) drawNode.invoke(host, rootCanvas, 303L),
+                                            "Evicted same-frame leaf handle is removed from Java lookup table");
+                                    System.gc();
+                                } else {
+                                    // Frame 1 hits parent subtree 300 while 301/302 stay evicted from Java table.
+                                    check((Boolean) drawNode.invoke(host, rootCanvas, 300L),
+                                            "Parent subtree replays on cross-frame cache hit after child eviction");
+
+                                    // Re-recording an existing key allocates a fresh immutable RenderNode without
+                                    // mutating the earlier-drawn instance, and clearRenderNodeCache() preserves
+                                    // in-flight frame DisplayLists.
+                                    Canvas first304 = (Canvas) beginNode.invoke(host, 304L, 12, 68, 72, 112);
+                                    drawBrushRect.invoke(host, first304, 14.0F, 70.0F, 56.0F, 40.0F, 1,
+                                            0xFFFF00FF, null, null, null, 0.0F);
+                                    endNode.invoke(host, rootCanvas, 304L, true);
+
+                                    Canvas second304 = (Canvas) beginNode.invoke(host, 304L, 86, 68, 152, 112);
+                                    drawBrushRect.invoke(host, second304, 88.0F, 70.0F, 60.0F, 40.0F, 1,
+                                            0xFF0000FF, null, null, null, 0.0F);
+                                    endNode.invoke(host, rootCanvas, 304L, true);
+
+                                    clearCache.invoke(host);
+                                }
+                            } finally {
+                                rootNode.endRecording();
+                            }
+
+                            hwRenderer.createRenderRequest().setWaitForPresent(true).syncAndDraw();
+                            Image image = reader.acquireNextImage();
+                            check(image != null,
+                                    "HardwareRenderer produced output image on eviction frame " + evictionFrame);
+                            try {
+                                Image.Plane plane = image.getPlanes()[0];
+                                ByteBuffer buffer = plane.getBuffer();
+                                int pixelStride = plane.getPixelStride();
+                                int rowStride = plane.getRowStride();
+
+                                int cyanOffset = 34 * rowStride + 40 * pixelStride;
+                                int cyanR = buffer.get(cyanOffset) & 0xFF;
+                                int cyanG = buffer.get(cyanOffset + 1) & 0xFF;
+                                int cyanB = buffer.get(cyanOffset + 2) & 0xFF;
+                                check(cyanR < 10 && cyanG > 240 && cyanB > 240,
+                                        "Evicted child leaf inside cached parent subtree must stay visible on frame "
+                                                + evictionFrame + " (got rgb=" + cyanR + "," + cyanG + ","
+                                                + cyanB + ")");
+
+                                if (evictionFrame == 0) {
+                                    int yellowOffset = 34 * rowStride + 118 * pixelStride;
+                                    int yellowR = buffer.get(yellowOffset) & 0xFF;
+                                    int yellowG = buffer.get(yellowOffset + 1) & 0xFF;
+                                    int yellowB = buffer.get(yellowOffset + 2) & 0xFF;
+                                    check(yellowR > 240 && yellowG > 240 && yellowB < 10,
+                                            "Same-frame evicted RenderNode must stay visible after DrawSlice flush "
+                                                    + "(got rgb=" + yellowR + "," + yellowG + "," + yellowB + ")");
+                                } else {
+                                    int magentaOffset = 90 * rowStride + 40 * pixelStride;
+                                    int magR = buffer.get(magentaOffset) & 0xFF;
+                                    int magG = buffer.get(magentaOffset + 1) & 0xFF;
+                                    int magB = buffer.get(magentaOffset + 2) & 0xFF;
+                                    check(magR > 240 && magG < 10 && magB > 240,
+                                            "Earlier RenderNode must not be mutated when its key is re-recorded "
+                                                    + "or cleared (got rgb=" + magR + "," + magG + "," + magB + ")");
+
+                                    int blueOffset = 90 * rowStride + 118 * pixelStride;
+                                    int blueR = buffer.get(blueOffset) & 0xFF;
+                                    int blueG = buffer.get(blueOffset + 1) & 0xFF;
+                                    int blueB = buffer.get(blueOffset + 2) & 0xFF;
+                                    check(blueR < 10 && blueG < 10 && blueB > 240,
+                                            "Replacement RenderNode must remain intact across in-flight cache clear "
+                                                    + "(got rgb=" + blueR + "," + blueG + "," + blueB + ")");
+                                }
+                            } finally {
+                                image.close();
+                            }
+                        }
                     } finally {
                         rootNode.discardDisplayList();
                         hwRenderer.destroy();

@@ -290,7 +290,12 @@ public:
     std::uint64_t evictions = 0;
   };
 
-  explicit AndroidRenderCacheIndex(std::size_t max_drawings = 512, std::size_t max_subtrees = 256) noexcept
+  static constexpr std::size_t default_max_drawings = 2048;
+  static constexpr std::size_t default_max_subtrees = 1024;
+
+  explicit AndroidRenderCacheIndex(
+      std::size_t max_drawings = default_max_drawings, std::size_t max_subtrees = default_max_subtrees
+  ) noexcept
       : max_drawings_(max_drawings), max_subtrees_(max_subtrees) {}
 
   bool SyncGeneration(int generation) noexcept {
@@ -350,6 +355,9 @@ public:
     const DrawingSlot slot{node_id, foreground};
     if (const auto found = drawings_map_.find(slot); found != drawings_map_.end()) {
       auto entry = found->second;
+      // Committed RenderNodes are immutable: retire the old handle from the Java table without mutating it in place.
+      evicted_handles.push_back(entry->handle);
+      entry->handle = next_handle_++;
       entry->revision = revision;
       entry->command_count = command_count;
       entry->bounds = bounds;
@@ -408,6 +416,8 @@ public:
   ) {
     if (const auto found = subtrees_map_.find(node_id); found != subtrees_map_.end()) {
       auto entry = found->second;
+      evicted_handles.push_back(entry->handle);
+      entry->handle = next_handle_++;
       entry->hash_hi = hash_hi;
       entry->hash_lo = hash_lo;
       entry->visible_children = visible_children;
@@ -503,5 +513,137 @@ private:
   std::unordered_map<std::uint64_t, std::list<SubtreeEntry>::iterator> subtrees_map_;
   Stats stats_;
 };
+
+template <typename Range, typename Host, typename ReplayFn>
+bool ReplayAndroidCachedDrawing(
+    AndroidRenderCacheIndex& cache, std::vector<std::int64_t>& evicted_handles, const Drawing& drawing,
+    std::uint64_t node_identity, bool foreground, Range* range, Host&& host, ReplayFn&& replay
+) {
+  if (drawing.Commands().empty()) {
+    return true;
+  }
+  const std::size_t raster_count = AndroidRasterCommandCount(drawing);
+  bool full_drawing = range == nullptr;
+  if (range != nullptr) {
+    if (range->cursor + raster_count <= range->first || range->cursor >= range->end) {
+      range->cursor += raster_count;
+      return true;
+    }
+    full_drawing = range->cursor >= range->first && range->cursor + raster_count <= range->end;
+  }
+
+  if (range != nullptr && range->use_render_node_cache && full_drawing && node_identity != 0 &&
+      AndroidDrawingIsCacheable(drawing)) {
+    const std::uint64_t revision = drawing.Revision();
+    const std::size_t command_count = drawing.Commands().size();
+    const Rect bounds = drawing.Bounds();
+    const AndroidRenderNodeBounds node_bounds = QuantizeAndroidRenderNodeBounds(bounds);
+    if (!node_bounds.Empty()) {
+      if (const auto hit = cache.LookupDrawing(node_identity, foreground, revision, command_count, bounds)) {
+        const bool drawn = host.DrawCached(*hit);
+        if (host.HasException()) {
+          return false;
+        }
+        if (drawn) {
+          range->cursor += raster_count;
+          return true;
+        }
+      }
+
+      const std::int64_t handle =
+          cache.AcquireDrawingSlot(node_identity, foreground, revision, command_count, bounds, evicted_handles);
+      auto recording = host.BeginRecording(handle, node_bounds);
+      if (host.HasException()) {
+        cache.EraseDrawingSlot(node_identity, foreground);
+        evicted_handles.push_back(handle);
+        return false;
+      }
+      if (!host.IsValidCanvas(recording)) {
+        cache.EraseDrawingSlot(node_identity, foreground);
+        evicted_handles.push_back(handle);
+      } else {
+        cache.BeginRecording(handle);
+        const std::size_t saved_first = range->first;
+        const std::size_t saved_end = range->end;
+        const std::size_t saved_cursor = range->cursor;
+        const bool saved_cache = std::exchange(range->use_render_node_cache, false);
+        range->first = 0;
+        range->end = raster_count;
+        range->cursor = 0;
+        const bool ok = replay(host.UnwrapCanvas(recording));
+        range->first = saved_first;
+        range->end = saved_end;
+        range->cursor = saved_cursor + raster_count;
+        range->use_render_node_cache = saved_cache;
+
+        const bool committed = host.EndRecording(handle, ok);
+        cache.EndRecording(handle);
+        if (!committed) {
+          cache.EraseDrawingSlot(node_identity, foreground);
+        }
+        return committed;
+      }
+    }
+  }
+
+  return replay(host.TargetCanvas());
+}
+
+template <typename Range, typename Host, typename ReplayFn>
+bool ReplayAndroidCachedSubtree(
+    AndroidRenderCacheIndex& cache, std::vector<std::int64_t>& evicted_handles, const RenderNode& node,
+    const AndroidRenderSubtreePlan* plan, Range* range, Host&& host, ReplayFn&& replay
+) {
+  const bool has_plan = range != nullptr && plan != nullptr;
+  const bool full_node = has_plan && range->first <= plan->first_command && plan->end_command <= range->end;
+  const AndroidRenderNodeBounds subtree_bounds =
+      has_plan ? QuantizeAndroidRenderNodeBounds(plan->bounds) : AndroidRenderNodeBounds{};
+  if (has_plan && range->use_render_node_cache && full_node && plan->cacheable && !node.children.empty() &&
+      !subtree_bounds.Empty()) {
+    if (const auto hit = cache.LookupSubtree(node.id, plan->hash_hi, plan->hash_lo, plan->visible_children)) {
+      const bool drawn = host.DrawCached(*hit);
+      if (host.HasException()) {
+        return false;
+      }
+      if (drawn) {
+        range->cursor = plan->end_command;
+        return true;
+      }
+    }
+
+    const std::int64_t handle =
+        cache.AcquireSubtreeSlot(node.id, plan->hash_hi, plan->hash_lo, plan->visible_children, evicted_handles);
+    auto recording = host.BeginRecording(handle, subtree_bounds);
+    if (host.HasException()) {
+      cache.EraseSubtreeSlot(node.id);
+      evicted_handles.push_back(handle);
+      return false;
+    }
+    if (!host.IsValidCanvas(recording)) {
+      cache.EraseSubtreeSlot(node.id);
+      evicted_handles.push_back(handle);
+    } else {
+      cache.BeginRecording(handle);
+      const std::size_t saved_first = range->first;
+      const std::size_t saved_end = range->end;
+      range->first = plan->first_command;
+      range->end = plan->end_command;
+      range->cursor = plan->first_command;
+      const bool rendered = replay(host.UnwrapCanvas(recording));
+      range->first = saved_first;
+      range->end = saved_end;
+      range->cursor = plan->end_command;
+
+      const bool committed = host.EndRecording(handle, rendered);
+      cache.EndRecording(handle);
+      if (!committed) {
+        cache.EraseSubtreeSlot(node.id);
+      }
+      return committed;
+    }
+  }
+
+  return replay(host.TargetCanvas());
+}
 
 } // namespace huxerui::detail
