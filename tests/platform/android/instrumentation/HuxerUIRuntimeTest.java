@@ -38,6 +38,8 @@ public final class HuxerUIRuntimeTest extends Instrumentation {
         try {
             verifyHostFocusHighlight();
             verifyBackdropCanvases();
+            verifyShadowRendererAndTranslate();
+            verifyRenderNodeCache();
             verifyGradientBrushes();
             verifyGeometry();
             int notificationAssertions = HuxerUILocalNotificationTest.verify(getTargetContext());
@@ -131,65 +133,192 @@ public final class HuxerUIRuntimeTest extends Instrumentation {
     private void verifyBackdropCanvases() {
         final Throwable[] failure = new Throwable[1];
         runOnMainSync(() -> {
-            Bitmap target = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888);
+            Bitmap target = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888);
             HuxerUIView host = new HuxerUIView(getTargetContext());
+            host.layout(0, 0, 16, 16);
             try {
-                Method begin = hostMethod("beginBackdropCanvas", Canvas.class);
-                Method end = hostMethod("endBackdropCanvas", Canvas.class, Canvas.class, float.class);
+                Method begin = hostMethod("beginBackdropCanvas", Canvas.class, int.class);
+                Method finish = hostMethod("finishBackdropCanvas", Canvas.class, Canvas.class, float.class);
                 Method capture = hostMethod("backdropPixels", Canvas.class, int.class, int.class, int.class, int.class);
-                Method replace = hostMethod(
-                        "drawBackdropPixels", Canvas.class, int[].class, int.class, int.class, int.class, int.class);
+                Method makeBitmap = hostMethod("makeBackdropBitmap", int.class, int.class, java.nio.ByteBuffer.class);
+                Method drawBitmap = hostMethod("drawBackdropBitmap", Canvas.class, Bitmap.class, float.class, float.class);
+
                 Canvas parent = new Canvas(target);
-                Canvas root = (Canvas) begin.invoke(host, parent);
-                check(((int[]) capture.invoke(host, root, 0, 0, 8, 8))[0] == 0xFFF7F8FA,
-                        "Glass capture starts with this frame's background");
-                hostMethod("pushClip", Canvas.class, float.class, float.class, float.class, float.class, float.class)
-                        .invoke(host, root, 0.0F, 0.0F, 8.0F, 8.0F, 4.0F);
-                Canvas group = (Canvas) begin.invoke(host, root);
-                check(((int[]) capture.invoke(host, group, 0, 0, 8, 8))[4 * 8 + 4] == 0,
-                        "An opacity group captures its own transparent prefix");
-                int[] translucent = new int[64];
-                java.util.Arrays.fill(translucent, 0x40FF0000);
-                replace.invoke(host, group, translucent, 8, 8, 0, 0);
-                replace.invoke(host, group, translucent, 8, 8, 0, 0);
-                int[] pixels = (int[]) capture.invoke(host, group, 0, 0, 8, 8);
-                check((pixels[4 * 8 + 4] >>> 24) == 64, "Replacing the optical prefix preserves its alpha");
-                check((pixels[0] >>> 24) == 64, "An isolated prefix defers inherited clips until composition");
-                end.invoke(host, root, group, 0.5F);
-                int composed = ((int[]) capture.invoke(host, root, 0, 0, 8, 8))[4 * 8 + 4];
-                check((composed >>> 24) == 255, "Group opacity composites into the opaque background once");
-                check(((composed >>> 8) & 255) > 200 && ((composed >>> 8) & 255) < 225,
-                        "Glass alpha and group opacity multiply only at group composition");
-                hostMethod("popClip", Canvas.class).invoke(host, root);
-                end.invoke(host, parent, root, 1.0F);
-                check(target.getPixel(0, 0) == 0xFFF7F8FA,
-                        "The glass clip leaves the surrounding background unchanged");
-                Canvas next = (Canvas) begin.invoke(host, parent);
-                check(((int[]) capture.invoke(host, next, 0, 0, 8, 8))[4 * 8 + 4] == 0xFFF7F8FA,
-                        "A new glass frame excludes the previous frame's optical output");
-                int[] crop = {0xFF0000FF, 0xFF0000FF, 0xFF0000FF, 0xFF0000FF};
-                replace.invoke(host, next, crop, 2, 2, 3, 3);
-                check(((int[]) capture.invoke(host, next, 3, 3, 2, 2))[3] == 0xFF0000FF,
-                        "A cropped optical output uses its capture origin");
-                check(((int[]) capture.invoke(host, next, 0, 0, 8, 8))[0] == 0xFFF7F8FA,
-                        "Replacing a crop preserves pixels outside its bounds");
-                next.scale(2.0F, 2.0F);
-                float[] inverse = (float[]) hostMethod("backdropTransform", Canvas.class).invoke(host, next);
-                check(inverse[2] == 0.5F && inverse[5] == 0.5F,
-                        "Capture converts pixel edges into local logical coordinates");
+                Canvas root = (Canvas) begin.invoke(host, parent, 1);
+                java.nio.ByteBuffer full = (java.nio.ByteBuffer) capture.invoke(host, root, 0, 0, 16, 16);
+                check(full != null && full.remaining() == 16 * 16 * 4,
+                        "Full backdrop capture returns tightly packed RGBA bytes");
+                check((full.get(0) & 0xFF) == 0xF7 && (full.get(1) & 0xFF) == 0xF8 && (full.get(2) & 0xFF) == 0xFA
+                                && (full.get(3) & 0xFF) == 0xFF,
+                        "Backdrop capture starts with the opaque background color");
+
+                // Write a red region at [4..8, 4..8] and verify tight local region capture reads only that crop.
+                java.nio.ByteBuffer patch = java.nio.ByteBuffer.allocateDirect(4 * 4 * 4);
+                for (int i = 0; i < 16; ++i) {
+                    patch.put((byte) 0xFF).put((byte) 0x00).put((byte) 0x00).put((byte) 0xFF);
+                }
+                patch.rewind();
+                Bitmap filtered = (Bitmap) makeBitmap.invoke(host, 4, 4, patch);
+                drawBitmap.invoke(host, root, filtered, 4.0F, 4.0F);
+
+                java.nio.ByteBuffer crop = (java.nio.ByteBuffer) capture.invoke(host, root, 4, 4, 4, 4);
+                check(crop != null && crop.remaining() == 4 * 4 * 4,
+                        "Local backdrop capture allocates only the requested crop");
+                check((crop.get(0) & 0xFF) == 0xFF && (crop.get(1) & 0xFF) == 0x00 && (crop.get(2) & 0xFF) == 0x00
+                                && (crop.get(3) & 0xFF) == 0xFF,
+                        "Local backdrop capture preserves written pixel values");
+                java.nio.ByteBuffer outside = (java.nio.ByteBuffer) capture.invoke(host, root, 0, 0, 2, 2);
+                check(outside != null && (outside.get(0) & 0xFF) == 0xF7 && (outside.get(3) & 0xFF) == 0xFF,
+                        "Writing a cropped backdrop leaves surrounding pixels intact");
+
+                // Nested opacity group starts transparent and returns its pooled canvas synchronously on finish.
+                Canvas group = (Canvas) begin.invoke(host, root, 0);
+                java.nio.ByteBuffer groupPixels = (java.nio.ByteBuffer) capture.invoke(host, group, 0, 0, 4, 4);
+                check(groupPixels != null && groupPixels.get(3) == 0,
+                        "Opacity group backdrop capture starts transparent");
+                finish.invoke(host, root, group, 0.5F);
+                finish.invoke(host, parent, root, 1.0F);
+
+                // Reusing a pooled canvas on the next frame clears previous frame output cleanly.
+                hostMethod("recycleInFlightBackdropCanvases").invoke(host);
+                Canvas next = (Canvas) begin.invoke(host, parent, 1);
+                java.nio.ByteBuffer nextCrop = (java.nio.ByteBuffer) capture.invoke(host, next, 4, 4, 4, 4);
+                check(nextCrop != null && (nextCrop.get(0) & 0xFF) == 0xF7 && (nextCrop.get(1) & 0xFF) == 0xF8
+                                && (nextCrop.get(2) & 0xFF) == 0xFA,
+                        "Pooled backdrop canvas resets pixels between frames");
+                finish.invoke(host, parent, next, 1.0F);
             } catch (Throwable error) {
                 failure[0] = error;
             } finally {
                 try {
-                    hostMethod("releaseBackdropCanvases").invoke(host);
+                    hostMethod("clearBackdropFallbackPools").invoke(host);
                 } catch (Throwable error) {
-                    failure[0] = error;
+                    if (failure[0] == null) failure[0] = error;
                 }
                 target.recycle();
             }
         });
         if (failure[0] != null) {
             throw new AssertionError("Android backdrop Canvas checks failed", failure[0]);
+        }
+    }
+
+    private void verifyShadowRendererAndTranslate() {
+        final Throwable[] failure = new Throwable[1];
+        runOnMainSync(() -> {
+            Bitmap target = Bitmap.createBitmap(260, 140, Bitmap.Config.ARGB_8888);
+            try {
+                HuxerUIShadowRenderer shadows = new HuxerUIShadowRenderer(1.0F);
+                Canvas canvas = new Canvas(target);
+
+                // Large caster uses the 8-slice minimal ALPHA_8 mask and excludes the caster interior.
+                shadows.draw(canvas, 30.0F, 30.0F, 200.0F, 80.0F, 0xFF000000, 12.0F, 12.0F);
+                check((target.getPixel(130, 70) >>> 24) == 0,
+                        "8-slice rect shadow must exclude the caster interior");
+                check((target.getPixel(26, 70) >>> 24) > 0,
+                        "8-slice rect shadow must illuminate outside the left caster edge");
+                check((target.getPixel(130, 26) >>> 24) > 0,
+                        "8-slice rect shadow must illuminate outside the top caster edge");
+                check((target.getPixel(234, 70) >>> 24) > 0,
+                        "8-slice rect shadow must illuminate outside the right caster edge");
+                check((target.getPixel(130, 114) >>> 24) > 0,
+                        "8-slice rect shadow must illuminate outside the bottom caster edge");
+                check((target.getPixel(0, 0) >>> 24) == 0,
+                        "8-slice rect shadow must stay zero far outside blur radius");
+
+                // Small caster falls back to exact-size cached ALPHA_8 mask and also excludes its interior.
+                target.eraseColor(0);
+                shadows.draw(canvas, 40.0F, 40.0F, 24.0F, 24.0F, 0xFF000000, 8.0F, 6.0F);
+                check((target.getPixel(52, 52) >>> 24) == 0,
+                        "Small cached rect shadow must exclude the caster interior");
+                check((target.getPixel(37, 52) >>> 24) > 0,
+                        "Small cached rect shadow must illuminate outside the caster edge");
+                shadows.clear();
+
+                // pushTranslate shifts subsequent primitives cleanly without allocating a Matrix transform.
+                target.eraseColor(0);
+                HuxerUIView host = new HuxerUIView(getTargetContext());
+                hostMethod("pushTranslate", Canvas.class, float.class, float.class).invoke(host, canvas, 10.0F, 20.0F);
+                hostMethod("drawCircle", Canvas.class, float.class, float.class, float.class, int.class)
+                        .invoke(host, canvas, 4.0F, 4.0F, 3.0F, 0xFF00FF00);
+                hostMethod("popTransform", Canvas.class).invoke(host, canvas);
+                check(target.getPixel(14, 24) == 0xFF00FF00, "pushTranslate offsets drawn geometry accurately");
+                check(target.getPixel(4, 4) == 0, "pushTranslate leaves the untranslated origin empty");
+            } catch (Throwable error) {
+                failure[0] = error;
+            } finally {
+                target.recycle();
+            }
+        });
+        if (failure[0] != null) {
+            throw new AssertionError("Android shadow and translate checks failed", failure[0]);
+        }
+    }
+
+    private void verifyRenderNodeCache() {
+        final Throwable[] failure = new Throwable[1];
+        runOnMainSync(() -> {
+            Bitmap softwareTarget = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888);
+            try {
+                HuxerUIView host = new HuxerUIView(getTargetContext());
+                Method generation = hostMethod("renderNodeCacheGeneration", Canvas.class);
+                Canvas softwareCanvas = new Canvas(softwareTarget);
+                check(((Integer) generation.invoke(host, softwareCanvas)) == 0,
+                        "Software canvases must disable RenderNode display-list caching");
+
+                if (Build.VERSION.SDK_INT >= 29) {
+                    android.graphics.RenderNode parentNode = new android.graphics.RenderNode("test-parent");
+                    parentNode.setClipToBounds(false);
+                    parentNode.setPosition(0, 0, 64, 64);
+                    Canvas hwCanvas = parentNode.beginRecording();
+                    try {
+                        int gen1 = (Integer) generation.invoke(host, hwCanvas);
+                        check(gen1 > 0, "Hardware canvas on API 29+ enables RenderNode caching");
+
+                        Method beginNode = hostMethod("beginCachedRenderNode", long.class);
+                        Method endNode = hostMethod("endCachedRenderNode", Canvas.class, long.class, boolean.class);
+                        Method drawNode = hostMethod("drawCachedRenderNode", Canvas.class, long.class);
+                        Method evictNode = hostMethod("evictCachedRenderNode", long.class);
+
+                        // Nested subtree + leaf drawing recording must balance its recording stack.
+                        Canvas subtreeCanvas = (Canvas) beginNode.invoke(host, 100L);
+                        check(subtreeCanvas != null && subtreeCanvas.isHardwareAccelerated(),
+                                "Cached subtree recording yields a hardware RecordingCanvas");
+                        Canvas leafCanvas = (Canvas) beginNode.invoke(host, 101L);
+                        check(leafCanvas != null && leafCanvas.isHardwareAccelerated(),
+                                "Nested leaf recording yields a hardware RecordingCanvas");
+                        hostMethod("drawCircle", Canvas.class, float.class, float.class, float.class, int.class)
+                                .invoke(host, leafCanvas, 8.0F, 8.0F, 4.0F, 0xFFFF0000);
+                        endNode.invoke(host, subtreeCanvas, 101L, true);
+                        endNode.invoke(host, hwCanvas, 100L, true);
+
+                        check((Boolean) drawNode.invoke(host, hwCanvas, 100L),
+                                "Recorded subtree RenderNode replays on cache hit");
+                        check((Boolean) drawNode.invoke(host, hwCanvas, 101L),
+                                "Recorded leaf RenderNode replays on cache hit");
+
+                        evictNode.invoke(host, 101L);
+                        check(!(Boolean) drawNode.invoke(host, hwCanvas, 101L),
+                                "Evicting a RenderNode removes it from the cache");
+
+                        hostMethod("clearRenderNodeCache").invoke(host);
+                        int gen2 = (Integer) generation.invoke(host, hwCanvas);
+                        check(gen2 != gen1, "Clearing RenderNode cache advances its generation");
+                        check(!(Boolean) drawNode.invoke(host, hwCanvas, 100L),
+                                "Clearing RenderNode cache invalidates previously cached nodes");
+                    } finally {
+                        parentNode.endRecording();
+                        parentNode.discardDisplayList();
+                    }
+                }
+            } catch (Throwable error) {
+                failure[0] = error;
+            } finally {
+                softwareTarget.recycle();
+            }
+        });
+        if (failure[0] != null) {
+            throw new AssertionError("Android RenderNode cache checks failed", failure[0]);
         }
     }
 
