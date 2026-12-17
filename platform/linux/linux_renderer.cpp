@@ -3997,25 +3997,32 @@ private:
       return;
     }
     const graphene_rect_t cairo_bounds = GrapheneRect(batch.bounds);
-    cairo_t* context = gtk_snapshot_append_cairo(snapshot_, &cairo_bounds);
-    CairoCommandPainter painter(impl_, context);
-    for (const PaintCommand* command : batch.commands) {
-      std::visit(
-          [&painter, &batch, command](const auto& value) {
-            using Value = std::decay_t<decltype(value)>;
-            if constexpr (std::same_as<Value, DrawTextCommand>) {
-              const auto* prepared = InternalAccess::TextLayoutForPaint(batch.drawing, *command);
-              painter.Draw(value, prepared);
-            } else if constexpr (CairoPaintCommand<Value>) {
-              painter.Draw(value);
-            } else {
-              throw std::logic_error("HuxerUI GTK snapshot contains a non-Cairo command in a Cairo batch");
-            }
-          },
-          *command
-      );
+    // Record Cairo commands into a standalone node in local coordinates and attach it via append_node;
+    // gtk_snapshot_append_cairo can mis-scale active translate+scale transforms in GTK 4.22.
+    std::unique_ptr<GskRenderNode, decltype(&gsk_render_node_unref)> node(
+        gsk_cairo_node_new(&cairo_bounds), gsk_render_node_unref);
+    {
+      std::unique_ptr<cairo_t, decltype(&cairo_destroy)> context(
+          gsk_cairo_node_get_draw_context(node.get()), cairo_destroy);
+      CairoCommandPainter painter(impl_, context.get());
+      for (const PaintCommand* command : batch.commands) {
+        std::visit(
+            [&painter, &batch, command](const auto& value) {
+              using Value = std::decay_t<decltype(value)>;
+              if constexpr (std::same_as<Value, DrawTextCommand>) {
+                const auto* prepared = InternalAccess::TextLayoutForPaint(batch.drawing, *command);
+                painter.Draw(value, prepared);
+              } else if constexpr (CairoPaintCommand<Value>) {
+                painter.Draw(value);
+              } else {
+                throw std::logic_error("HuxerUI GTK snapshot contains a non-Cairo command in a Cairo batch");
+              }
+            },
+            *command
+        );
+      }
     }
-    cairo_destroy(context);
+    gtk_snapshot_append_node(snapshot_, node.get());
     batch.commands.clear();
     batch.bounds = {};
   }

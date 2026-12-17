@@ -1691,4 +1691,46 @@ TEST_CASE("LinuxRendererLocalBackdropCaptureMatchesRasterizeAndReusesSubtrees") 
   renderer.Discard();
 }
 
+TEST_CASE("LinuxRendererPreservesCairoPathPlacementUnderTranslateAndScaleTransform") {
+  detail::LinuxRenderer renderer;
+  renderer.Initialize();
+
+  Path icon_square;
+  icon_square.MoveTo({0.0F, 0.0F}).LineTo({24.0F, 0.0F}).LineTo({24.0F, 24.0F}).LineTo({0.0F, 24.0F}).Close();
+  Path small_square;
+  small_square.MoveTo({0.0F, 0.0F}).LineTo({8.0F, 0.0F}).LineTo({8.0F, 8.0F}).LineTo({0.0F, 8.0F}).Close();
+
+  RenderNode root;
+  PaintContext paint(root.content, {0.0F, 0.0F, 96.0F, 64.0F});
+  // Downscaled vector icon: [0..24] * 0.5 + (40, 20) => [40..52, 20..32].
+  paint.PushTransform({.m11 = 0.5F, .m22 = 0.5F, .translate_x = 40.0F, .translate_y = 20.0F});
+  paint.FillPath(icon_square, Color::Rgb(255, 0, 0));
+  paint.PopTransform();
+  // Upscaled vector icon: [0..8] * 2.0 + (10, 12) => [10..26, 12..28].
+  paint.PushTransform({.m11 = 2.0F, .m22 = 2.0F, .translate_x = 10.0F, .translate_y = 12.0F});
+  paint.FillPath(small_square, Color::Rgb(0, 0, 255));
+  paint.PopTransform();
+  paint.Finish();
+
+  const RenderFrame frame{.scene = {.root = &root}, .damage = {.full = true, .rects = {}}, .revision = 1};
+  cairo_surface_t* surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 96, 64);
+  REQUIRE(cairo_surface_status(surface) == CAIRO_STATUS_SUCCESS);
+  RenderSnapshot(renderer, frame, surface);
+
+  const auto* pixels = reinterpret_cast<const std::uint32_t*>(cairo_image_surface_get_data(surface));
+  // Downscaled icon lands at [40..52, 20..32], not at mis-scaled (tx * sx = 20, ty * sy = 10).
+  CHECK(pixels[26 * 96 + 46] == 0xFFFF0000U);
+  CHECK(pixels[12 * 96 + 22] == 0xFF0000FFU);
+  CHECK(pixels[10 * 96 + 20] == 0U);
+  CHECK(pixels[26 * 96 + 38] == 0U);
+  CHECK(pixels[26 * 96 + 54] == 0U);
+  // Upscaled icon lands at [10..26, 12..28], not at mis-scaled (tx * sx = 20, ty * sy = 24).
+  CHECK(pixels[18 * 96 + 16] == 0xFF0000FFU);
+  CHECK(pixels[18 * 96 + 8] == 0U);
+  CHECK(pixels[30 * 96 + 24] == 0U);
+
+  cairo_surface_destroy(surface);
+  renderer.Discard();
+}
+
 } // namespace huxerui::test
