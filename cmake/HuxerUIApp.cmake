@@ -1,3 +1,9 @@
+# Consumer application entry point (huxerui_add_app).
+# Creates the platform application target (EXECUTABLE on desktop/Web, SHARED on Android, STATIC core + libtool archive
+# and link.rsp on iOS), wires built-in resources and local Windows POST_BUILD DLL staging, exports libraries.json in
+# HUXERUI_LIBRARY_GRAPH_ONLY mode, and emits huxerui-integration/<target>/<config>/app.json for the CLI.
+# Architecture overview: docs/design/cmake-architecture.md
+
 include_guard(GLOBAL)
 
 include("${CMAKE_CURRENT_LIST_DIR}/HuxerUILibraries.cmake")
@@ -38,6 +44,49 @@ function(_huxerui_configure_ios_app_core target_name)
             VERBATIM
     )
 
+    # _huxerui_collect_library_dependencies validates HUXERUI_LIBRARY cycles and captures interface-only HuxerUI
+    # packages; the link-graph walk below additionally collects non-HuxerUI companion static archives for libtool.
+    _huxerui_resolve_library_target("${HUXERUI_IOS_APP_FRAMEWORK_TARGET}" HUXERUI_IOS_RESOLVED_FRAMEWORK)
+    set(HUXERUI_IOS_ARCHIVE_TARGETS ${HUXERUI_IOS_LIBRARY_TARGETS})
+    set(HUXERUI_IOS_PENDING ${target_name} ${HUXERUI_IOS_LIBRARY_TARGETS})
+    set(HUXERUI_IOS_VISITED)
+    while (HUXERUI_IOS_PENDING)
+        list(POP_FRONT HUXERUI_IOS_PENDING HUXERUI_IOS_CURRENT)
+        if (NOT TARGET "${HUXERUI_IOS_CURRENT}" OR HUXERUI_IOS_CURRENT IN_LIST HUXERUI_IOS_VISITED)
+            continue()
+        endif ()
+        list(APPEND HUXERUI_IOS_VISITED "${HUXERUI_IOS_CURRENT}")
+        if (HUXERUI_IOS_CURRENT STREQUAL HUXERUI_IOS_APP_FRAMEWORK_TARGET
+                OR HUXERUI_IOS_CURRENT STREQUAL HUXERUI_IOS_RESOLVED_FRAMEWORK)
+            continue()
+        endif ()
+        get_target_property(HUXERUI_IOS_CURRENT_TYPE ${HUXERUI_IOS_CURRENT} TYPE)
+        if (NOT HUXERUI_IOS_CURRENT STREQUAL target_name
+                AND HUXERUI_IOS_CURRENT_TYPE STREQUAL "STATIC_LIBRARY"
+                AND NOT HUXERUI_IOS_CURRENT IN_LIST HUXERUI_IOS_ARCHIVE_TARGETS)
+            list(APPEND HUXERUI_IOS_ARCHIVE_TARGETS "${HUXERUI_IOS_CURRENT}")
+        endif ()
+        set(HUXERUI_IOS_LINK_PROPS INTERFACE_LINK_LIBRARIES)
+        if (NOT HUXERUI_IOS_CURRENT_TYPE STREQUAL "INTERFACE_LIBRARY")
+            list(PREPEND HUXERUI_IOS_LINK_PROPS LINK_LIBRARIES)
+        endif ()
+        foreach (HUXERUI_IOS_PROP IN LISTS HUXERUI_IOS_LINK_PROPS)
+            get_property(HUXERUI_IOS_LINKS TARGET ${HUXERUI_IOS_CURRENT} PROPERTY ${HUXERUI_IOS_PROP})
+            _huxerui_coalesce_link_tokens("${HUXERUI_IOS_LINKS}" HUXERUI_IOS_LINKS)
+            foreach (HUXERUI_IOS_RAW_LINK IN LISTS HUXERUI_IOS_LINKS)
+                _huxerui_unwrap_link_entry("${HUXERUI_IOS_RAW_LINK}" HUXERUI_IOS_ENTRY HUXERUI_IOS_LINK_ONLY)
+                _huxerui_is_ignored_link_token("${HUXERUI_IOS_ENTRY}" HUXERUI_IOS_IGNORED_TOKEN)
+                if (HUXERUI_IOS_IGNORED_TOKEN)
+                    continue()
+                endif ()
+                if (TARGET "${HUXERUI_IOS_ENTRY}")
+                    _huxerui_resolve_library_target("${HUXERUI_IOS_ENTRY}" HUXERUI_IOS_RESOLVED_ENTRY)
+                    list(APPEND HUXERUI_IOS_PENDING "${HUXERUI_IOS_RESOLVED_ENTRY}")
+                endif ()
+            endforeach ()
+        endforeach ()
+    endwhile ()
+
     set(HUXERUI_IOS_CORE_INPUTS
             "$<TARGET_FILE:${target_name}>"
             "$<TARGET_FILE:${HUXERUI_IOS_APP_FRAMEWORK_TARGET}>"
@@ -46,7 +95,7 @@ function(_huxerui_configure_ios_app_core target_name)
             ${target_name}
             ${HUXERUI_IOS_APP_FRAMEWORK_TARGET}
     )
-    foreach (HUXERUI_IOS_LIBRARY_TARGET IN LISTS HUXERUI_IOS_LIBRARY_TARGETS)
+    foreach (HUXERUI_IOS_LIBRARY_TARGET IN LISTS HUXERUI_IOS_ARCHIVE_TARGETS)
         list(APPEND HUXERUI_IOS_CORE_INPUTS
                 "$<TARGET_FILE:${HUXERUI_IOS_LIBRARY_TARGET}>"
         )
@@ -111,6 +160,44 @@ function(_huxerui_schedule_ios_app_core target_name)
         cmake_language(DEFER
                 DIRECTORY "${HUXERUI_IOS_APP_SOURCE_DIRECTORY}"
                 CALL _huxerui_configure_scheduled_ios_app_cores
+        )
+    endif ()
+endfunction()
+
+# Unlike macOS/Linux (which embed build-tree RPATHs), Android (AGP), and packaged Windows installs (which run
+# GET_RUNTIME_DEPENDENCIES), local Windows build/run launches the executable directly from its build output directory
+# and needs transitive DLLs (including SHARED IMPORTED binaries from closed-source libraries) copied beside the .exe.
+function(_huxerui_configure_windows_app_runtime_dlls target_name)
+    _huxerui_runtime_shared_targets(${target_name} runtime_targets)
+    foreach (dll_target IN LISTS runtime_targets)
+        get_target_property(dep_kind ${dll_target} TYPE)
+        if (NOT dll_target STREQUAL target_name AND dep_kind STREQUAL "SHARED_LIBRARY")
+            add_custom_command(TARGET ${target_name} POST_BUILD
+                    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                            "$<TARGET_FILE:${dll_target}>"
+                            "$<TARGET_FILE_DIR:${target_name}>"
+                    VERBATIM
+            )
+        endif ()
+    endforeach ()
+endfunction()
+
+function(_huxerui_configure_scheduled_windows_app_runtime_dlls)
+    get_property(win_targets DIRECTORY PROPERTY HUXERUI_WINDOWS_APP_DLL_TARGETS)
+    foreach (win_target IN LISTS win_targets)
+        _huxerui_configure_windows_app_runtime_dlls(${win_target})
+    endforeach ()
+endfunction()
+
+function(_huxerui_schedule_windows_app_runtime_dlls target_name)
+    get_target_property(source_directory ${target_name} SOURCE_DIR)
+    set_property(DIRECTORY "${source_directory}" APPEND PROPERTY HUXERUI_WINDOWS_APP_DLL_TARGETS "${target_name}")
+    get_property(scheduled DIRECTORY "${source_directory}" PROPERTY HUXERUI_WINDOWS_APP_DLL_SCHEDULED)
+    if (NOT scheduled)
+        set_property(DIRECTORY "${source_directory}" PROPERTY HUXERUI_WINDOWS_APP_DLL_SCHEDULED TRUE)
+        cmake_language(DEFER
+                DIRECTORY "${source_directory}"
+                CALL _huxerui_configure_scheduled_windows_app_runtime_dlls
         )
     endif ()
 endfunction()
@@ -299,6 +386,10 @@ function(huxerui_add_app target_name)
         )
         _huxerui_schedule_ios_app_core(${target_name})
         return()
+    endif ()
+
+    if (WIN32 AND NOT HUXERUI_PACKAGE)
+        _huxerui_schedule_windows_app_runtime_dlls(${target_name})
     endif ()
 
     _huxerui_json_escape("${target_name}" HUXERUI_APP_JSON_TARGET)
