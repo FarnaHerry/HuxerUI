@@ -6,12 +6,17 @@ import android.os.Bundle;
 import android.os.Build;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
+import android.graphics.HardwareRenderer;
 import android.graphics.Paint;
+import android.graphics.PixelFormat;
 import android.graphics.Typeface;
+import android.media.Image;
+import android.media.ImageReader;
 import android.text.Layout;
 import android.text.TextPaint;
 
 import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
 
 /** Android-runtime regression checks; host checks require the matching native HuxerUI library. */
 public final class HuxerUIRuntimeTest extends Instrumentation {
@@ -275,16 +280,19 @@ public final class HuxerUIRuntimeTest extends Instrumentation {
                         int gen1 = (Integer) generation.invoke(host, hwCanvas);
                         check(gen1 > 0, "Hardware canvas on API 29+ enables RenderNode caching");
 
-                        Method beginNode = hostMethod("beginCachedRenderNode", long.class);
+                        Method beginNode = hostMethod("beginCachedRenderNode", long.class, int.class, int.class,
+                                int.class, int.class);
                         Method endNode = hostMethod("endCachedRenderNode", Canvas.class, long.class, boolean.class);
                         Method drawNode = hostMethod("drawCachedRenderNode", Canvas.class, long.class);
                         Method evictNode = hostMethod("evictCachedRenderNode", long.class);
 
-                        // Nested subtree + leaf drawing recording must balance its recording stack.
-                        Canvas subtreeCanvas = (Canvas) beginNode.invoke(host, 100L);
+                        // Nested subtree + leaf drawing recording must balance its recording stack and protect
+                        // actively recording handles from eviction.
+                        Canvas subtreeCanvas = (Canvas) beginNode.invoke(host, 100L, 0, 0, 64, 64);
                         check(subtreeCanvas != null && subtreeCanvas.isHardwareAccelerated(),
                                 "Cached subtree recording yields a hardware RecordingCanvas");
-                        Canvas leafCanvas = (Canvas) beginNode.invoke(host, 101L);
+                        evictNode.invoke(host, 100L);
+                        Canvas leafCanvas = (Canvas) beginNode.invoke(host, 101L, 0, 0, 32, 32);
                         check(leafCanvas != null && leafCanvas.isHardwareAccelerated(),
                                 "Nested leaf recording yields a hardware RecordingCanvas");
                         hostMethod("drawCircle", Canvas.class, float.class, float.class, float.class, int.class)
@@ -309,6 +317,136 @@ public final class HuxerUIRuntimeTest extends Instrumentation {
                     } finally {
                         parentNode.endRecording();
                         parentNode.discardDisplayList();
+                    }
+
+                    // Verify real HWUI rasterization on the first frame (record + immediate draw) and second frame
+                    // (cached replay) for Text (drawParagraph/StaticLayout), Opacity (saveLayerAlpha), ClipChildren
+                    // (pushClip), and negative local coordinates outside (0, 0, 1, 1).
+                    final int surfaceWidth = 160;
+                    final int surfaceHeight = 120;
+                    ImageReader reader = ImageReader.newInstance(surfaceWidth, surfaceHeight, PixelFormat.RGBA_8888, 2);
+                    HardwareRenderer hwRenderer = new HardwareRenderer();
+                    android.graphics.RenderNode rootNode = new android.graphics.RenderNode("test-hw-root");
+                    try {
+                        hwRenderer.setSurface(reader.getSurface());
+                        hwRenderer.setContentRoot(rootNode);
+                        rootNode.setPosition(0, 0, surfaceWidth, surfaceHeight);
+
+                        Method beginNode = hostMethod("beginCachedRenderNode", long.class, int.class, int.class,
+                                int.class, int.class);
+                        Method endNode = hostMethod("endCachedRenderNode", Canvas.class, long.class, boolean.class);
+                        Method drawNode = hostMethod("drawCachedRenderNode", Canvas.class, long.class);
+                        Method drawParagraph = hostMethod("drawParagraph", Canvas.class, HuxerUITextLayout.class,
+                                float.class, float.class, float.class, float.class, float.class, float.class,
+                                int.class);
+                        Method pushClip = hostMethod("pushClip", Canvas.class, float.class, float.class, float.class,
+                                float.class, float.class);
+                        Method popClip = hostMethod("popClip", Canvas.class);
+                        Method pushOpacity = hostMethod("pushOpacity", Canvas.class, float.class);
+                        Method popOpacity = hostMethod("popOpacity", Canvas.class);
+                        Method pushTranslate = hostMethod("pushTranslate", Canvas.class, float.class, float.class);
+                        Method popTransform = hostMethod("popTransform", Canvas.class);
+                        Method drawBrushRect = hostMethod("drawBrushRect", Canvas.class, float.class, float.class,
+                                float.class, float.class, int.class, int.class, float[].class, float[].class,
+                                int[].class, float.class);
+
+                        HuxerUITextLayout textLayout =
+                                layout("8888", 110.0F, Layout.Alignment.ALIGN_NORMAL, false, 1);
+
+                        for (int frameIndex = 0; frameIndex < 2; ++frameIndex) {
+                            Canvas rootCanvas = rootNode.beginRecording(surfaceWidth, surfaceHeight);
+                            try {
+                                rootCanvas.drawColor(0xFF000000);
+                                if (frameIndex == 0) {
+                                    check(((Integer) generation.invoke(host, rootCanvas)) > 0,
+                                            "Hardware root canvas enables RenderNode cache");
+                                    Canvas subtreeCanvas =
+                                            (Canvas) beginNode.invoke(host, 200L, 16, 16, 150, 110);
+                                    check(subtreeCanvas != null, "Subtree RenderNode opens with real DIP bounds");
+                                    pushClip.invoke(host, subtreeCanvas, 18.0F, 18.0F, 130.0F, 90.0F, 0.0F);
+
+                                    // Cached leaf Text at (x = 24, y = 24), well outside (0, 0, 1, 1).
+                                    Canvas textLeaf = (Canvas) beginNode.invoke(host, 201L, 23, 23, 135, 55);
+                                    check(textLeaf != null, "Text leaf RenderNode opens with real DIP bounds");
+                                    drawParagraph.invoke(host, textLeaf, textLayout, 24.0F, 24.0F, 24.0F, 24.0F,
+                                            110.0F, 30.0F, 0xFFFFFFFF);
+                                    endNode.invoke(host, subtreeCanvas, 201L, true);
+
+                                    // Opacity (saveLayerAlpha) child at (x = 30, y = 60) inside ClipChildren.
+                                    pushOpacity.invoke(host, subtreeCanvas, 0.5F);
+                                    drawBrushRect.invoke(host, subtreeCanvas, 30.0F, 60.0F, 60.0F, 24.0F, 1,
+                                            0xFFFF0000, null, null, null, 0.0F);
+                                    popOpacity.invoke(host, subtreeCanvas);
+
+                                    // Cached leaf with negative local coordinates translated into (120, 72).
+                                    pushTranslate.invoke(host, subtreeCanvas, 120.0F, 72.0F);
+                                    Canvas negLeaf = (Canvas) beginNode.invoke(host, 202L, -11, -11, 11, 11);
+                                    check(negLeaf != null, "Negative-origin leaf RenderNode opens cleanly");
+                                    drawBrushRect.invoke(host, negLeaf, -10.0F, -10.0F, 20.0F, 20.0F, 1,
+                                            0xFF00FF00, null, null, null, 0.0F);
+                                    endNode.invoke(host, subtreeCanvas, 202L, true);
+                                    popTransform.invoke(host, subtreeCanvas);
+
+                                    popClip.invoke(host, subtreeCanvas);
+                                    endNode.invoke(host, rootCanvas, 200L, true);
+                                } else {
+                                    check((Boolean) drawNode.invoke(host, rootCanvas, 200L),
+                                            "Second frame replays cached subtree RenderNode");
+                                }
+                            } finally {
+                                rootNode.endRecording();
+                            }
+
+                            hwRenderer.createRenderRequest().setWaitForPresent(true).syncAndDraw();
+                            Image image = reader.acquireNextImage();
+                            check(image != null, "HardwareRenderer produced output image on frame " + frameIndex);
+                            try {
+                                Image.Plane plane = image.getPlanes()[0];
+                                ByteBuffer buffer = plane.getBuffer();
+                                int pixelStride = plane.getPixelStride();
+                                int rowStride = plane.getRowStride();
+
+                                int brightTextPixels = 0;
+                                for (int y = 24; y < 54; ++y) {
+                                    for (int x = 24; x < 134; ++x) {
+                                        int offset = y * rowStride + x * pixelStride;
+                                        int r = buffer.get(offset) & 0xFF;
+                                        int g = buffer.get(offset + 1) & 0xFF;
+                                        int b = buffer.get(offset + 2) & 0xFF;
+                                        if (r > 128 && g > 128 && b > 128) {
+                                            ++brightTextPixels;
+                                        }
+                                    }
+                                }
+                                check(brightTextPixels > 20,
+                                        "Cached Text at (24, 24) must render visible glyphs on frame " + frameIndex
+                                                + " (got " + brightTextPixels + " pixels)");
+
+                                int opacityOffset = 72 * rowStride + 60 * pixelStride;
+                                int opacityR = buffer.get(opacityOffset) & 0xFF;
+                                int opacityG = buffer.get(opacityOffset + 1) & 0xFF;
+                                int opacityB = buffer.get(opacityOffset + 2) & 0xFF;
+                                check(opacityR >= 100 && opacityR <= 155 && opacityG < 10 && opacityB < 10,
+                                        "Opacity child inside cached subtree must render blended red on frame "
+                                                + frameIndex + " (got rgb=" + opacityR + "," + opacityG + ","
+                                                + opacityB + ")");
+
+                                int negOffset = 66 * rowStride + 114 * pixelStride;
+                                int negR = buffer.get(negOffset) & 0xFF;
+                                int negG = buffer.get(negOffset + 1) & 0xFF;
+                                int negB = buffer.get(negOffset + 2) & 0xFF;
+                                check(negG > 240 && negR < 10 && negB < 10,
+                                        "Negative-origin cached leaf must render unclipped green on frame "
+                                                + frameIndex + " (got rgb=" + negR + "," + negG + "," + negB + ")");
+                            } finally {
+                                image.close();
+                            }
+                        }
+                        hostMethod("clearRenderNodeCache").invoke(host);
+                    } finally {
+                        rootNode.discardDisplayList();
+                        hwRenderer.destroy();
+                        reader.close();
                     }
                 }
             } catch (Throwable error) {

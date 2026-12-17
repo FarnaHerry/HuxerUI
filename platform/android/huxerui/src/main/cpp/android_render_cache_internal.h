@@ -60,6 +60,55 @@ inline AndroidBackdropCaptureRect ComputeAndroidBackdropCaptureRect(
   return {left, top, right - left, bottom - top};
 }
 
+struct AndroidRenderNodeBounds {
+  int left = 0;
+  int top = 0;
+  int right = 0;
+  int bottom = 0;
+
+  bool Empty() const noexcept {
+    return right <= left || bottom <= top;
+  }
+};
+
+inline Rect UnionAndroidBounds(Rect first, Rect second) noexcept {
+  if (first.IsEmpty()) {
+    return second;
+  }
+  if (second.IsEmpty()) {
+    return first;
+  }
+  const float left = std::min(first.x, second.x);
+  const float top = std::min(first.y, second.y);
+  const float right = std::max(first.x + first.width, second.x + second.width);
+  const float bottom = std::max(first.y + first.height, second.y + second.height);
+  return {left, top, right - left, bottom - top};
+}
+
+inline AndroidRenderNodeBounds QuantizeAndroidRenderNodeBounds(Rect rect) noexcept {
+  if (rect.IsEmpty() || !std::isfinite(rect.x) || !std::isfinite(rect.y) || !std::isfinite(rect.width) ||
+      !std::isfinite(rect.height)) {
+    return {};
+  }
+  const double raw_left = std::floor(static_cast<double>(rect.x)) - 1.0;
+  const double raw_top = std::floor(static_cast<double>(rect.y)) - 1.0;
+  const double raw_right = std::ceil(static_cast<double>(rect.x) + static_cast<double>(rect.width)) + 1.0;
+  const double raw_bottom = std::ceil(static_cast<double>(rect.y) + static_cast<double>(rect.height)) + 1.0;
+  constexpr double kMaxCoord = 1048576.0;
+  if (!std::isfinite(raw_left) || !std::isfinite(raw_top) || !std::isfinite(raw_right) || !std::isfinite(raw_bottom) ||
+      raw_left < -kMaxCoord || raw_top < -kMaxCoord || raw_right > kMaxCoord || raw_bottom > kMaxCoord) {
+    return {};
+  }
+  const int left = static_cast<int>(raw_left);
+  const int top = static_cast<int>(raw_top);
+  const int right = static_cast<int>(raw_right);
+  const int bottom = static_cast<int>(raw_bottom);
+  if (right <= left || bottom <= top) {
+    return {};
+  }
+  return {left, top, right, bottom};
+}
+
 struct AndroidRenderSubtreePlan {
   bool cacheable = false;
   std::uint64_t hash_hi = 0;
@@ -68,6 +117,7 @@ struct AndroidRenderSubtreePlan {
   std::size_t first_command = 0;
   std::size_t end_command = 0;
   std::size_t next_sibling_plan = 0;
+  Rect bounds;
 };
 
 inline bool AndroidDrawingIsCacheable(const Drawing& drawing) noexcept {
@@ -186,6 +236,7 @@ inline void PrepareAndroidSubtreePlans(const RenderNode& root, std::vector<Andro
     }
     fingerprint.MixTransform(node.children_transform);
 
+    Rect subtree_bounds = UnionAndroidBounds(node.content.Bounds(), node.foreground.Bounds());
     std::uint32_t visible_children = 0;
     for (const RenderNode* child : node.children) {
       if (child == nullptr) continue;
@@ -195,6 +246,13 @@ inline void PrepareAndroidSubtreePlans(const RenderNode& root, std::vector<Andro
       const std::size_t child_index = self(self, *child);
       const auto& child_plan = plans[child_index];
       cacheable = cacheable && child_plan.cacheable;
+      if (!child_plan.bounds.IsEmpty()) {
+        Transform2D child_transform = child->transform;
+        child_transform.translate_x += child->offset.x;
+        child_transform.translate_y += child->offset.y;
+        const Transform2D combined = ComposeTransform(node.children_transform, child_transform);
+        subtree_bounds = UnionAndroidBounds(subtree_bounds, TransformBounds(combined, child_plan.bounds));
+      }
       fingerprint.Mix(child->id);
       fingerprint.MixFloat(child->offset.x);
       fingerprint.MixFloat(child->offset.y);
@@ -213,6 +271,7 @@ inline void PrepareAndroidSubtreePlans(const RenderNode& root, std::vector<Andro
     plan.first_command = first_command;
     plan.end_command = cursor;
     plan.next_sibling_plan = plans.size();
+    plan.bounds = subtree_bounds;
     return index;
   };
 
@@ -248,6 +307,24 @@ public:
     drawings_lru_.clear();
     subtrees_map_.clear();
     subtrees_lru_.clear();
+    active_handles_.clear();
+  }
+
+  void BeginRecording(std::int64_t handle) {
+    active_handles_.push_back(handle);
+  }
+
+  void EndRecording(std::int64_t handle) noexcept {
+    for (auto iterator = active_handles_.rbegin(); iterator != active_handles_.rend(); ++iterator) {
+      if (*iterator == handle) {
+        active_handles_.erase(std::next(iterator).base());
+        return;
+      }
+    }
+  }
+
+  bool IsRecording(std::int64_t handle) const noexcept {
+    return std::ranges::find(active_handles_, handle) != active_handles_.end();
   }
 
   std::optional<std::int64_t> LookupDrawing(
@@ -280,10 +357,20 @@ public:
       return entry->handle;
     }
     while (drawings_lru_.size() >= max_drawings_ && !drawings_lru_.empty()) {
-      const DrawingEntry& victim = drawings_lru_.back();
-      evicted_handles.push_back(victim.handle);
-      drawings_map_.erase(victim.slot);
-      drawings_lru_.pop_back();
+      auto victim = drawings_lru_.end();
+      for (auto iterator = drawings_lru_.end(); iterator != drawings_lru_.begin();) {
+        --iterator;
+        if (!IsRecording(iterator->handle)) {
+          victim = iterator;
+          break;
+        }
+      }
+      if (victim == drawings_lru_.end()) {
+        break;
+      }
+      evicted_handles.push_back(victim->handle);
+      drawings_map_.erase(victim->slot);
+      drawings_lru_.erase(victim);
       ++stats_.evictions;
     }
     const std::int64_t handle = next_handle_++;
@@ -328,10 +415,20 @@ public:
       return entry->handle;
     }
     while (subtrees_lru_.size() >= max_subtrees_ && !subtrees_lru_.empty()) {
-      const SubtreeEntry& victim = subtrees_lru_.back();
-      evicted_handles.push_back(victim.handle);
-      subtrees_map_.erase(victim.node_id);
-      subtrees_lru_.pop_back();
+      auto victim = subtrees_lru_.end();
+      for (auto iterator = subtrees_lru_.end(); iterator != subtrees_lru_.begin();) {
+        --iterator;
+        if (!IsRecording(iterator->handle)) {
+          victim = iterator;
+          break;
+        }
+      }
+      if (victim == subtrees_lru_.end()) {
+        break;
+      }
+      evicted_handles.push_back(victim->handle);
+      subtrees_map_.erase(victim->node_id);
+      subtrees_lru_.erase(victim);
       ++stats_.evictions;
     }
     const std::int64_t handle = next_handle_++;
@@ -399,6 +496,7 @@ private:
   std::size_t max_subtrees_;
   int generation_ = 0;
   std::int64_t next_handle_ = 1;
+  std::vector<std::int64_t> active_handles_;
   std::list<DrawingEntry> drawings_lru_;
   std::unordered_map<DrawingSlot, std::list<DrawingEntry>::iterator, DrawingSlotHash> drawings_map_;
   std::list<SubtreeEntry> subtrees_lru_;

@@ -144,4 +144,102 @@ TEST_CASE("AndroidBackdropCaptureRectComputesTightClampedSampleBounds") {
   CHECK(capture.height < 2400);
 }
 
+TEST_CASE("AndroidRenderCachePlannerComputesSubtreeBoundsAcrossNegativeShadowsAndNestedTransforms") {
+  RenderNode shadowed_leaf;
+  shadowed_leaf.id = 101;
+  shadowed_leaf.offset = {10.0F, 5.0F};
+  shadowed_leaf.transform = Transform2D{2.0F, 0.0F, 0.0F, 1.5F, 3.0F, -2.0F};
+  {
+    PaintContext paint(shadowed_leaf.content, {0.0F, 0.0F, 40.0F, 20.0F});
+    // Shadow extends into negative local coordinates: caster [2..42, -1..19] expanded by blur 12 => [-10..54, -13..31].
+    paint.DrawShadow({4.0F, 4.0F, 36.0F, 16.0F}, Color::Rgb(0, 0, 0, 0.3F), {-2.0F, -3.0F}, 12.0F, 2.0F);
+    paint.DrawRect({4.0F, 4.0F, 36.0F, 16.0F}, Color::White());
+    paint.Finish();
+  }
+
+  RenderNode container;
+  container.id = 100;
+  container.children_transform = Transform2D{1.0F, 0.0F, 0.0F, 1.0F, -4.0F, 6.0F};
+  container.children = {&shadowed_leaf};
+  {
+    PaintContext paint(container.foreground, {0.0F, 0.0F, 200.0F, 100.0F});
+    paint.DrawRect({150.25F, 80.5F, 20.5F, 10.25F}, Color::Rgb(20, 120, 220));
+    paint.Finish();
+  }
+
+  std::vector<detail::AndroidRenderSubtreePlan> plans;
+  detail::PrepareAndroidSubtreePlans(container, plans);
+  REQUIRE(plans.size() == 2U);
+
+  const Rect leaf_bounds = plans[1].bounds;
+  REQUIRE(leaf_bounds.x < 0.0F);
+  REQUIRE(leaf_bounds.y < 0.0F);
+  CHECK(leaf_bounds.x == Catch::Approx(-12.0F));
+  CHECK(leaf_bounds.y == Catch::Approx(-13.0F));
+  CHECK(leaf_bounds.x + leaf_bounds.width == Catch::Approx(52.0F));
+  CHECK(leaf_bounds.y + leaf_bounds.height == Catch::Approx(31.0F));
+
+  // Combined transform for shadowed_leaf inside container:
+  // x' = (2.0 * x + 13.0) - 4.0 = 2.0 * x + 9.0 => [-15.0 .. 113.0]
+  // y' = (1.5 * y + 3.0) + 6.0 = 1.5 * y + 9.0 => [-10.5 .. 55.5]
+  // Unioned with foreground [150.25 .. 170.75, 80.5 .. 90.75] => [-15.0 .. 170.75, -10.5 .. 90.75].
+  const Rect root_bounds = plans[0].bounds;
+  CHECK(root_bounds.x == Catch::Approx(-15.0F));
+  CHECK(root_bounds.y == Catch::Approx(-10.5F));
+  CHECK(root_bounds.x + root_bounds.width == Catch::Approx(170.75F));
+  CHECK(root_bounds.y + root_bounds.height == Catch::Approx(90.75F));
+
+  const auto quantized = detail::QuantizeAndroidRenderNodeBounds(root_bounds);
+  REQUIRE_FALSE(quantized.Empty());
+  CHECK(quantized.left == -16);
+  CHECK(quantized.top == -12);
+  CHECK(quantized.right == 172);
+  CHECK(quantized.bottom == 92);
+
+  CHECK(detail::QuantizeAndroidRenderNodeBounds(Rect{}).Empty());
+  CHECK(detail::QuantizeAndroidRenderNodeBounds(Rect{0.0F, 0.0F, 0.0F, 10.0F}).Empty());
+}
+
+TEST_CASE("AndroidRenderCacheIndexProtectsActiveRecordingHandlesFromLruEviction") {
+  detail::AndroidRenderCacheIndex cache(/*max_drawings=*/2, /*max_subtrees=*/2);
+  REQUIRE(cache.SyncGeneration(1));
+
+  std::vector<std::int64_t> evicted;
+  const auto parent = cache.AcquireSubtreeSlot(1, 0x10ULL, 0x20ULL, 2U, evicted);
+  cache.BeginRecording(parent);
+  const auto child_a = cache.AcquireSubtreeSlot(2, 0x30ULL, 0x40ULL, 1U, evicted);
+  cache.BeginRecording(child_a);
+  // Both existing slots are actively recording, so acquiring a third nested slot must not evict them.
+  const auto child_b = cache.AcquireSubtreeSlot(3, 0x50ULL, 0x60ULL, 1U, evicted);
+  CHECK(evicted.empty());
+  CHECK(cache.SubtreeCount() == 3U);
+  CHECK(cache.LookupSubtree(1, 0x10ULL, 0x20ULL, 2U) == parent);
+  CHECK(cache.LookupSubtree(2, 0x30ULL, 0x40ULL, 1U) == child_a);
+  CHECK(cache.LookupSubtree(3, 0x50ULL, 0x60ULL, 1U) == child_b);
+
+  // Finishing child_a makes it eligible for eviction while parent remains protected.
+  cache.EndRecording(child_a);
+  const auto child_c = cache.AcquireSubtreeSlot(4, 0x70ULL, 0x80ULL, 1U, evicted);
+  CHECK(child_c != parent);
+  REQUIRE(evicted.size() == 2U);
+  CHECK(std::ranges::find(evicted, parent) == evicted.end());
+  CHECK(cache.LookupSubtree(1, 0x10ULL, 0x20ULL, 2U) == parent);
+
+  cache.EndRecording(parent);
+
+  // Mixed active/inactive drawing slots skip the active victim and evict the inactive one.
+  evicted.clear();
+  const Rect bounds{0.0F, 0.0F, 80.0F, 30.0F};
+  const auto active_draw = cache.AcquireDrawingSlot(10, false, 1, 1, bounds, evicted);
+  cache.BeginRecording(active_draw);
+  const auto inactive_draw = cache.AcquireDrawingSlot(11, false, 1, 1, bounds, evicted);
+  CHECK(evicted.empty());
+  const auto next_draw = cache.AcquireDrawingSlot(12, false, 1, 1, bounds, evicted);
+  CHECK(next_draw != active_draw);
+  REQUIRE(evicted.size() == 1U);
+  CHECK(evicted.front() == inactive_draw);
+  CHECK(cache.LookupDrawing(10, false, 1, 1, bounds) == active_draw);
+  cache.EndRecording(active_draw);
+}
+
 } // namespace huxerui::test

@@ -2336,11 +2336,11 @@ public final class HuxerUIView extends ViewGroup {
         return renderNodeCache != null && renderNodeCache.draw(canvas, key);
     }
 
-    private Canvas beginCachedRenderNode(long key) {
+    private Canvas beginCachedRenderNode(long key, int left, int top, int right, int bottom) {
         if (renderNodeCache == null) {
             return null;
         }
-        return renderNodeCache.beginRecording(key);
+        return renderNodeCache.beginRecording(key, left, top, right, bottom);
     }
 
     private void endCachedRenderNode(Canvas parent, long key, boolean commit) {
@@ -2368,16 +2368,25 @@ public final class HuxerUIView extends ViewGroup {
             return true;
         }
 
-        Canvas beginRecording(long key) {
+        Canvas beginRecording(long key, int left, int top, int right, int bottom) {
+            int width = right - left;
+            int height = bottom - top;
+            if (width <= 0 || height <= 0) {
+                return null;
+            }
             android.graphics.RenderNode node = nodes.get(key);
             if (node == null) {
                 node = new android.graphics.RenderNode("huxerui-node");
-                node.setClipToBounds(false);
-                node.setPosition(0, 0, 1, 1);
                 nodes.put(key, node);
             }
+            node.setClipToBounds(false);
+            node.setPosition(left, top, right, bottom);
+            Canvas canvas = node.beginRecording(width, height);
+            if (left != 0 || top != 0) {
+                canvas.translate(-left, -top);
+            }
             recordingStack.add(node);
-            return node.beginRecording();
+            return canvas;
         }
 
         void endRecording(Canvas parent, long key, boolean commit) {
@@ -2396,7 +2405,7 @@ public final class HuxerUIView extends ViewGroup {
 
         void evict(long key) {
             android.graphics.RenderNode node = nodes.get(key);
-            if (node != null) {
+            if (node != null && !recordingStack.contains(node)) {
                 node.discardDisplayList();
                 nodes.remove(key);
             }
