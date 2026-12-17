@@ -1037,6 +1037,8 @@ public:
 
   std::shared_ptr<HttpTransport> CreateHttpTransport() override { return CreateWebHttpTransport(); }
 
+  std::shared_ptr<ExternalOpenTransport> CreateExternalOpenTransport() override { return CreateWebExternalOpenTransport(); }
+
   std::shared_ptr<PermissionTransport> CreatePermissionTransport() override { return CreateWebPermissionTransport(); }
 
   std::optional<AppDirectories> CreateAppDirectories() override { return CreateWebAppDirectories(); }
@@ -1157,6 +1159,13 @@ class WebUiWindow final : public UiWindow {
 public:
   void RequestFullscreen(bool fullscreen) override {
     if (platform_ready_ && IsInitialized()) RequestWebFullscreen(session_id_, fullscreen);
+  }
+
+  bool SetWindowTitle(std::string_view title) override {
+    val document = val::global("document");
+    if (document.isUndefined() || document.isNull()) return false;
+    document.set("title", std::string(title));
+    return true;
   }
 
   using UiWindow::UpdateFullscreen;

@@ -16,7 +16,7 @@ HuxerUI is a declarative, cross-platform UI framework for C++20. The name *Huxer
 
 ## Quick Start
 
-This quick start targets HuxerUI **0.7.1**. The installers select the latest published SDK.
+This quick start targets HuxerUI **0.8.0**. The installers select the latest published SDK.
 
 This fork integrates downstream fixes on **`farna/main`**, while `main` tracks the official upstream.
 See [Downstream integration](docs/development/farna-integration.md) for its patch inventory, validation, and application adoption.
@@ -151,6 +151,7 @@ Official plugins for Visual Studio Code, CLion, and Android Studio live in [IDE-
 | [Lib-QRCode](https://github.com/HuxerUI/Lib-QRCode) | Generates and decodes QR codes and barcodes with declarative views and SVG export. |
 | [Lib-ScreenCapture](https://github.com/HuxerUI/Lib-ScreenCapture) | Captures screens and windows for screenshots and screen recording. |
 | [Lib-Speech](https://github.com/HuxerUI/Lib-Speech) | Provides native speech recognition (STT) and text-to-speech (TTS) across platforms. |
+| [Lib-VideoFeed](https://github.com/HuxerUI/Lib-VideoFeed) | Plays vertical swipe video feeds with player pooling, preloading, seamless transitions, and customizable overlays. |
 
 ### AI, Plugins, and Runtime
 

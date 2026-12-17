@@ -475,7 +475,7 @@ TEST_CASE("LinuxNativeFloatingWindowHonorsBackendCapabilitiesAndRequests", "[.][
     } else if (stage == 3) {
       GtkWindow* pet = self.Native("HuxerUI floating pet");
       self.Check(pet != nullptr, "floating window vanished before sizing");
-      self.Check(floating->SetClientSize({220.0F, 180.0F}) == WindowRequestResult::Submitted,
+      self.Check(floating->SetClientSize({220.0F, 180.0F}),
                  "client size request was not submitted");
       int width = 0;
       int height = 0;
@@ -487,9 +487,9 @@ TEST_CASE("LinuxNativeFloatingWindowHonorsBackendCapabilitiesAndRequests", "[.][
         return false;
       }
       self.settle = 0;
-      const WindowRequestResult placement = floating->SetPosition({210.0F, 150.0F});
+      const bool placement = floating->SetPosition({210.0F, 150.0F});
       if (x11) {
-        self.Check(placement == WindowRequestResult::Submitted, "X11 position request was not submitted");
+        self.Check(placement, "X11 position request was not submitted");
         const std::optional<Point> origin = floating->Position();
         if (!origin.has_value() || std::abs(origin->x - 210.0F) > 2.0F ||
             std::abs(origin->y - 150.0F) > 2.0F) {
@@ -499,7 +499,7 @@ TEST_CASE("LinuxNativeFloatingWindowHonorsBackendCapabilitiesAndRequests", "[.][
                        origin->y >= work_area->y && origin->y <= work_area->y + work_area->height,
                    "reported origin fell outside the reported work area");
       } else {
-        self.Check(placement == WindowRequestResult::Unavailable,
+        self.Check(!placement,
                    "Wayland position request was not unavailable");
       }
       ++stage;
@@ -620,7 +620,7 @@ TEST_CASE("LinuxNativeFloatingWindowHonorsBackendCapabilitiesAndRequests", "[.][
       }
       self.Check(!floating->SetPointerPassThrough(true),
                  "retired floating window accepted pointer pass-through");
-      self.Check(floating->SetClientSize({120.0F, 90.0F}) == WindowRequestResult::Disconnected,
+      self.Check(!floating->SetClientSize({120.0F, 90.0F}),
                  "retired floating window accepted a resize");
       ++stage;
     } else if (stage == 10) {
@@ -723,7 +723,7 @@ TEST_CASE("LinuxNativeFloatingGeometryUsesLogicalClientCoordinates", "[.][linux-
     scenario.settle = 0;
     if (!probe.OnX11()) {
       scenario.Check(!utility->Position() && !utility->WorkArea(), "Wayland returned global geometry");
-      scenario.Check(utility->SetPosition({80.0F, 70.0F}) == WindowRequestResult::Unavailable,
+      scenario.Check(!utility->SetPosition({80.0F, 70.0F}),
                      "Wayland accepted global placement");
       return true;
     }
@@ -747,9 +747,9 @@ TEST_CASE("LinuxNativeFloatingGeometryUsesLogicalClientCoordinates", "[.][linux-
     if (stage == 1) {
       if (!verify_origin(*utility, native_utility, {80.0F, 70.0F}) ||
           !verify_origin(*decorated, native_decorated, {120.0F, 100.0F})) return false;
-      scenario.Check(decorated->SetPosition({160.0F, 120.0F}) == WindowRequestResult::Submitted,
+      scenario.Check(decorated->SetPosition({160.0F, 120.0F}),
                      "decorated placement was refused");
-      scenario.Check(utility->SetPosition({200.0F, 160.0F}) == WindowRequestResult::Submitted,
+      scenario.Check(utility->SetPosition({200.0F, 160.0F}),
                      "utility placement was refused");
       ++stage;
       return false;

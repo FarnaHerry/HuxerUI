@@ -11,6 +11,42 @@ namespace huxerui::test {
 
 namespace {
 
+class KeyboardTestTextInput final : public PlatformTextInput {
+public:
+  void Start(TextInputSessionId session_id, const TextInputConfiguration&, const TextInputState&,
+             const TextInputGeometry& geometry) override {
+    started_sessions.push_back(session_id);
+    active_session = session_id;
+    latest_geometry = geometry;
+  }
+
+  void Update(TextInputSessionId session_id, const TextInputState&, const TextInputGeometry& geometry) override {
+    if (active_session == session_id) {
+      latest_geometry = geometry;
+    }
+  }
+
+  void Restart(TextInputSessionId session_id, const TextInputConfiguration&, const TextInputState&,
+               const TextInputGeometry& geometry) override {
+    restarted_sessions.push_back(session_id);
+    active_session = session_id;
+    latest_geometry = geometry;
+  }
+
+  void Stop(TextInputSessionId session_id) override {
+    stopped_sessions.push_back(session_id);
+    if (active_session == session_id) {
+      active_session.reset();
+    }
+  }
+
+  std::vector<TextInputSessionId> started_sessions;
+  std::vector<TextInputSessionId> restarted_sessions;
+  std::vector<TextInputSessionId> stopped_sessions;
+  std::optional<TextInputSessionId> active_session;
+  TextInputGeometry latest_geometry;
+};
+
 constexpr Color status_color = Color::Rgb(18, 24, 32);
 constexpr Color navigation_color = Color::Rgb(246, 248, 252);
 int window_compositions = 0;
@@ -225,6 +261,519 @@ TEST_CASE("Window keyboard bounds are observable and clear on retirement", "[key
     CHECK(window_handle->KeyboardBounds() == metrics.keyboard_bounds);
   }
   CHECK_FALSE(window_handle->KeyboardBounds());
+}
+
+TEST_CASE("ResolveKeyboardWindowMetrics resizes only for bottom-docked keyboards", "[keyboard-avoidance]") {
+  constexpr Size host_viewport{1180.0F, 820.0F};
+  constexpr EdgeInsets host_safe_area{.top = 24.0F, .right = 0.0F, .bottom = 20.0F, .left = 0.0F};
+
+  SECTION("Bottom-docked keyboard shrinks Resize viewport and clears bottom safe area") {
+    const Rect docked{0.0F, 500.0F, 1180.0F, 320.0F};
+    CHECK(detail::IsBottomDockedKeyboard(docked, host_viewport));
+    const WindowMetrics resized =
+        detail::ResolveKeyboardWindowMetrics(host_viewport, host_safe_area, docked, KeyboardAvoidance::Resize);
+    CHECK(resized.viewport == Size{1180.0F, 500.0F});
+    CHECK(resized.safe_area == EdgeInsets{.top = 24.0F, .bottom = 0.0F});
+    CHECK(resized.keyboard_bounds == docked);
+
+    const WindowMetrics overlay =
+        detail::ResolveKeyboardWindowMetrics(host_viewport, host_safe_area, docked, KeyboardAvoidance::Overlay);
+    CHECK(overlay.viewport == host_viewport);
+    CHECK(overlay.safe_area == host_safe_area);
+    CHECK(overlay.keyboard_bounds == docked);
+  }
+
+  SECTION("Fractional scale rounding within one DIP still counts as bottom-docked") {
+    const Rect rounded{0.75F, 500.25F, 1178.5F, 319.0F};
+    CHECK(detail::IsBottomDockedKeyboard(rounded, host_viewport));
+    const WindowMetrics resized =
+        detail::ResolveKeyboardWindowMetrics(host_viewport, host_safe_area, rounded, KeyboardAvoidance::Resize);
+    CHECK(resized.viewport == Size{1180.0F, 500.25F});
+    CHECK(resized.safe_area.bottom == 0.0F);
+  }
+
+  SECTION("Floating and undocked keyboards preserve the full Resize viewport and bottom safe area") {
+    const Rect floating_mid{420.0F, 220.0F, 320.0F, 250.0F};
+    const Rect floating_bottom{420.0F, 570.0F, 320.0F, 250.0F};
+    const Rect undocked_split{0.0F, 360.0F, 1180.0F, 260.0F};
+    for (const Rect& keyboard : {floating_mid, floating_bottom, undocked_split}) {
+      CHECK_FALSE(detail::IsBottomDockedKeyboard(keyboard, host_viewport));
+      const WindowMetrics metrics =
+          detail::ResolveKeyboardWindowMetrics(host_viewport, host_safe_area, keyboard, KeyboardAvoidance::Resize);
+      CHECK(metrics.viewport == host_viewport);
+      CHECK(metrics.safe_area == host_safe_area);
+      CHECK(metrics.keyboard_bounds == keyboard);
+    }
+  }
+}
+
+TEST_CASE("Overlay docked keyboard constrains presentation layers without recomposing the root",
+          "[keyboard-avoidance]") {
+  static constexpr Color popup_surface_color = Color::Rgb(84, 56, 196);
+  static constexpr Color dialog_surface_color = Color::Rgb(198, 92, 24);
+  static constexpr Color sheet_surface_color = Color::Rgb(24, 128, 178);
+
+  static int compositions;
+  static int snack_clicks;
+  static std::optional<SnackBarHandle> snack_bar;
+  static std::optional<PopupHandle> popup;
+  static std::optional<DialogHandle> dialog;
+  static std::optional<BottomSheetHandle> bottom_sheet;
+  static std::optional<ViewHandle> mid_anchor;
+  static std::optional<ViewHandle> bottom_toolbar_anchor;
+  compositions = 0;
+  snack_clicks = 0;
+  snack_bar.reset();
+  popup.reset();
+  dialog.reset();
+  bottom_sheet.reset();
+  mid_anchor.reset();
+  bottom_toolbar_anchor.reset();
+
+  TestPlatform platform;
+  AppOptions options;
+  options.show_debug_overlay = false;
+  options.window.keyboard_avoidance = KeyboardAvoidance::Overlay;
+  UiWindow runtime([]() -> View {
+    ++compositions;
+    SnackBarStyle custom_snack = SnackBarStyle::Default();
+    custom_snack.motion = std::nullopt;
+    DialogStyle custom_dialog = DialogStyle::Default();
+    custom_dialog.motion = std::nullopt;
+    BottomSheetStyle custom_sheet = BottomSheetStyle::Default();
+    custom_sheet.enter = SnapSpec{};
+    custom_sheet.exit = SnapSpec{};
+    ThemeDefinition theme = FlatThemeDefinition();
+    theme.Set(custom_snack);
+    theme.Set(custom_dialog);
+    theme.Set(custom_sheet);
+
+    return Theme {
+      std::move(theme),
+      Scope([]() -> View {
+        snack_bar = UseSnackBar();
+        popup = UsePopup();
+        dialog = UseDialog();
+        bottom_sheet = UseBottomSheet();
+        mid_anchor = UseViewHandle();
+        bottom_toolbar_anchor = UseViewHandle();
+        return Stack {
+          Column {
+            Stack {}.With(Frame{.width = 60.0F, .height = 80.0F}),
+            Stack {}.With(Frame{.width = 60.0F, .height = 30.0F}, *mid_anchor),
+          },
+          Stack {
+            Stack {}.With(
+                Frame{.width = 80.0F, .height = 30.0F},
+                *bottom_toolbar_anchor,
+                AvoidKeyboard{.gap = 4.0F}
+            ),
+          }.With(Align(HorizontalAlignment::Start, VerticalAlignment::End)),
+        }.With(Align(HorizontalAlignment::Stretch, VerticalAlignment::Stretch));
+      }),
+    };
+  }, platform, options);
+
+  WindowMetrics metrics{
+      .viewport = {200.0F, 300.0F},
+      .safe_area = {.top = 20.0F, .bottom = 20.0F},
+  };
+  runtime.SetWindowMetrics(metrics);
+  runtime.BuildFrame();
+  REQUIRE(compositions == 1);
+
+  SECTION("SnackBar follows docked keyboard height changes and ignores floating keyboards") {
+    snack_bar->Show("Saved", "Undo", [] { ++snack_clicks; });
+    const auto initial_action = FindPresentedTextRect(runtime.BuildFrame(), "Undo");
+    REQUIRE(initial_action.has_value());
+    CHECK(initial_action->y + initial_action->height > 200.0F);
+
+    metrics.keyboard_bounds = Rect{0.0F, 180.0F, 200.0F, 120.0F};
+    runtime.SetWindowMetrics(metrics);
+    const auto lifted_action = FindPresentedTextRect(runtime.BuildFrame(), "Undo");
+    REQUIRE(lifted_action.has_value());
+    CHECK(lifted_action->y + lifted_action->height <= 180.0F);
+    CHECK(compositions == 1);
+
+    ClickAt(runtime, {lifted_action->x + lifted_action->width * 0.5F, lifted_action->y + lifted_action->height * 0.5F});
+    CHECK(snack_clicks == 1);
+
+    snack_bar->Show("Saved", "Undo", [] { ++snack_clicks; });
+    runtime.BuildFrame();
+
+    metrics.keyboard_bounds = Rect{0.0F, 150.0F, 200.0F, 150.0F};
+    runtime.SetWindowMetrics(metrics);
+    const auto higher_action = FindPresentedTextRect(runtime.BuildFrame(), "Undo");
+    REQUIRE(higher_action.has_value());
+    CHECK(higher_action->y + higher_action->height <= 150.0F);
+    CHECK(higher_action->y < lifted_action->y);
+
+    metrics.keyboard_bounds = Rect{110.0F, 160.0F, 80.0F, 80.0F};
+    runtime.SetWindowMetrics(metrics);
+    const auto floating_action = FindPresentedTextRect(runtime.BuildFrame(), "Undo");
+    REQUIRE(floating_action.has_value());
+    CHECK(*floating_action == *initial_action);
+
+    metrics.keyboard_bounds.reset();
+    runtime.SetWindowMetrics(metrics);
+    const auto restored_action = FindPresentedTextRect(runtime.BuildFrame(), "Undo");
+    REQUIRE(restored_action.has_value());
+    CHECK(*restored_action == *initial_action);
+    CHECK(compositions == 1);
+  }
+
+  SECTION("Dialog centers above a docked keyboard while keeping a full-window barrier") {
+    dialog->Show([](DialogContext) -> View {
+      return Stack {}.With(Frame{.width = 100.0F, .height = 60.0F}, Background(dialog_surface_color));
+    });
+    const auto initial_dialog = FindPresentedRectWithColor(runtime.BuildFrame(), dialog_surface_color);
+    REQUIRE(initial_dialog.has_value());
+    CHECK(initial_dialog->y == Catch::Approx(120.0F));
+
+    metrics.keyboard_bounds = Rect{0.0F, 180.0F, 200.0F, 120.0F};
+    runtime.SetWindowMetrics(metrics);
+    const FlattenedScene& keyboard_scene = runtime.BuildFrame();
+    const auto lifted_dialog = FindPresentedRectWithColor(keyboard_scene, dialog_surface_color);
+    REQUIRE(lifted_dialog.has_value());
+    // Unobscured content spans [safe_area.top = 20, keyboard.y = 180] (height 160), centering the 60pt surface at 70.
+    CHECK(lifted_dialog->y == Catch::Approx(70.0F));
+    CHECK(lifted_dialog->y + lifted_dialog->height <= 180.0F);
+    CHECK(FindRect(keyboard_scene, Rect{0.0F, 0.0F, 200.0F, 300.0F}) != nullptr);
+    CHECK(compositions == 1);
+  }
+
+  SECTION("BottomSheet docks above an overlay keyboard") {
+    bottom_sheet->Show([](BottomSheetContext) -> View {
+      return Stack {}.With(Frame{.width = 120.0F, .height = 50.0F}, Background(sheet_surface_color));
+    });
+    const auto initial_sheet = FindPresentedRectWithColor(runtime.BuildFrame(), sheet_surface_color);
+    REQUIRE(initial_sheet.has_value());
+    CHECK(initial_sheet->y + initial_sheet->height > 200.0F);
+
+    metrics.keyboard_bounds = Rect{0.0F, 180.0F, 200.0F, 120.0F};
+    runtime.SetWindowMetrics(metrics);
+    const auto lifted_sheet = FindPresentedRectWithColor(runtime.BuildFrame(), sheet_surface_color);
+    REQUIRE(lifted_sheet.has_value());
+    CHECK(lifted_sheet->y + lifted_sheet->height <= 180.0F);
+    CHECK(compositions == 1);
+  }
+
+  SECTION("Anchored popups flip above stationary and AvoidKeyboard anchors when keyboard reduces space below") {
+    // Stationary mid_anchor is at window y = [100, 130] (top safe area 20 + 80 box).
+    const LayerId mid_popup_id = popup->Show(*mid_anchor, []() -> View {
+      return Stack {}.With(Frame{.width = 70.0F, .height = 70.0F}, Background(popup_surface_color));
+    });
+    const auto initial_popup = FindPresentedRectWithColor(runtime.BuildFrame(), popup_surface_color);
+    REQUIRE(initial_popup.has_value());
+    CHECK(initial_popup->y >= 130.0F);
+
+    metrics.keyboard_bounds = Rect{0.0F, 180.0F, 200.0F, 120.0F};
+    runtime.SetWindowMetrics(metrics);
+    const auto flipped_popup = FindPresentedRectWithColor(runtime.BuildFrame(), popup_surface_color);
+    REQUIRE(flipped_popup.has_value());
+    CHECK(flipped_popup->y + flipped_popup->height <= 100.0F);
+
+    metrics.keyboard_bounds.reset();
+    runtime.SetWindowMetrics(metrics);
+    const auto restored_popup = FindPresentedRectWithColor(runtime.BuildFrame(), popup_surface_color);
+    REQUIRE(restored_popup.has_value());
+    CHECK(*restored_popup == *initial_popup);
+    popup->Dismiss(mid_popup_id);
+    runtime.BuildFrame();
+
+    // Bottom AvoidKeyboard anchor lifts to y = [146, 176] when keyboard is at y = 180; a 70pt popup must open above it.
+    metrics.keyboard_bounds = Rect{0.0F, 180.0F, 200.0F, 120.0F};
+    runtime.SetWindowMetrics(metrics);
+    runtime.BuildFrame();
+    popup->Show(*bottom_toolbar_anchor, []() -> View {
+      return Stack {}.With(Frame{.width = 70.0F, .height = 70.0F}, Background(popup_surface_color));
+    });
+    const auto toolbar_popup = FindPresentedRectWithColor(runtime.BuildFrame(), popup_surface_color);
+    REQUIRE(toolbar_popup.has_value());
+    CHECK(toolbar_popup->y + toolbar_popup->height <= 146.0F);
+    CHECK(compositions == 1);
+  }
+}
+
+TEST_CASE("Overlay docked keyboard reveals focused text input and ShowOnScreen targets", "[keyboard-avoidance]") {
+  KeyboardTestTextInput text_input;
+  TestPlatform platform;
+  platform.platform_text_input = &text_input;
+
+  static int compositions;
+  static State<TextEditingValue> middle_value;
+  static State<TextEditingValue> tail_value;
+  static ScrollController scroll_controller;
+  compositions = 0;
+
+  AppOptions options;
+  options.show_debug_overlay = false;
+  options.window.keyboard_avoidance = KeyboardAvoidance::Overlay;
+  UiWindow runtime([]() -> View {
+    ++compositions;
+    scroll_controller = UseScrollController();
+    return ScrollView {
+      Column {
+        Stack {}.With(Frame{.width = 180.0F, .height = 200.0F}),
+        Scope([]() -> View {
+          middle_value = UseState(TextEditingValue::FromText("hello"));
+          return TextField(middle_value)
+              .LineLimits(huxerui::TextFieldLineLimits::MultiLine(1, 6))
+              .OnChanged([](const TextEditingValue& next) { middle_value = next; })
+              .With(Frame{.width = 180.0F, .height = 48.0F});
+        }),
+        Button("Reveal Target").OnClick([] {}).With(Frame{.width = 180.0F, .height = 36.0F}),
+        Stack {}.With(Frame{.width = 180.0F, .height = 300.0F}),
+        Scope([]() -> View {
+          tail_value = UseState(TextEditingValue::FromText("tail"));
+          return TextField(tail_value)
+              .OnChanged([](const TextEditingValue& next) { tail_value = next; })
+              .With(Frame{.width = 180.0F, .height = 36.0F});
+        }),
+      },
+    }.Controller(scroll_controller);
+  }, platform, options);
+
+  WindowMetrics metrics{.viewport = {200.0F, 300.0F}};
+  runtime.SetWindowMetrics(metrics);
+  runtime.BuildFrame();
+  REQUIRE(compositions == 1);
+  REQUIRE(scroll_controller.Offset() == Catch::Approx(0.0F));
+
+  // Focus the middle TextField at y = [200, 248]; without a keyboard it is already visible inside [0, 300].
+  ClickAt(runtime, {40.0F, 220.0F});
+  runtime.BuildFrame();
+  REQUIRE(text_input.active_session.has_value());
+  const TextInputSessionId session = *text_input.active_session;
+  CHECK(scroll_controller.Offset() == Catch::Approx(0.0F));
+  CHECK(text_input.latest_geometry.caret.y >= 200.0F);
+
+  // A floating narrow keyboard does not clip the full-width ScrollView bottom.
+  metrics.keyboard_bounds = Rect{110.0F, 160.0F, 80.0F, 80.0F};
+  runtime.SetWindowMetrics(metrics);
+  runtime.BuildFrame();
+  CHECK(scroll_controller.Offset() == Catch::Approx(0.0F));
+
+  // Sliding a bottom-docked keyboard up to y = 180 scrolls the ancestor ScrollView so the caret stays >= 8pt above 180.
+  for (float keyboard_top : {240.0F, 210.0F, 180.0F}) {
+    metrics.keyboard_bounds = Rect{0.0F, keyboard_top, 200.0F, 300.0F - keyboard_top};
+    runtime.SetWindowMetrics(metrics);
+    runtime.BuildFrame();
+    CHECK(text_input.latest_geometry.caret.y + text_input.latest_geometry.caret.height <= keyboard_top - 8.0F + 0.5F);
+  }
+  const float revealed_offset = scroll_controller.Offset();
+  CHECK(revealed_offset > 30.0F);
+  CHECK(compositions == 1);
+
+  // Typing new lines that advance the caret downward scrolls further to keep the caret above the overlay keyboard.
+  huxerui::TextInputCommand commit_lines;
+  commit_lines.kind = huxerui::TextInputCommandKind::CommitText;
+  commit_lines.text = "\nline2\nline3";
+  REQUIRE(runtime.HandleTextInputCommands({session, {commit_lines}}).result_code == huxerui::TextInputResultCode::Ok);
+  runtime.BuildFrame();
+  const float multiline_offset = scroll_controller.Offset();
+  CHECK(multiline_offset > revealed_offset);
+  CHECK(text_input.latest_geometry.caret.y + text_input.latest_geometry.caret.height <= 180.0F - 8.0F + 0.5F);
+
+  // Manual user scroll disables automatic reveal so subsequent frames do not fight user scrolling.
+  runtime.HandleScrollInput(ScrollInputEvent{{60.0F, 80.0F}, 0.0F, -40.0F});
+  runtime.BuildFrame();
+  const float manual_offset = scroll_controller.Offset();
+  CHECK(manual_offset < multiline_offset);
+  metrics.keyboard_bounds = Rect{0.0F, 178.0F, 200.0F, 122.0F};
+  runtime.SetWindowMetrics(metrics);
+  runtime.BuildFrame();
+  CHECK(scroll_controller.Offset() == Catch::Approx(manual_offset));
+
+  // Subsequent typing re-enables automatic reveal above the overlay keyboard.
+  huxerui::TextInputCommand commit_more;
+  commit_more.kind = huxerui::TextInputCommandKind::CommitText;
+  commit_more.text = "!";
+  REQUIRE(runtime.HandleTextInputCommands({session, {commit_more}}).result_code == huxerui::TextInputResultCode::Ok);
+  runtime.BuildFrame();
+  CHECK(text_input.latest_geometry.caret.y + text_input.latest_geometry.caret.height <= 178.0F - 8.0F + 0.5F);
+
+  // ShowOnScreen semantics also scrolls an occluded sibling above the docked overlay keyboard.
+  scroll_controller.ScrollTo(0.0F);
+  const FrameCommit& commit_before_show = runtime.BuildCommit();
+  REQUIRE(commit_before_show.semantic_frame != nullptr);
+  const SemanticNode* button_node = FindSemanticNode(*commit_before_show.semantic_frame, "Reveal Target");
+  REQUIRE(button_node != nullptr);
+  REQUIRE(runtime.CoreRuntime().PerformSemanticAction(
+      button_node->id, huxerui::SemanticAction{.kind = huxerui::SemanticActionKind::ShowOnScreen}));
+  runtime.BuildFrame();
+  CHECK(scroll_controller.Offset() >= 100.0F);
+
+  // A field at the very bottom clamps cleanly at maximum_offset without scheduling infinite follow-up frames.
+  scroll_controller.ScrollTo(scroll_controller.Metrics().maximum_offset);
+  runtime.BuildFrame();
+  ClickAt(runtime, {40.0F, 280.0F});
+  runtime.BuildFrame();
+  const int frames_after_clamp = platform.requested_frames;
+  runtime.BuildFrame();
+  CHECK(platform.requested_frames == frames_after_clamp);
+}
+
+TEST_CASE("Overlay docked keyboard reveals focused text input inside VirtualList", "[keyboard-avoidance]") {
+  KeyboardTestTextInput text_input;
+  TestPlatform platform;
+  platform.platform_text_input = &text_input;
+
+  static ScrollController scroll_controller;
+  static State<TextEditingValue> row_value;
+
+  AppOptions options;
+  options.show_debug_overlay = false;
+  options.window.keyboard_avoidance = KeyboardAvoidance::Overlay;
+  UiWindow runtime([]() -> View {
+    scroll_controller = UseScrollController();
+    row_value = UseState(TextEditingValue::FromText("virtual"));
+    std::vector<int> items(20);
+    for (int index = 0; index < 20; ++index) {
+      items[static_cast<std::size_t>(index)] = index;
+    }
+    return VirtualList(std::move(items), [](int index) -> View {
+             if (index == 5) {
+               return TextField(row_value)
+                   .OnChanged([](const TextEditingValue& next) { row_value = next; })
+                   .With(Frame{.width = 180.0F, .height = 40.0F})
+                   .Key(index);
+             }
+             return Spacer().With(Frame{.width = 180.0F, .height = 40.0F}).Key(index);
+           }).ItemExtent(40.0F).Controller(scroll_controller);
+  }, platform, options);
+
+  WindowMetrics metrics{.viewport = {200.0F, 300.0F}};
+  runtime.SetWindowMetrics(metrics);
+  runtime.BuildFrame();
+
+  // Item 5 sits at y = [200, 240]; focus it before the overlay keyboard opens.
+  ClickAt(runtime, {40.0F, 220.0F});
+  runtime.BuildFrame();
+  REQUIRE(text_input.active_session.has_value());
+  CHECK(scroll_controller.Offset() == Catch::Approx(0.0F));
+
+  metrics.keyboard_bounds = Rect{0.0F, 180.0F, 200.0F, 120.0F};
+  runtime.SetWindowMetrics(metrics);
+  runtime.BuildFrame();
+  CHECK(scroll_controller.Offset() > 30.0F);
+  CHECK(text_input.latest_geometry.caret.y + text_input.latest_geometry.caret.height <= 180.0F - 8.0F + 0.5F);
+}
+
+TEST_CASE("Sibling accessory bar with AvoidKeyboard and PreventFocusChange preserves editor session and panel layout",
+          "[keyboard-avoidance]") {
+  static constexpr Color panel_color = Color::Rgb(42, 52, 68);
+  static constexpr Color bar_color = Color::Rgb(224, 88, 44);
+
+  KeyboardTestTextInput text_input;
+  TestPlatform platform;
+  platform.platform_text_input = &text_input;
+
+  static int root_compositions;
+  static int panel_compositions;
+  static int bar_clicks;
+  static State<TextEditingValue> editor_value;
+  root_compositions = 0;
+  panel_compositions = 0;
+  bar_clicks = 0;
+
+  AppOptions options;
+  options.show_debug_overlay = false;
+  options.window.keyboard_avoidance = KeyboardAvoidance::Overlay;
+  UiWindow runtime([]() -> View {
+    ++root_compositions;
+    return Stack {
+      Column {
+        Spacer().With(Grow(1.0F)),
+        Scope([]() -> View {
+          ++panel_compositions;
+          return Stack {}.With(Frame{.height = 110.0F}, Background(panel_color));
+        }),
+      }.With(CrossAlign(CrossAxisAlignment::Stretch)),
+      Column {
+        Spacer().With(Grow(1.0F)),
+        Scope([]() -> View {
+          editor_value = UseState(TextEditingValue::FromText("clip"));
+          return Row {
+            TextField(editor_value)
+                .OnChanged([](const TextEditingValue& next) { editor_value = next; })
+                .With(Grow(1.0F), Frame{.height = 40.0F}),
+            Button("Done")
+                .OnClick([] { ++bar_clicks; })
+                .With(Frame{.width = 56.0F, .height = 40.0F}, PreventFocusChange{}),
+          }.With(
+              Frame{.height = 40.0F},
+              Background(bar_color),
+              AvoidKeyboard{.gap = 4.0F}
+          );
+        }),
+        Stack {}.With(Frame{.height = 110.0F}),
+      }.With(CrossAlign(CrossAxisAlignment::Stretch)),
+    }.With(Align(HorizontalAlignment::Stretch, VerticalAlignment::Stretch));
+  }, platform, options);
+
+  WindowMetrics metrics{.viewport = {240.0F, 300.0F}};
+  runtime.SetWindowMetrics(metrics);
+  const FlattenedScene& initial_scene = runtime.BuildFrame();
+  const auto initial_panel = FindPresentedRectWithColor(initial_scene, panel_color);
+  const auto initial_bar = FindPresentedRectWithColor(initial_scene, bar_color);
+  REQUIRE(initial_panel.has_value());
+  REQUIRE(initial_bar.has_value());
+  CHECK(initial_panel->y == Catch::Approx(190.0F));
+  CHECK(initial_panel->height == Catch::Approx(110.0F));
+  CHECK(initial_bar->y == Catch::Approx(150.0F));
+  CHECK(initial_bar->height == Catch::Approx(40.0F));
+
+  // Focus the editor and start an IME preedit composition.
+  ClickAt(runtime, {40.0F, 170.0F});
+  runtime.BuildFrame();
+  REQUIRE(text_input.started_sessions == std::vector<TextInputSessionId>{1});
+  huxerui::TextInputCommand preedit;
+  preedit.kind = huxerui::TextInputCommandKind::UpdateComposition;
+  preedit.text = "nihao";
+  preedit.selection_after = huxerui::TextSelection{5, 5};
+  REQUIRE(runtime.HandleTextInputCommands({1, {preedit}}).result_code == huxerui::TextInputResultCode::Ok);
+  runtime.BuildFrame();
+  REQUIRE(editor_value.Get().composition.has_value());
+
+  // While the rising keyboard is still below the bar's natural seat (190 + 4 gap = 194), the bar never jumps downward.
+  for (float early_keyboard_top : {280.0F, 220.0F, 195.0F}) {
+    metrics.keyboard_bounds = Rect{0.0F, early_keyboard_top, 240.0F, 300.0F - early_keyboard_top};
+    runtime.SetWindowMetrics(metrics);
+    const FlattenedScene& early_scene = runtime.BuildFrame();
+    CHECK(FindPresentedRectWithColor(early_scene, bar_color) == initial_bar);
+    CHECK(FindPresentedRectWithColor(early_scene, panel_color) == initial_panel);
+  }
+
+  // Once the keyboard rises past y = 194 to y = 150, only the bar lifts to bottom = 146; the panel stays fixed.
+  metrics.keyboard_bounds = Rect{0.0F, 150.0F, 240.0F, 150.0F};
+  runtime.SetWindowMetrics(metrics);
+  const FlattenedScene& lifted_scene = runtime.BuildFrame();
+  const auto lifted_bar = FindPresentedRectWithColor(lifted_scene, bar_color);
+  REQUIRE(lifted_bar.has_value());
+  CHECK(lifted_bar->y + lifted_bar->height == Catch::Approx(146.0F));
+  CHECK(FindPresentedRectWithColor(lifted_scene, panel_color) == initial_panel);
+  CHECK(root_compositions == 1);
+  CHECK(panel_compositions == 1);
+
+  // Clicking the lifted PreventFocusChange action fires OnClick while keeping focus, session, and IME composition.
+  const Point done_center{212.0F, lifted_bar->y + lifted_bar->height * 0.5F};
+  runtime.HandlePointerEvent({PointerEventType::Down, 2, done_center, PointerDeviceKind::Touch});
+  runtime.HandlePointerEvent({PointerEventType::Up, 2, done_center, PointerDeviceKind::Touch});
+  runtime.BuildFrame();
+  CHECK(bar_clicks == 1);
+  CHECK(text_input.started_sessions == std::vector<TextInputSessionId>{1});
+  CHECK(text_input.restarted_sessions.empty());
+  CHECK(text_input.stopped_sessions.empty());
+  CHECK(editor_value.Get().composition.has_value());
+
+  // Dismissing the keyboard settles the bar back onto the top of the panel without recomposing the panel.
+  metrics.keyboard_bounds.reset();
+  runtime.SetWindowMetrics(metrics);
+  const FlattenedScene& settled_scene = runtime.BuildFrame();
+  CHECK(FindPresentedRectWithColor(settled_scene, bar_color) == initial_bar);
+  CHECK(FindPresentedRectWithColor(settled_scene, panel_color) == initial_panel);
+  CHECK(panel_compositions == 1);
 }
 
 TEST_CASE("WindowAppearanceResolvesAutomaticSystemBarBrightnessOnce") {
@@ -871,8 +1420,8 @@ TEST_CASE("FloatingWindowRequestsReportUnavailableAndDisconnectWithoutRebinding"
     REQUIRE(window_handle.has_value());
     REQUIRE(window_handle->Capabilities() == WindowNativeCapabilities{});
     REQUIRE_FALSE(window_handle->SetAlwaysOnTop(true));
-    REQUIRE(window_handle->SetPosition({-100.0F, 20.0F}) == WindowRequestResult::Unavailable);
-    REQUIRE(window_handle->SetClientSize({120.0F, 80.0F}) == WindowRequestResult::Unavailable);
+    REQUIRE_FALSE(window_handle->SetPosition({-100.0F, 20.0F}));
+    REQUIRE_FALSE(window_handle->SetClientSize({120.0F, 80.0F}));
     REQUIRE_FALSE(window_handle->SetPointerPassThrough(true));
     REQUIRE(window_handle->BeginMove() == WindowRequestResult::Unavailable);
     REQUIRE_FALSE(window_handle->WorkArea());
@@ -885,8 +1434,8 @@ TEST_CASE("FloatingWindowRequestsReportUnavailableAndDisconnectWithoutRebinding"
   }
   REQUIRE(window_handle->Capabilities() == WindowNativeCapabilities{});
   REQUIRE_FALSE(window_handle->SetAlwaysOnTop(true));
-  REQUIRE(window_handle->SetPosition({10.0F, 20.0F}) == WindowRequestResult::Disconnected);
-  REQUIRE(window_handle->SetClientSize({100.0F, 80.0F}) == WindowRequestResult::Disconnected);
+  REQUIRE_FALSE(window_handle->SetPosition({10.0F, 20.0F}));
+  REQUIRE_FALSE(window_handle->SetClientSize({100.0F, 80.0F}));
   REQUIRE_FALSE(window_handle->SetPointerPassThrough(false));
   REQUIRE(window_handle->BeginMove() == WindowRequestResult::Disconnected);
   REQUIRE_FALSE(window_handle->WorkArea());
@@ -914,22 +1463,21 @@ TEST_CASE("FloatingWindowRequestsPreserveNativeResultsAndRequireTheApplicationTh
   class NativePlatform final : public TestPlatform {
   public:
     int requests = 0;
-    WindowNativeCapabilities NativeWindowCapabilities() const override { return {.geometry = true}; }
-    WindowRequestResult RequestWindowPosition(Point position) override {
+    WindowNativeCapabilities NativeWindowCapabilities() const override { return {.native_move = true}; }
+    WindowRequestResult RequestWindowMove() override {
       ++requests;
-      REQUIRE((position == Point{-120.0F, 40.0F}));
       return WindowRequestResult::Rejected;
     }
   } platform;
   UiWindow window(WindowCommandsApp, platform);
   window.SetWindowMetrics({.viewport = {100.0F, 100.0F}});
   window.BuildFrame();
-  REQUIRE(window_handle->Capabilities().geometry);
-  REQUIRE(window_handle->SetPosition({-120.0F, 40.0F}) == WindowRequestResult::Rejected);
+  REQUIRE(window_handle->Capabilities().native_move);
+  REQUIRE(window_handle->BeginMove() == WindowRequestResult::Rejected);
   REQUIRE(platform.requests == 1);
   bool rejected = false;
   std::thread worker([&] {
-    try { static_cast<void>(window_handle->SetPosition({-120.0F, 40.0F})); }
+    try { static_cast<void>(window_handle->BeginMove()); }
     catch (const std::logic_error&) { rejected = true; }
   });
   worker.join();
@@ -1030,6 +1578,12 @@ public:
     if (command == WindowCommand::Close) huxerui::UiWindow::CloseWindow();
   }
 
+  using huxerui::UiWindow::UpdateFullscreen;
+  using huxerui::UiWindow::UpdateWindowMaximized;
+  using huxerui::UiWindow::UpdateWindowMinimized;
+  using huxerui::UiWindow::UpdateWindowPosition;
+  using huxerui::UiWindow::UpdateWindowDisplay;
+
   bool SetWindowAlwaysOnTop(bool enabled) override {
     always_on_top_requests.push_back(enabled);
     return true;
@@ -1037,6 +1591,50 @@ public:
 
   bool SetWindowPointerPassThrough(bool enabled) override {
     pass_through_requests.push_back(enabled);
+    return true;
+  }
+
+  bool SetWindowTitle(std::string_view title) override {
+    if (!allow_title_change) return false;
+    title_requests.emplace_back(title);
+    return true;
+  }
+
+  bool SetWindowClientSize(Size size) override {
+    if (!allow_resize_control) return false;
+    client_size_requests.push_back(size);
+    SetWindowMetrics({.viewport = size});
+    return true;
+  }
+
+  bool SetWindowMinimumSize(std::optional<Size> size) override {
+    if (!allow_resize_control) return false;
+    minimum_size_requests.push_back(size);
+    return true;
+  }
+
+  bool SetWindowMaximumSize(std::optional<Size> size) override {
+    if (!allow_resize_control) return false;
+    maximum_size_requests.push_back(size);
+    return true;
+  }
+
+  bool SetWindowResizable(bool resizable) override {
+    if (!allow_resize_control) return false;
+    resizable_requests.push_back(resizable);
+    return true;
+  }
+
+  bool SetWindowPosition(Point position) override {
+    if (!allow_position_control) return false;
+    position_requests.push_back(position);
+    UpdateWindowPosition(position);
+    return true;
+  }
+
+  bool CenterWindow() override {
+    if (!allow_position_control) return false;
+    ++center_requests;
     return true;
   }
 
@@ -1051,6 +1649,16 @@ public:
 
   std::vector<bool> always_on_top_requests;
   std::vector<bool> pass_through_requests;
+  std::vector<std::string> title_requests;
+  std::vector<Size> client_size_requests;
+  std::vector<std::optional<Size>> minimum_size_requests;
+  std::vector<std::optional<Size>> maximum_size_requests;
+  std::vector<bool> resizable_requests;
+  std::vector<Point> position_requests;
+  int center_requests = 0;
+  bool allow_title_change = true;
+  bool allow_resize_control = true;
+  bool allow_position_control = true;
   std::function<Result<Bitmap, SnapshotError>(const RenderFrame&, Size, float)> capture_client_frame;
   bool uses_system_menu_bar = false;
 
@@ -1061,11 +1669,14 @@ private:
 class OwnedWindowPlatform final : public TestPlatform {
 public:
   using TestPlatform::TestPlatform;
+  using huxerui::Runtime::UpdateDisplays;
   ~OwnedWindowPlatform() override { huxerui::Runtime::Retire(); }
 
   bool SupportsMultipleWindows() const noexcept override { return true; }
 
   WindowCapabilities QueryWindowSupport() const noexcept override { return window_support; }
+
+  std::vector<DisplayInfo> QueryDisplays() const override { return displays; }
 
   std::unique_ptr<huxerui::UiWindow> CreateUiWindow(ViewFactory content, const WindowOptions& options) override {
     ++creations;
@@ -1077,6 +1688,7 @@ public:
   }
   int creations = 0;
   int destroyed = 0;
+  std::vector<DisplayInfo> displays;
   std::function<void()> before_create;
   std::vector<OwnedTestWindow*> windows;
   WindowCapabilities window_support;
@@ -2469,6 +3081,322 @@ TEST_CASE("Relationship changes defer native destruction through reentrant callb
   platform.RunPlatformModuleTasks();
   REQUIRE(platform.destroyed_windows == 1);
   REQUIRE(owner.IsOpen());
+}
+
+TEST_CASE("WindowOptions validates maximum size, initial position, centering, and title") {
+  OwnedWindowPlatform platform;
+  Application application(EmptyOwnedWindow, {.show_debug_overlay = false});
+  RuntimeLifetime runtime(application, platform);
+  const auto app = UseApplication();
+
+  REQUIRE_THROWS_AS(app.OpenWindow(EmptyOwnedWindow, {.maximum_size = Size{0.0F, 600.0F}}), std::invalid_argument);
+  REQUIRE_THROWS_AS(
+      app.OpenWindow(EmptyOwnedWindow, {.maximum_size = Size{800.0F, std::numeric_limits<float>::infinity()}}),
+      std::invalid_argument);
+  REQUIRE_THROWS_AS(
+      app.OpenWindow(EmptyOwnedWindow, {.minimum_size = Size{500.0F, 300.0F}, .maximum_size = Size{400.0F, 600.0F}}),
+      std::invalid_argument);
+  REQUIRE_THROWS_AS(
+      app.OpenWindow(EmptyOwnedWindow, {.initial_position = Point{std::numeric_limits<float>::quiet_NaN(), 10.0F}}),
+      std::invalid_argument);
+  REQUIRE_THROWS_AS(
+      app.OpenWindow(EmptyOwnedWindow, {.initial_position = Point{100.0F, 100.0F}, .center_on_open = true}),
+      std::invalid_argument);
+  REQUIRE_THROWS_AS(app.OpenWindow(EmptyOwnedWindow, {.title = std::string("bad\0title", 9)}), std::invalid_argument);
+  REQUIRE_THROWS_AS(app.OpenWindow(EmptyOwnedWindow, {.title = "\xFF\xFE"}), std::invalid_argument);
+  REQUIRE(platform.creations == 0);
+
+  const auto centered = app.OpenWindow(EmptyOwnedWindow, {
+      .title = "Centered",
+      .initial_size = {640.0F, 480.0F},
+      .minimum_size = Size{320.0F, 240.0F},
+      .maximum_size = Size{1024.0F, 768.0F},
+      .center_on_open = true,
+  });
+  const auto positioned = app.OpenWindow(EmptyOwnedWindow, {
+      .title = "Positioned",
+      .initial_size = {640.0F, 480.0F},
+      .initial_position = Point{120.0F, 80.0F},
+  });
+  REQUIRE(centered.IsOpen());
+  REQUIRE(positioned.IsOpen());
+  REQUIRE(platform.creations == 2);
+
+  REQUIRE((detail::ResolveInitialWindowSize(WindowOptions{
+               .initial_size = {1200.0F, 900.0F},
+               .minimum_size = Size{320.0F, 240.0F},
+               .maximum_size = Size{800.0F, 600.0F},
+           }) == Size{800.0F, 600.0F}));
+  REQUIRE((detail::ResolveInitialWindowSize(WindowOptions{
+               .initial_size = {200.0F, 150.0F},
+               .minimum_size = Size{320.0F, 240.0F},
+               .maximum_size = Size{800.0F, 600.0F},
+           }) == Size{320.0F, 240.0F}));
+  REQUIRE((detail::ResolveInitialWindowSize(WindowOptions{
+               .initial_size = {500.0F, 400.0F},
+               .minimum_size = Size{320.0F, 240.0F},
+               .maximum_size = Size{800.0F, 600.0F},
+           }) == Size{500.0F, 400.0F}));
+}
+
+TEST_CASE("Window runtime properties and geometry control are reactive and validated") {
+  OwnedWindowPlatform platform;
+  platform.window_support.resize_control = true;
+  platform.window_support.position_control = true;
+  Application application(EmptyOwnedWindow, {.show_debug_overlay = false});
+  RuntimeLifetime runtime(application, platform);
+  const auto app = UseApplication();
+
+  int builds = 0;
+  std::string observed_title;
+  Size observed_size{};
+  bool observed_maximized = false;
+  bool observed_minimized = false;
+  std::optional<Point> observed_position;
+  std::optional<DisplayInfo> observed_display;
+
+  const auto window = app.OpenWindow([&] {
+    ++builds;
+    const auto current = UseWindow();
+    observed_title = current.Title();
+    observed_size = current.ClientSize();
+    observed_maximized = current.IsMaximized();
+    observed_minimized = current.IsMinimized();
+    observed_position = current.Position();
+    observed_display = current.CurrentDisplay();
+    return Spacer();
+  }, {.title = "Initial Title", .initial_size = {640.0F, 480.0F}});
+
+  auto* host = platform.windows.front();
+  host->Frame();
+  REQUIRE(builds == 1);
+  REQUIRE(observed_title == "Initial Title");
+  REQUIRE((observed_size == Size{640.0F, 480.0F}));
+  REQUIRE_FALSE(observed_maximized);
+  REQUIRE_FALSE(observed_minimized);
+  REQUIRE_FALSE(observed_position.has_value());
+  REQUIRE_FALSE(observed_display.has_value());
+
+  REQUIRE(window.SetTitle("Updated Title"));
+  host->Frame();
+  REQUIRE(builds == 2);
+  REQUIRE(observed_title == "Updated Title");
+  REQUIRE(host->title_requests == std::vector<std::string>{"Updated Title"});
+  REQUIRE_THROWS_AS(window.SetTitle(std::string("a\0b", 3)), std::invalid_argument);
+  REQUIRE_THROWS_AS(window.SetTitle("\xC3\x28"), std::invalid_argument);
+
+  host->allow_title_change = false;
+  REQUIRE_FALSE(window.SetTitle("Rejected Title"));
+  REQUIRE(window.Title() == "Updated Title");
+
+  REQUIRE(window.SetClientSize({900.0F, 620.0F}));
+  host->Frame();
+  REQUIRE(builds == 3);
+  REQUIRE((observed_size == Size{900.0F, 620.0F}));
+  REQUIRE_THROWS_AS(window.SetClientSize({0.0F, 100.0F}), std::invalid_argument);
+  REQUIRE_THROWS_AS(window.SetClientSize({100.0F, std::numeric_limits<float>::quiet_NaN()}), std::invalid_argument);
+
+  REQUIRE(window.SetMinimumSize(Size{400.0F, 300.0F}));
+  REQUIRE(window.SetMaximumSize(Size{300.0F, 200.0F}));
+  REQUIRE(window.SetMinimumSize(std::nullopt));
+  REQUIRE(window.SetMaximumSize(std::nullopt));
+  REQUIRE(window.SetResizable(false));
+  REQUIRE(window.SetResizable(true));
+  REQUIRE_THROWS_AS(window.SetMinimumSize(Size{-1.0F, 100.0F}), std::invalid_argument);
+  REQUIRE_THROWS_AS(window.SetMaximumSize(Size{100.0F, 0.0F}), std::invalid_argument);
+  REQUIRE(host->minimum_size_requests.size() == 2);
+  REQUIRE(host->maximum_size_requests.size() == 2);
+  REQUIRE(host->resizable_requests == std::vector<bool>{false, true});
+
+  host->allow_resize_control = false;
+  REQUIRE_FALSE(window.SetClientSize({700.0F, 500.0F}));
+  REQUIRE_FALSE(window.SetMinimumSize(Size{300.0F, 200.0F}));
+  REQUIRE_FALSE(window.SetMaximumSize(Size{900.0F, 700.0F}));
+  REQUIRE_FALSE(window.SetResizable(false));
+  REQUIRE((window.ClientSize() == Size{900.0F, 620.0F}));
+  host->allow_resize_control = true;
+
+  REQUIRE(window.SetPosition({120.0F, 80.0F}));
+  host->Frame();
+  REQUIRE(builds == 4);
+  REQUIRE(observed_position == Point{120.0F, 80.0F});
+  REQUIRE_THROWS_AS(window.SetPosition({std::numeric_limits<float>::infinity(), 0.0F}), std::invalid_argument);
+  REQUIRE(window.Center());
+  REQUIRE(host->center_requests == 1);
+
+  host->allow_position_control = false;
+  REQUIRE_FALSE(window.SetPosition({20.0F, 30.0F}));
+  REQUIRE_FALSE(window.Center());
+  REQUIRE(window.Position() == Point{120.0F, 80.0F});
+  host->allow_position_control = true;
+
+  host->UpdateWindowMaximized(true);
+  host->Frame();
+  REQUIRE(builds == 5);
+  REQUIRE(observed_maximized);
+  REQUIRE_FALSE(window.SetClientSize({500.0F, 400.0F}));
+  REQUIRE_FALSE(window.SetPosition({10.0F, 20.0F}));
+  REQUIRE_FALSE(window.Center());
+
+  host->UpdateWindowMaximized(false);
+  host->UpdateFullscreen(true);
+  host->Frame();
+  REQUIRE_FALSE(window.SetClientSize({500.0F, 400.0F}));
+  REQUIRE_FALSE(window.SetPosition({10.0F, 20.0F}));
+  REQUIRE_FALSE(window.Center());
+
+  host->UpdateFullscreen(false);
+  host->UpdateWindowMinimized(true);
+  host->Frame();
+  REQUIRE(observed_minimized);
+
+  window.Close();
+  REQUIRE_FALSE(window.IsOpen());
+  REQUIRE_FALSE(window.SetTitle("After Close"));
+  REQUIRE_FALSE(window.SetClientSize({400.0F, 300.0F}));
+  REQUIRE_FALSE(window.SetMinimumSize(Size{200.0F, 200.0F}));
+  REQUIRE_FALSE(window.SetMaximumSize(Size{800.0F, 600.0F}));
+  REQUIRE_FALSE(window.SetResizable(false));
+  REQUIRE_FALSE(window.SetPosition({0.0F, 0.0F}));
+  REQUIRE_FALSE(window.Center());
+  REQUIRE_FALSE(window.IsMaximized());
+  REQUIRE_FALSE(window.IsMinimized());
+  REQUIRE_FALSE(window.Position().has_value());
+  REQUIRE_FALSE(window.CurrentDisplay().has_value());
+}
+
+TEST_CASE("SetResizable reconciles custom window chrome maximize control") {
+  OwnedWindowPlatform platform;
+  Application application(EmptyOwnedWindow, {.show_debug_overlay = false});
+  RuntimeLifetime runtime(application, platform);
+  const auto window = UseApplication().OpenWindow(
+      WindowCommandsApp,
+      {
+          .chrome_mode = WindowChromeMode::Custom,
+          .caption_labels = {"Minimize", "ToggleMaximize", "Close"},
+      });
+  auto* host = platform.windows.front();
+  host->SetWindowMetrics({
+      .viewport = {300.0F, 100.0F},
+      .title_bar = WindowTitleBarMetrics{.height = 32.0F, .right_inset = 138.0F},
+  });
+
+  const auto maximize_enabled = [&] {
+    const FrameCommit& commit = host->BuildFrame();
+    REQUIRE(commit.semantic_frame != nullptr);
+    const SemanticNode* node = FindSemanticNode(*commit.semantic_frame, "ToggleMaximize");
+    REQUIRE(node != nullptr);
+    return node->enabled;
+  };
+  REQUIRE(maximize_enabled());
+
+  host->allow_resize_control = false;
+  REQUIRE_FALSE(window.SetResizable(false));
+  REQUIRE(maximize_enabled());
+
+  host->allow_resize_control = true;
+  REQUIRE(window.SetResizable(false));
+  REQUIRE_FALSE(maximize_enabled());
+
+  REQUIRE(window.SetResizable(true));
+  REQUIRE(maximize_enabled());
+}
+
+TEST_CASE("Multiple windows maintain isolated title, geometry, and display state") {
+  OwnedWindowPlatform platform;
+  const DisplayInfo primary{
+      .id = "display-0",
+      .name = "Primary Monitor",
+      .bounds = {0.0F, 0.0F, 1920.0F, 1080.0F},
+      .work_area = {0.0F, 0.0F, 1920.0F, 1040.0F},
+      .scale_factor = 2.0F,
+      .is_primary = true,
+  };
+  const DisplayInfo secondary{
+      .id = "display-1",
+      .name = "Secondary Monitor",
+      .bounds = {1920.0F, 0.0F, 1920.0F, 1080.0F},
+      .work_area = {1920.0F, 0.0F, 1920.0F, 1080.0F},
+      .scale_factor = 1.0F,
+      .is_primary = false,
+  };
+  platform.displays = {primary, secondary};
+
+  Application application(EmptyOwnedWindow, {.show_debug_overlay = false});
+  RuntimeLifetime runtime(application, platform);
+  const auto app = UseApplication();
+
+  const auto first = app.OpenWindow(EmptyOwnedWindow, {.title = "First", .initial_size = {400.0F, 300.0F}});
+  const auto second = app.OpenWindow(EmptyOwnedWindow, {.title = "Second", .initial_size = {800.0F, 600.0F}});
+  auto* first_host = platform.windows[0];
+  auto* second_host = platform.windows[1];
+  first_host->UpdateWindowDisplay(primary);
+  second_host->UpdateWindowDisplay(secondary);
+
+  REQUIRE(first.SetTitle("First Updated"));
+  REQUIRE(first.SetClientSize({500.0F, 350.0F}));
+  REQUIRE(first.SetPosition({40.0F, 50.0F}));
+  REQUIRE(second.SetPosition({2000.0F, 100.0F}));
+
+  REQUIRE(first.Title() == "First Updated");
+  REQUIRE(second.Title() == "Second");
+  REQUIRE((first.ClientSize() == Size{500.0F, 350.0F}));
+  REQUIRE((second.ClientSize() == Size{800.0F, 600.0F}));
+  REQUIRE(first.Position() == Point{40.0F, 50.0F});
+  REQUIRE(second.Position() == Point{2000.0F, 100.0F});
+  REQUIRE(first.CurrentDisplay() == primary);
+  REQUIRE(second.CurrentDisplay() == secondary);
+}
+
+TEST_CASE("Application displays and window current display notify observers reactively") {
+  OwnedWindowPlatform platform;
+  const DisplayInfo primary{
+      .id = "display-0",
+      .name = "Primary Monitor",
+      .bounds = {0.0F, 0.0F, 1920.0F, 1080.0F},
+      .work_area = {0.0F, 0.0F, 1920.0F, 1040.0F},
+      .scale_factor = 2.0F,
+      .is_primary = true,
+  };
+  const DisplayInfo secondary{
+      .id = "display-1",
+      .name = "Secondary Monitor",
+      .bounds = {1920.0F, 0.0F, 1920.0F, 1080.0F},
+      .work_area = {1920.0F, 0.0F, 1920.0F, 1080.0F},
+      .scale_factor = 1.0F,
+      .is_primary = false,
+  };
+  platform.displays = {primary};
+
+  Application application(EmptyOwnedWindow, {.show_debug_overlay = false});
+  RuntimeLifetime runtime(application, platform);
+  const auto app = UseApplication();
+
+  int builds = 0;
+  std::vector<DisplayInfo> observed_displays;
+  std::optional<DisplayInfo> observed_current;
+  const auto window = app.OpenWindow([&] {
+    ++builds;
+    observed_displays = UseApplication().Displays();
+    observed_current = UseWindow().CurrentDisplay();
+    return Spacer();
+  });
+
+  auto* host = platform.windows.front();
+  host->Frame();
+  REQUIRE(builds == 1);
+  REQUIRE(observed_displays == std::vector<DisplayInfo>{primary});
+  REQUIRE_FALSE(observed_current.has_value());
+
+  platform.UpdateDisplays({primary, secondary});
+  host->Frame();
+  REQUIRE(builds == 2);
+  REQUIRE(observed_displays == std::vector<DisplayInfo>{primary, secondary});
+
+  host->UpdateWindowDisplay(secondary);
+  host->Frame();
+  REQUIRE(builds == 3);
+  REQUIRE(observed_current == secondary);
 }
 
 } // namespace huxerui::test

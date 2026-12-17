@@ -79,6 +79,14 @@ function(_huxerui_compile_builtin_resources target_name output_variable)
     target_include_directories(${target_name} PRIVATE
             "${HUXERUI_BUILTIN_RESOURCE_OUTPUT}/include"
     )
+    if (NOT TARGET huxerui_builtin_resources)
+        add_custom_target(huxerui_builtin_resources
+                DEPENDS
+                        "${HUXERUI_BUILTIN_RESOURCE_HEADER}"
+                        "${HUXERUI_BUILTIN_RESOURCE_INDEX}"
+        )
+    endif ()
+    add_dependencies(${target_name} huxerui_builtin_resources)
     set(${output_variable} "${HUXERUI_BUILTIN_RESOURCE_PACKAGE}" PARENT_SCOPE)
 endfunction()
 
@@ -109,6 +117,12 @@ function(_huxerui_configure_resources target_name)
     )
 
     set(HUXERUI_RESOURCE_LIBRARY_TARGETS)
+    # Makefile generators resolve add_custom_command OUTPUT dependencies only within the defining directory, while
+    # _huxerui_append_resource_package_input records a path rather than a target. Attach the in-tree built-in resource
+    # target explicitly so parallel cross-directory builds generate it before consumer resource merging runs.
+    if (NOT HUXERUI_RESOURCE_IS_LIBRARY AND TARGET huxerui_builtin_resources)
+        list(APPEND HUXERUI_RESOURCE_LIBRARY_TARGETS huxerui_builtin_resources)
+    endif ()
     if (NOT HUXERUI_RESOURCE_IS_LIBRARY AND COMMAND _huxerui_collect_library_dependencies)
         set(HUXERUI_TRANSITIVE_LIBRARIES "")
         set(HUXERUI_TRANSITIVE_REQUESTED "")
@@ -129,6 +143,21 @@ function(_huxerui_configure_resources target_name)
     endif ()
 
     if (NOT HUXERUI_RESOURCE_PACKAGE_INPUTS AND NOT HUXERUI_RESOURCE_ROOTS)
+        return()
+    endif ()
+
+    # A prebuilt IMPORTED library with a single precompiled PACKAGE needs no intermediate hrc target; consumers merge
+    # its huxerui/resources.bin directly in their flat resource pass.
+    get_target_property(HUXERUI_RESOURCE_TARGET_IS_IMPORTED ${target_name} IMPORTED)
+    list(LENGTH HUXERUI_RESOURCE_PACKAGE_INPUTS HUXERUI_RESOURCE_PACKAGE_INPUT_COUNT)
+    if (HUXERUI_RESOURCE_IS_LIBRARY
+            AND HUXERUI_RESOURCE_TARGET_IS_IMPORTED
+            AND NOT HUXERUI_RESOURCE_ROOTS
+            AND HUXERUI_RESOURCE_PACKAGE_INPUT_COUNT EQUAL 1)
+        list(GET HUXERUI_RESOURCE_PACKAGE_INPUTS 0 HUXERUI_SINGLE_RESOURCE_PACKAGE)
+        set_property(TARGET ${target_name} PROPERTY
+                HUXERUI_RESOURCE_PACKAGE "${HUXERUI_SINGLE_RESOURCE_PACKAGE}"
+        )
         return()
     endif ()
 
@@ -206,6 +235,10 @@ function(_huxerui_configure_resources target_name)
             HUXERUI_RESOURCE_TARGET
             "${HUXERUI_RESOURCE_BUILD_TARGET}"
     )
+    # IMPORTED targets cannot receive PRIVATE include directories or generated source attachments.
+    if (HUXERUI_RESOURCE_TARGET_IS_IMPORTED)
+        return()
+    endif ()
     target_include_directories(${target_name} PRIVATE
             "${HUXERUI_RESOURCE_OUTPUT}/include"
     )
@@ -370,7 +403,7 @@ function(huxerui_add_resources target_name)
 
     cmake_parse_arguments(HUXERUI_RESOURCES
             ""
-            "ROOT;NAMESPACE"
+            "PACKAGE;ROOT;NAMESPACE"
             ""
             ${ARGN}
     )
@@ -379,9 +412,46 @@ function(huxerui_add_resources target_name)
                 "huxerui_add_resources() received unknown arguments: ${HUXERUI_RESOURCES_UNPARSED_ARGUMENTS}"
         )
     endif ()
+    if (DEFINED HUXERUI_RESOURCES_PACKAGE)
+        if (DEFINED HUXERUI_RESOURCES_ROOT OR DEFINED HUXERUI_RESOURCES_NAMESPACE)
+            message(FATAL_ERROR
+                    "huxerui_add_resources() PACKAGE cannot be combined with ROOT or NAMESPACE"
+            )
+        endif ()
+        if (NOT HUXERUI_RESOURCES_PACKAGE)
+            message(FATAL_ERROR
+                    "huxerui_add_resources() PACKAGE must not be empty"
+            )
+        endif ()
+        get_property(HUXERUI_RESOURCE_GRAPH_ONLY_TARGET
+                TARGET ${target_name}
+                PROPERTY HUXERUI_LIBRARY_GRAPH_ONLY
+        )
+        if (HUXERUI_LIBRARY_GRAPH_ONLY OR HUXERUI_RESOURCE_GRAPH_ONLY_TARGET)
+            return()
+        endif ()
+        get_filename_component(
+                HUXERUI_RESOURCE_PACKAGE_CANDIDATE
+                "${HUXERUI_RESOURCES_PACKAGE}"
+                ABSOLUTE
+                BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}"
+        )
+        if (NOT IS_DIRECTORY "${HUXERUI_RESOURCE_PACKAGE_CANDIDATE}"
+                OR NOT EXISTS "${HUXERUI_RESOURCE_PACKAGE_CANDIDATE}/huxerui/resources.bin")
+            message(FATAL_ERROR
+                    "huxerui_add_resources() PACKAGE does not contain huxerui/resources.bin: ${HUXERUI_RESOURCE_PACKAGE_CANDIDATE}"
+            )
+        endif ()
+        file(REAL_PATH
+                "${HUXERUI_RESOURCE_PACKAGE_CANDIDATE}"
+                HUXERUI_RESOURCE_PACKAGE_DIR
+        )
+        _huxerui_append_resource_package_input(${target_name} "${HUXERUI_RESOURCE_PACKAGE_DIR}")
+        return()
+    endif ()
     if (NOT HUXERUI_RESOURCES_ROOT OR NOT HUXERUI_RESOURCES_NAMESPACE)
         message(FATAL_ERROR
-                "huxerui_add_resources() requires ROOT and NAMESPACE"
+                "huxerui_add_resources() requires ROOT and NAMESPACE, or PACKAGE"
         )
     endif ()
     if (NOT HUXERUI_RESOURCES_NAMESPACE MATCHES "^[A-Za-z_][A-Za-z0-9_]*$")

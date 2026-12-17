@@ -228,15 +228,21 @@ struct WindowOptions {
   /// The preferred initial logical client size.
   Size initial_size = {520.0F, 360.0F};
 
-  /// The preferred initial client-area origin in logical screen coordinates, with X increasing right and Y down.
-  /// Negative coordinates are allowed; nonfinite values are rejected. Windows also rejects unrepresentable native
-  /// coordinates after display-scale and decoration adjustment.
-  /// std::nullopt lets the platform place the window. Honored on X11 and Windows; other hosts may ignore placement.
+  /// The minimum logical client size for framework-owned desktop windows. std::nullopt leaves it
+  /// unconstrained by HuxerUI; the platform may still enforce a larger system minimum.
+  std::optional<Size> minimum_size{};
+
+  /// The maximum logical client size for framework-owned desktop windows. std::nullopt leaves it unconstrained.
+  /// When both minimum_size and maximum_size are present, minimum_size must not exceed maximum_size.
+  std::optional<Size> maximum_size{};
+
+  /// Optional initial outer-frame top-left position in logical desktop coordinates for desktop windows.
+  /// Mutually exclusive with center_on_open; hosts without position control ignore it.
   std::optional<Point> initial_position{};
 
-  /// The minimum logical client size for framework-owned desktop windows. std::nullopt leaves it
-  /// unconstrained by HuxerUI; the platform may still enforce a larger native minimum.
-  std::optional<Size> minimum_size{};
+  /// Centers the desktop window inside the target display work area before showing it.
+  /// Mutually exclusive with initial_position; hosts without position control ignore it.
+  bool center_on_open = false;
 
   /// The stable root safe-area policy for this UiWindow. Individual pages may still override SystemBarsAppearance.
   WindowContentMode content_mode = WindowContentMode::SafeArea;
@@ -298,8 +304,32 @@ struct WindowCapabilities {
   /// Whether the platform can pass pointer input through a whole window to the surface underneath.
   bool pointer_pass_through = false;
 
+  /// Whether desktop window client size and resize constraints can be modified after creation.
+  bool resize_control = false;
+
+  /// Whether outer-frame window position can be queried, set, and centered in logical desktop coordinates.
+  bool position_control = false;
+
   /// Compares all reported capabilities.
   bool operator==(const WindowCapabilities&) const = default;
+};
+
+/// Describes one logical display reported by the desktop host environment.
+struct DisplayInfo {
+  /// Stable platform-supplied display identifier when available.
+  std::string id;
+  /// Human-readable display name when available.
+  std::string name;
+  /// Complete display rectangle in top-left-origin logical desktop coordinates.
+  Rect bounds;
+  /// Usable display rectangle after excluding system taskbars, docks, and menu bars.
+  Rect work_area;
+  /// Display scale factor (physical pixels per logical DIP); always positive.
+  float scale_factor = 1.0F;
+  /// Whether the host considers this the primary display.
+  bool is_primary = false;
+
+  bool operator==(const DisplayInfo&) const = default;
 };
 
 /// Current platform-submitted window geometry in logical units.
@@ -469,10 +499,6 @@ public:
   /// Reads available native operations; a retired handle reports all false. Call on the application thread.
   [[nodiscard]] WindowNativeCapabilities Capabilities() const;
 
-  /// Requests a finite client origin in logical screen coordinates, preserving negative display origins.
-  [[nodiscard]] WindowRequestResult SetPosition(Point position) const;
-  /// Requests finite positive client dimensions, subject to the configured minimum and native constraints.
-  [[nodiscard]] WindowRequestResult SetClientSize(Size size) const;
   /// Queues native user dragging after the current callback, without a framework movement state machine.
   [[nodiscard]] WindowRequestResult BeginMove() const;
   /// Reads this window's current monitor work area in logical screen coordinates, or nullopt when unavailable.
@@ -488,6 +514,32 @@ public:
   /// @return Whether the window is fullscreen. Unsupported and closed windows report false.
   /// Reading during composition subscribes the current scope to changes.
   bool IsFullscreen() const;
+
+  /// Reads the current window title on the application thread.
+  /// Reading during composition subscribes the current scope to changes.
+  std::string Title() const;
+
+  /// Reads the host-confirmed maximized state on the application thread.
+  /// Unsupported and closed windows report false; reading during composition subscribes to changes.
+  bool IsMaximized() const;
+
+  /// Reads the host-confirmed minimized state on the application thread.
+  /// Unsupported and closed windows report false; reading during composition subscribes to changes.
+  bool IsMinimized() const;
+
+  /// Reads the current logical client-content size on the application thread.
+  /// Reading during composition subscribes the current scope to changes.
+  Size ClientSize() const;
+
+  /// Reads the current outer-frame top-left position in logical desktop coordinates on the application thread.
+  /// Returns std::nullopt when closed or when the host does not support position control (such as Linux GTK 4, mobile,
+  /// or Web). Reading during composition subscribes the current scope to changes.
+  std::optional<Point> Position() const;
+
+  /// Reads the display currently hosting this desktop window on the application thread.
+  /// Returns std::nullopt when closed or when the host does not report displays (such as mobile or Web).
+  /// Reading during composition subscribes the current scope to changes.
+  std::optional<DisplayInfo> CurrentDisplay() const;
 
   /// Reads this window's current native foreground state on the application thread.
   /// @return The latest state; reading during composition subscribes the current scope to changes.
@@ -563,6 +615,43 @@ public:
   /// @return Whether the platform accepted the request. Closed windows and unsupported hosts return false.
   bool SetPointerPassThrough(bool enabled) const;
 
+  /// Updates the window or document title on the application thread.
+  /// @param title Valid UTF-8 title without embedded null characters.
+  /// @return True when accepted; returns false when closed or unsupported.
+  /// @throws std::invalid_argument If `title` contains invalid UTF-8 or embedded null characters.
+  bool SetTitle(std::string title) const;
+
+  /// Requests a new logical client-content size on the application thread.
+  /// @param size Finite positive logical dimensions.
+  /// @return True when accepted; returns false when closed, unsupported, maximized, or fullscreen.
+  /// @throws std::invalid_argument If `size` is not finite and positive.
+  bool SetClientSize(Size size) const;
+
+  /// Updates the minimum logical client-content size constraint on the application thread.
+  /// Pass std::nullopt to clear the framework-applied minimum constraint.
+  /// @return True when accepted; returns false when closed or unsupported.
+  /// @throws std::invalid_argument If a present size is not finite and positive.
+  bool SetMinimumSize(std::optional<Size> size) const;
+
+  /// Updates the maximum logical client-content size constraint on the application thread.
+  /// Pass std::nullopt to clear the framework-applied maximum constraint.
+  /// @return True when accepted; returns false when closed or unsupported (for example on GTK 4).
+  /// @throws std::invalid_argument If a present size is not finite and positive.
+  bool SetMaximumSize(std::optional<Size> size) const;
+
+  /// Changes whether the user can interactively resize this desktop window on the application thread.
+  /// @return True when accepted; returns false when closed or unsupported.
+  bool SetResizable(bool resizable) const;
+
+  /// Moves this window's outer-frame top-left corner to `position` in logical desktop coordinates.
+  /// @return True when accepted; returns false when closed, unsupported, maximized, or fullscreen.
+  /// @throws std::invalid_argument If `position` contains non-finite coordinates.
+  bool SetPosition(Point position) const;
+
+  /// Centers this desktop window within its current display work area on the application thread.
+  /// @return True when accepted; returns false when closed, unsupported, maximized, or fullscreen.
+  bool Center() const;
+
   /// Requests the platform's minimized state after consulting the active minimize handler.
   void Minimize() const;
 
@@ -585,12 +674,6 @@ public:
 
   /// Requests the platform's normal close path after consulting the active close handler.
   void Close() const;
-
-  /// Reads the current client-area origin in logical screen coordinates, using the same origin as initial_position.
-  /// @return The client origin, or std::nullopt when the window has retired or the host does not expose positions
-  /// (for example Wayland, where compositors own placement by protocol).
-  /// Call on the application thread. This is a synchronous snapshot; it does not subscribe composition to moves.
-  [[nodiscard]] std::optional<Point> Position() const;
 
   /// Registers a lifecycle-bound minimize request handler. Return true to consume the request or false to continue the
   /// native minimize operation. Changing a dependency reconnects the handler.

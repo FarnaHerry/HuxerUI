@@ -557,13 +557,18 @@ struct ViewEvents {
 
   /// Reports the complete raw pointer lifecycle targeting the deepest eligible View.
   ///
-  /// Down establishes the raw target, which receives later Move and the final Up unless recognition transfers
-  /// ownership and produces Cancel. Unpressed mouse or pen movement is hit-tested independently. This notification
-  /// does not capture, bubble, return a handled result, or acquire pointer ownership.
+  /// Down establishes the raw target, which receives subsequent moves until Up or Cancel. The target receives
+  /// Cancel when another recognizer wins or an unclaimed touch ends after stopping scroll momentum.
+  /// Unpressed mouse or pen movement is hit-tested independently. This notification does not capture, bubble,
+  /// return a handled result, or acquire pointer ownership.
   struct Pointer : Event<void(const PointerEvent&)> {};
+
   /// Observes a pointer sequence and returns true when this View takes exclusive ownership.
-  /// False keeps the recognition pending. After acceptance, later return values are ignored and the handler continues
-  /// receiving Move, Up, or Cancel until the sequence ends.
+  ///
+  /// This binding alone makes an enabled View eligible for pointer presses. Returning false keeps it pending
+  /// and lets other handlers on the same hit route compete. Pending observers receive Cancel if another
+  /// recognizer wins or the touch ends after stopping scroll momentum. After acceptance, later return values
+  /// are ignored and delivery continues outside the View until Up or Cancel.
   struct PointerIntercept : Event<bool(const PointerEvent&)> {};
 
   /// Offers one platform wheel update or touchpad gesture phase to the deepest enabled bound View
@@ -638,6 +643,28 @@ struct SliderEvents {
   struct Canceled : Event<void()> {};
 };
 
+/// Event keys emitted by RangeSlider.
+struct RangeSliderEvents {
+  /// Begins an adjustment with the currently displayed controlled start and end values.
+  struct Started : Event<void(float, float)> {};
+  /// Requests new constrained RangeSlider start and end values.
+  struct Changed : Event<void(float, float)> {};
+  /// Finishes an adjustment with its final start and end proposal, not an acknowledgement of owner acceptance.
+  /// Each effective key down, including repeats, and each accessibility adjustment commits independently.
+  struct Committed : Event<void(float, float)> {};
+  /// Cancels an active pointer adjustment without rolling back the controlled values.
+  /// Unmounting does not guarantee a terminal event.
+  struct Canceled : Event<void()> {};
+};
+
+/// Event keys emitted by SpinBox.
+struct SpinBoxEvents {
+  /// Requests a new constrained numeric value after stepping or committing edited input.
+  struct Changed : Event<void(double)> {};
+  /// Reports the final constrained proposal after Enter, focus loss, button release, key press, or semantic action.
+  struct Committed : Event<void(double)> {};
+};
+
 /// Event keys emitted by SplitLayout.
 struct SplitEvents {
   /// Requests one synchronous batch of pane configurations in current nonempty declaration order.
@@ -668,6 +695,12 @@ struct SegmentedButtonEvents {
 struct TabsEvents {
   /// Requests selection of the tab at the supplied zero-based index.
   struct Changed : Event<void(std::size_t)> {};
+};
+
+/// Event keys emitted by Breadcrumb.
+struct BreadcrumbEvents {
+  /// Requests navigation to the activated breadcrumb item's zero-based index in the declared item list.
+  struct Selected : Event<void(std::size_t)> {};
 };
 
 /// Event keys emitted by Pager.

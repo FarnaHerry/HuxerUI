@@ -57,6 +57,10 @@ export namespace huxerui {
     using huxerui::BottomSheetHandle;
     using huxerui::BottomSheetOptions;
     using huxerui::BottomSheetStyle;
+    using huxerui::Breadcrumb;
+    using huxerui::BreadcrumbEvents;
+    using huxerui::BreadcrumbItem;
+    using huxerui::BreadcrumbStyle;
     using huxerui::Brush;
     using huxerui::BufferReference;
     using huxerui::Button;
@@ -101,6 +105,7 @@ export namespace huxerui {
     using huxerui::DialogOptions;
     using huxerui::DialogStyle;
     using huxerui::DirectoryCopySummary;
+    using huxerui::DisplayInfo;
     using huxerui::Divider;
     using huxerui::DividerStyle;
     using huxerui::DockEvents;
@@ -148,6 +153,7 @@ export namespace huxerui {
     using huxerui::EnvironmentValue;
     using huxerui::Event;
     using huxerui::EventEmitter;
+    using huxerui::ExternalOpenCapabilities;
     using huxerui::ExternalTexture;
     using huxerui::FadeTransition;
     using huxerui::File;
@@ -347,7 +353,9 @@ export namespace huxerui {
     using huxerui::PopupFactory;
     using huxerui::PopupHandle;
     using huxerui::PopupOptions;
+    using huxerui::PopupStyle;
     using huxerui::PresentationMotion;
+    using huxerui::PreventFocusChange;
     using huxerui::ProcessMetrics;
     using huxerui::ProgressBar;
     using huxerui::ProgressBarIndeterminateMotion;
@@ -364,6 +372,8 @@ export namespace huxerui {
     using huxerui::RadioButton;
     using huxerui::RadioButtonStyle;
     using huxerui::RandomAccessStream;
+    using huxerui::RangeSlider;
+    using huxerui::RangeSliderEvents;
     using huxerui::RawAsset;
     using huxerui::RawResource;
     using huxerui::Rect;
@@ -451,6 +461,10 @@ export namespace huxerui {
     using huxerui::Spacer;
     using huxerui::Spacing;
     using huxerui::SpacingScheme;
+    using huxerui::SpinBox;
+    using huxerui::SpinBoxButtonPlacement;
+    using huxerui::SpinBoxEvents;
+    using huxerui::SpinBoxStyle;
     using huxerui::SplitChange;
     using huxerui::SplitEvents;
     using huxerui::SplitLayout;

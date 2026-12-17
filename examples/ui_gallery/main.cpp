@@ -416,6 +416,10 @@ View SelectionDemo() {
   auto tab = UseState<std::size_t>(0);
   auto density = UseState<std::size_t>(1);
   auto value = UseState(0.35F);
+  auto range_start = UseState(20.0F);
+  auto range_end = UseState(80.0F);
+  auto font_size = UseState(16.0);
+  auto scale_percent = UseState(100.0);
   const std::vector<std::string> density_options{"Compact", "Comfortable", "Spacious"};
 
   return Column {
@@ -475,11 +479,47 @@ View SelectionDemo() {
     ),
     GallerySection(
         "Continuous value",
-        "Slider reports a controlled value with optional range and step constraints.",
-        Row {
-          Slider(value).Step(0.05F).OnChanged([value](float next) { value = next; }),
-          Text::Format("{}%", static_cast<int>(value * 100.0F)),
-        }.With(Spacing(theme.spacing.medium), CrossAlign(CrossAxisAlignment::Center))
+        "Slider and RangeSlider report controlled continuous or interval values with optional range, step, and separation constraints.",
+        Column {
+          Row {
+            Slider(value).Step(0.05F).OnChanged([value](float next) { value = next; }),
+            Text::Format("{}%", static_cast<int>(value * 100.0F)),
+          }.With(Spacing(theme.spacing.medium), CrossAlign(CrossAxisAlignment::Center)),
+          Row {
+            RangeSlider(range_start, range_end)
+                .Range(0.0F, 100.0F)
+                .Step(5.0F)
+                .MinSeparation(10.0F)
+                .OnChanged([range_start, range_end](float start, float end) {
+                  range_start = start;
+                  range_end = end;
+                }),
+            Text::Format("{} - {}", static_cast<int>(float{range_start}), static_cast<int>(float{range_end})),
+          }.With(Spacing(theme.spacing.medium), CrossAlign(CrossAxisAlignment::Center)),
+        }.With(Spacing(theme.spacing.small))
+    ),
+    GallerySection(
+        "Numeric stepper",
+        "SpinBox combines direct editing, step buttons, keyboard stepping, and optional affixes.",
+        Flow {
+          SpinBox(font_size)
+              .Label("Font size")
+              .Range(8.0, 72.0)
+              .Step(1.0)
+              .Decimals(0)
+              .Suffix("px")
+              .OnChanged([font_size](double next) { font_size = next; })
+              .With(Frame{.width = 160.0F}),
+          SpinBox(scale_percent)
+              .Label("Zoom")
+              .Range(25.0, 400.0)
+              .Step(5.0)
+              .Decimals(0)
+              .Suffix("%")
+              .ButtonPlacement(SpinBoxButtonPlacement::Split)
+              .OnChanged([scale_percent](double next) { scale_percent = next; })
+              .With(Frame{.width = 180.0F}),
+        }.With(Spacing(theme.spacing.medium))
     ),
   }.With(Spacing(theme.spacing.medium), CrossAlign(CrossAxisAlignment::Stretch));
 }
@@ -804,7 +844,41 @@ View GalleryStackRoot() {
 View NavigationDemo() {
   const ThemeSpec& theme = UseTheme();
   auto destination = UseState<std::size_t>(0);
+  auto trail_depth = UseState<std::size_t>(5);
+  const std::vector<BreadcrumbItem> full_trail{
+      BreadcrumbItem(ui_gallery::images::actions, "Workspace"),
+      BreadcrumbItem("Projects"),
+      BreadcrumbItem(ui_gallery::images::content, "HuxerUI"),
+      BreadcrumbItem("Components"),
+      BreadcrumbItem("Breadcrumb"),
+  };
+  const std::size_t depth = std::clamp<std::size_t>(trail_depth, 1, full_trail.size());
+  std::vector<BreadcrumbItem> active_trail(full_trail.begin(), full_trail.begin() + static_cast<std::ptrdiff_t>(depth));
+
   return Column {
+    GallerySection(
+        "Breadcrumb",
+        "Breadcrumb shows hierarchical location trails, auto-collapses intermediate segments into an overflow menu "
+        "when width or MaxVisibleItems is exceeded, and keeps the trailing current segment non-interactive.",
+        Column {
+          Breadcrumb(active_trail)
+              .Label("Workspace path")
+              .OnSelected([trail_depth](std::size_t index) { trail_depth = index + 1; }),
+          Breadcrumb(full_trail)
+              .MaxVisibleItems(3)
+              .Separator("/")
+              .Label("Collapsed path")
+              .OnSelected([trail_depth](std::size_t index) { trail_depth = index + 1; }),
+          Row {
+            Text::Format("Current depth: {} of {}", depth, full_trail.size())
+                .With(Foreground(theme.colors.on_surface_variant)),
+            Spacer(),
+            Button("Reset path")
+                .OnClick([trail_depth, full_size = full_trail.size()] { trail_depth = full_size; })
+                .With(Enabled(depth < full_trail.size())),
+          }.With(CrossAlign(CrossAxisAlignment::Center)),
+        }.With(Spacing(theme.spacing.small), CrossAlign(CrossAxisAlignment::Stretch))
+    ),
     GallerySection(
         "Destination selection",
         "NavigationBar shares NavigationItem data and controlled selection with the expanded pane on the left.",

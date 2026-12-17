@@ -355,6 +355,7 @@ void Runtime::InitializeApplication(const Application& application,
     state_->application_service = std::make_shared<ApplicationService>(
         *this, std::move(startup_activation), initial_lifecycle,
         std::make_shared<PermissionController>(platform.CreatePermissionTransport(), dispatch),
+        std::make_shared<ExternalOpenController>(platform.CreateExternalOpenTransport(), dispatch),
         LocalNotificationService::Create(platform.CreateLocalNotificationTransport(), dispatch, state_->resources),
         SystemTrayService::Create(platform.CreateSystemTrayTransport(), state_->resources),
         GlobalShortcutService::Create(platform.CreateGlobalShortcutTransport(), dispatch, state_->resources),
@@ -596,6 +597,17 @@ bool Runtime::SupportsMultipleWindows() const noexcept {
 
 WindowCapabilities Runtime::QueryWindowSupport() const noexcept {
   return {};
+}
+
+std::vector<DisplayInfo> Runtime::QueryDisplays() const {
+  return {};
+}
+
+void Runtime::UpdateDisplays(std::vector<DisplayInfo> displays) {
+  if (!state_) return;
+  state_->RequireThread();
+  if (state_->phase == ApplicationRuntimeState::Phase::Stopped || !state_->application_service) return;
+  state_->application_service->UpdateDisplays(std::move(displays));
 }
 
 std::unique_ptr<UiWindow> Runtime::CreateUiWindow(ViewFactory, const WindowOptions&) {
@@ -1156,6 +1168,8 @@ std::function<void()> Runtime::ScheduleTimerAt(std::chrono::steady_clock::time_p
 }
 
 std::optional<AppDirectories> Runtime::CreateAppDirectories() { return {}; }
+
+std::shared_ptr<detail::ExternalOpenTransport> Runtime::CreateExternalOpenTransport() { return {}; }
 
 std::shared_ptr<detail::FileAccessStore> Runtime::CreateFileAccessStore(const AppDirectories&) { return {}; }
 

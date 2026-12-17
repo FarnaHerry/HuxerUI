@@ -196,7 +196,8 @@ struct ScrollMotionFrameResult {
 
 class ScrollMotion {
 public:
-  void Stop(MountedNode& node, Axis axis, ScrollPhase phase = ScrollPhase::Cancel);
+  // Only interrupted momentum consumes a touch tap. Stopping overscroll settlement does not.
+  bool Stop(MountedNode& node, Axis axis, ScrollPhase phase = ScrollPhase::Cancel);
 
   bool StartMomentum(MountedNode& node, Axis axis, float velocity);
 
@@ -380,7 +381,6 @@ struct MountedNode final : public huxerui::ViewNode {
   std::shared_ptr<const Indication> foreground_indication;
   std::optional<Color> resolved_foreground;
   bool declared_focusable = false;
-  bool preserve_pointer_focus = false;
   std::shared_ptr<ViewHandleBinding> view_handle;
   bool initial_focus_consumed = false;
   bool trap_focus = false;
@@ -701,6 +701,8 @@ void UpdateInteraction(MountedNode& node, InteractionState state, std::optional<
 
 bool BuildPointerRoute(MountedNode& node, Point position, std::vector<MountedNode*>& route);
 
+bool BuildPointerPressRoute(MountedNode& node, Point position, std::vector<MountedNode*>& route);
+
 bool BuildContextMenuRoute(MountedNode& node, Point position, std::vector<MountedNode*>& route);
 
 bool BuildPointerCursorRoute(MountedNode& node, Point position, std::vector<MountedNode*>& route);
@@ -727,7 +729,7 @@ bool CanOverscrollNode(const MountedNode& node, Axis axis, float delta);
 
 float ScrollNodeBy(MountedNode& node, Axis axis, float delta, ScrollSource source);
 
-bool ScrollNodeRectIntoView(MountedNode& node, Rect& rect);
+bool ScrollNodeRectIntoView(MountedNode& node, Rect& rect, std::optional<float> window_bottom_limit = std::nullopt);
 
 float AlignedScrollOffset(float start, float extent, float viewport_extent, ScrollAlignment alignment);
 
@@ -739,9 +741,9 @@ void ValidateScrollPhysics(const ScrollPhysics& physics);
 void NotifyScrollNodeActivity(MountedNode& node, Axis axis, ScrollSource source, ScrollPhase phase, float delta,
                               float release_velocity = 0.0F);
 
-void StopScrollNodeMotion(MountedNode& node, Axis axis, ScrollPhase phase = ScrollPhase::Cancel);
+bool StopScrollNodeMotion(MountedNode& node, Axis axis, ScrollPhase phase = ScrollPhase::Cancel);
 
-void StopScrollNodeMotion(MountedNode& node, ScrollPhase phase = ScrollPhase::Cancel);
+bool StopScrollNodeMotion(MountedNode& node, ScrollPhase phase = ScrollPhase::Cancel);
 
 float ApplyScrollTransaction(const std::vector<MountedNode*>& route, Axis axis, float delta, ScrollSource source,
                              std::vector<std::uint64_t>* direct_activity_nodes = nullptr,

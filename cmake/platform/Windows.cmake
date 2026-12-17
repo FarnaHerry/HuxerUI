@@ -7,7 +7,7 @@ if (HUXERUI_WINDOWS_7_COMPAT)
             # resolves dcomp.dll dynamically so the types must stay visible for the Windows 7 compatibility build.
             NTDDI_VERSION=0x06020000
     )
-    if (MSVC AND MSVC_VERSION GREATER_EQUAL 1940)
+    if (MSVC AND MSVC_VERSION GREATER_EQUAL 1940 AND NOT HUXERUI_WINDOWS_7_THUNKS_OBJECT)
         message(WARNING
                 "HUXERUI_WINDOWS_7_COMPAT=ON with MSVC ${MSVC_VERSION} (v14.40+): "
                 "MSVC v14.40+ CRT/STL statically imports Windows 8+ APIs (CreateFile2, WaitOnAddress, "
@@ -39,6 +39,7 @@ set(HUXERUI_PLATFORM_SOURCE_FILES
         "${HUXERUI_PROJECT_DIR}/platform/windows/win32_system_tray.cpp"
         "${HUXERUI_PROJECT_DIR}/platform/windows/win32_text_input.cpp"
         "${HUXERUI_PROJECT_DIR}/platform/windows/win32_ui_dispatcher.cpp"
+        "${HUXERUI_PROJECT_DIR}/platform/windows/win32_vsync_pacer.cpp"
 )
 set(HUXERUI_PLATFORM_COMPILE_DEFINITIONS
         UNICODE

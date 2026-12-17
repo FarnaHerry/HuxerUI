@@ -117,9 +117,10 @@ public:
 
   /// Reports how an extension participates in the current pointer sequence.
   enum class PointerResult {
-    /// Rejects the sequence and performs no further observation.
+    /// On Down, rejects this pointer. No further events, including Up or Cancel, follow for this sequence.
     Ignored,
-    /// Keeps observing while another target may continue to own the sequence.
+    /// On Down, keeps this pointer pending without claiming it. If another recognizer takes ownership,
+    /// the extension receives Cancel for this pointer. Release any per-pointer state on either Up or Cancel.
     Observe,
     /// Accepts and consumes the sequence.
     Handled,
@@ -608,6 +609,26 @@ struct Focusable {
   bool value = true;
 
   bool operator==(const Focusable&) const = default;
+};
+
+/// Prevents pointer input on this View or its descendants from automatically moving or clearing keyboard focus.
+///
+/// The deepest explicit declaration on the hit route wins. Clicks, keyboard traversal, and explicit
+/// ViewHandle::RequestFocus() calls still work. The modifier does not create a pointer target.
+/// @code
+/// Row {
+///   Button("Undo").OnClick(undo),
+///   TextField(query).With(PreventFocusChange(false)),
+/// }.With(PreventFocusChange{});
+/// @endcode
+struct PreventFocusChange {
+  /// Returns the modifier descriptor used by View::With().
+  static const detail::ModifierDescriptor& Descriptor();
+
+  /// Set to false to restore normal pointer focus handling inside a protected subtree.
+  bool value = true;
+
+  bool operator==(const PreventFocusChange&) const = default;
 };
 
 /// A copyable, non-owning target in the window where UseViewHandle() created it.

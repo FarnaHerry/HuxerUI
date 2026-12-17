@@ -16,7 +16,7 @@ HuxerUI 是一个基于 C++20 的声明式跨平台 UI 框架。*Huxer* 这个�
 
 ## 快速开始
 
-本快速开始指南对应 HuxerUI **0.7.1**，安装脚本默认获取最新发布的 SDK。
+本快速开始指南对应 HuxerUI **0.8.0**，安装脚本默认获取最新发布的 SDK。
 
 ### 安装 SDK
 
@@ -148,6 +148,7 @@ Visual Studio Code、CLion 与 Android Studio 的官方插件维护在 [IDE-Plug
 | [Lib-QRCode](https://github.com/HuxerUI/Lib-QRCode) | 生成与解码二维码和条形码，提供声明式组件与 SVG 导出 |
 | [Lib-ScreenCapture](https://github.com/HuxerUI/Lib-ScreenCapture) | 捕获屏幕与窗口画面，支持截图与录屏 |
 | [Lib-Speech](https://github.com/HuxerUI/Lib-Speech) | 提供跨平台原生语音识别（STT）与语音合成（TTS）能力 |
+| [Lib-VideoFeed](https://github.com/HuxerUI/Lib-VideoFeed) | 播放竖屏滑动短视频流，支持播放器池复用、预加载、无缝切换与自定义浮层 |
 
 ### AI、插件与运行时
 

@@ -928,6 +928,71 @@ private:
   friend struct detail::DockConfiguration;
 };
 
+/// Describes one segment in Breadcrumb.
+class BreadcrumbItem final {
+public:
+  explicit BreadcrumbItem(StringVariant label);
+  BreadcrumbItem(ImageVariant icon, StringVariant label);
+
+  /// Creates an icon-only segment while retaining a required accessible label.
+  static BreadcrumbItem IconOnly(ImageVariant icon, StringVariant semantic_label);
+
+  /// Controls whether this segment can be activated when it is not the trailing current item.
+  BreadcrumbItem Enabled(bool enabled) &&;
+
+private:
+  std::optional<ImageVariant> icon_;
+  StringVariant label_;
+  bool show_label_ = true;
+  bool enabled_ = true;
+
+  friend class Breadcrumb;
+};
+
+/// Presents a hierarchical navigation trail with optional icons, custom separators, and automatic overflow collapsing.
+///
+/// The trailing item represents the current location and is non-interactive. Preceding enabled items emit `OnSelected`
+/// with their zero-based index. When items exceed the available width or `MaxVisibleItems`, intermediate segments
+/// collapse into an overflow button whose anchored Menu activates collapsed items with their original indices. Empty
+/// item lists render cleanly with zero size.
+/// @code
+/// return Breadcrumb({"Home", "Projects", "HuxerUI", "main.cpp"})
+///     .MaxVisibleItems(4)
+///     .OnSelected([](std::size_t index) { NavigateTo(index); });
+/// @endcode
+class Breadcrumb final : public detail::TypedView<Breadcrumb> {
+public:
+  explicit Breadcrumb(std::initializer_list<StringVariant> labels) : Breadcrumb(std::vector<StringVariant>(labels)) {}
+  explicit Breadcrumb(std::vector<StringVariant> labels);
+  explicit Breadcrumb(std::vector<BreadcrumbItem> items);
+
+  /// Caps the number of visible breadcrumb items (excluding the overflow button when collapsed) to at least two.
+  Breadcrumb MaxVisibleItems(std::size_t maximum) &&;
+
+  /// Replaces the default chevron separator with text (for example, `"/"`).
+  Breadcrumb Separator(StringVariant text) &&;
+
+  /// Replaces the default chevron separator with an image or vector icon.
+  Breadcrumb SeparatorIcon(ImageVariant icon) &&;
+
+  /// Sets the accessible label exposed by the Breadcrumb navigation group.
+  Breadcrumb Label(StringVariant label) &&;
+
+  /// Handles activation of an ancestor breadcrumb item (either directly or from the overflow menu).
+  template <class Function> Breadcrumb OnSelected(Function&& function) && {
+    return std::move(*this).On<BreadcrumbEvents::Selected>(std::forward<Function>(function));
+  }
+
+private:
+  void UpdateModifier();
+
+  std::vector<BreadcrumbItem> items_;
+  std::optional<std::size_t> max_visible_items_;
+  std::optional<StringVariant> separator_text_;
+  std::optional<ImageVariant> separator_icon_;
+  std::optional<StringVariant> label_;
+};
+
 /// Presents a controlled, non-editable finite-choice field and anchored popup.
 ///
 /// The item factory creates both the selected presentation and popup choices. Apply a stable Key to each result when
@@ -1513,6 +1578,186 @@ private:
   float minimum_ = 0.0F;
   float maximum_ = 1.0F;
   std::optional<float> step_;
+};
+
+/// Presents a controlled continuous interval with two non-crossing thumbs and optional range, step, and separation
+/// constraints.
+///
+/// Reuses `SliderStyle` from the active theme. Finite ordered inputs (`start <= end`) outside `[minimum, maximum]` are
+/// clamped for display and interaction; non-finite values, `start > end`, non-increasing bounds, non-positive steps, or
+/// invalid separation throw `std::invalid_argument`.
+/// @code
+/// return RangeSlider(min_price, max_price)
+///     .Range(0.0F, 100.0F)
+///     .Step(5.0F)
+///     .MinSeparation(10.0F)
+///     .OnChanged([min_price, max_price](float start, float end) mutable {
+///       min_price = start;
+///       max_price = end;
+///     });
+/// @endcode
+class RangeSlider final : public detail::TypedView<RangeSlider> {
+public:
+  RangeSlider(float start, float end);
+  RangeSlider(const State<float>& start, const State<float>& end) : RangeSlider(start.Get(), end.Get()) {}
+  RangeSlider(const State<float>& start, float end) : RangeSlider(start.Get(), end) {}
+  RangeSlider(float start, const State<float>& end) : RangeSlider(start, end.Get()) {}
+
+  /// Sets the finite increasing value range.
+  RangeSlider Range(float minimum, float maximum) &&;
+
+  /// Quantizes interaction proposals to a positive finite step from the range minimum.
+  RangeSlider Step(float step) &&;
+
+  /// Sets the non-negative finite minimum distance kept between start and end thumbs.
+  RangeSlider MinSeparation(float separation) &&;
+
+  /// Overrides the accessible label exposed by the start thumb.
+  RangeSlider StartLabel(StringVariant label) &&;
+
+  /// Overrides the accessible label exposed by the end thumb.
+  RangeSlider EndLabel(StringVariant label) &&;
+
+  /// Handles a requested controlled start and end value change.
+  template <class Function> RangeSlider OnChanged(Function&& function) && {
+    return std::move(*this).On<RangeSliderEvents::Changed>(std::forward<Function>(function));
+  }
+
+  /// Observes the displayed controlled start and end values at the start of an adjustment.
+  template <class Function> RangeSlider OnStarted(Function&& function) && {
+    return std::move(*this).On<RangeSliderEvents::Started>(std::forward<Function>(function));
+  }
+
+  /// Handles the final proposal; key repeats commit independently and pointer clicks may commit unchanged values.
+  template <class Function> RangeSlider OnCommitted(Function&& function) && {
+    return std::move(*this).On<RangeSliderEvents::Committed>(std::forward<Function>(function));
+  }
+
+  /// Observes pointer adjustment cancellation without automatic rollback or a guaranteed event on unmount.
+  template <class Function> RangeSlider OnCanceled(Function&& function) && {
+    return std::move(*this).On<RangeSliderEvents::Canceled>(std::forward<Function>(function));
+  }
+
+private:
+  void UpdateModifier();
+
+  float start_ = 0.0F;
+  float end_ = 1.0F;
+  float minimum_ = 0.0F;
+  float maximum_ = 1.0F;
+  std::optional<float> step_;
+  float min_separation_ = 0.0F;
+  std::optional<StringVariant> start_label_;
+  std::optional<StringVariant> end_label_;
+};
+
+/// Selects how SpinBox arranges its increment and decrement buttons.
+enum class SpinBoxButtonPlacement {
+  /// Stacks increment above decrement on the trailing side of the field.
+  Compact,
+  /// Places decrement on the leading side and increment on the trailing side.
+  Split,
+  /// Hides step buttons while keeping keyboard, semantic, and optional wheel stepping active.
+  Hidden,
+};
+
+/// Presents a controlled numeric input with step buttons, keyboard stepping, and optional affixes.
+///
+/// The application owns the authoritative double value. Finite out-of-range values are clamped to `[minimum, maximum]`
+/// for display and stepping, while non-finite inputs, inverted bounds, non-positive steps, and `decimals > 15` throw
+/// `std::invalid_argument`. Direct text edits remain in a mounted draft until confirmed with Enter, focus loss, or
+/// stepping; Escape reverts an uncommitted draft.
+/// @code
+/// return SpinBox(font_size)
+///     .Label("Font size")
+///     .Range(8.0, 72.0)
+///     .Step(1.0)
+///     .Decimals(0)
+///     .Suffix("px")
+///     .OnChanged([font_size](double value) mutable { font_size = value; });
+/// @endcode
+class SpinBox final : public detail::TypedView<SpinBox> {
+public:
+  explicit SpinBox(double value);
+  explicit SpinBox(const State<double>& value) : SpinBox(value.Get()) {}
+
+  /// Sets the field label and accessible name.
+  SpinBox Label(StringVariant value) &&;
+
+  /// Sets text shown when the draft is cleared during editing.
+  SpinBox Placeholder(StringVariant value) &&;
+
+  /// Sets the inclusive finite value range.
+  SpinBox Range(double minimum, double maximum) &&;
+
+  /// Sets the inclusive finite lower bound.
+  SpinBox Minimum(double minimum) &&;
+
+  /// Sets the inclusive finite upper bound.
+  SpinBox Maximum(double maximum) &&;
+
+  /// Sets the positive finite increment applied by step buttons, arrow keys, and wheel stepping.
+  SpinBox Step(double step) &&;
+
+  /// Sets the positive finite increment applied by PageUp and PageDown; defaults to ten times Step.
+  SpinBox PageStep(double step) &&;
+
+  /// Fixes the displayed fractional digit count (0 through 15) and rounds committed/stepped values to that precision.
+  SpinBox Decimals(unsigned int digits) &&;
+
+  /// Sets non-editable text displayed before the numeric value inside the field.
+  SpinBox Prefix(StringVariant value) &&;
+
+  /// Sets non-editable text displayed after the numeric value inside the field.
+  SpinBox Suffix(StringVariant value) &&;
+
+  /// Selects a TextField visual variant for the outer field surface.
+  SpinBox Variant(TextFieldVariant value) &&;
+
+  /// Sets horizontal alignment of the numeric text inside the input viewport.
+  SpinBox Align(TextAlign value) &&;
+
+  /// Overrides the themed step-button placement.
+  SpinBox ButtonPlacement(SpinBoxButtonPlacement placement) &&;
+
+  /// Wraps between minimum and maximum when stepping past a finite range boundary.
+  SpinBox Wrap(bool wrap = true) &&;
+
+  /// Enables stepping with the mouse wheel while the field holds keyboard focus.
+  SpinBox WheelStep(bool enabled = true) &&;
+
+  /// Presents application-owned validation state without filtering edits.
+  SpinBox Validation(ValidationResult value) &&;
+
+  /// Handles a requested controlled numeric value change.
+  template <class Function> SpinBox OnChanged(Function&& function) && {
+    return std::move(*this).On<SpinBoxEvents::Changed>(std::forward<Function>(function));
+  }
+
+  /// Handles the final constrained numeric proposal after committing an edit or finishing a step interaction.
+  template <class Function> SpinBox OnCommitted(Function&& function) && {
+    return std::move(*this).On<SpinBoxEvents::Committed>(std::forward<Function>(function));
+  }
+
+private:
+  void UpdateModifier();
+
+  double value_ = 0.0;
+  std::optional<double> minimum_;
+  std::optional<double> maximum_;
+  double step_ = 1.0;
+  std::optional<double> page_step_;
+  std::optional<unsigned int> decimals_;
+  StringVariant label_;
+  StringVariant placeholder_;
+  StringVariant prefix_;
+  StringVariant suffix_;
+  std::optional<TextFieldVariant> variant_;
+  TextAlign text_align_ = TextAlign::Leading;
+  std::optional<SpinBoxButtonPlacement> button_placement_;
+  bool wrap_ = false;
+  bool wheel_step_ = false;
+  ValidationResult validation_;
 };
 
 namespace detail {

@@ -301,7 +301,7 @@ TEST_CASE("Win32FloatingPetPreservesDesktopAlphaFocusAndCrossProcessInput", "[.]
   Click(body);
   Await([&] { return runner.state->clicks.load() == 1; });
   REQUIRE(GetForegroundWindow() == probe.data->window);
-  WindowRequestResult result{};
+  bool positioned = false;
   bool passthrough_ok = false;
   runner.Invoke([&] { passthrough_ok = runner.state->window->SetPointerPassThrough(true); });
   REQUIRE(passthrough_ok);
@@ -361,7 +361,7 @@ TEST_CASE("Win32FloatingPetPreservesDesktopAlphaFocusAndCrossProcessInput", "[.]
   REQUIRE(moved_origin->y > 105.0F);
 
   runner.Invoke([&] {
-    result = runner.state->window->SetPosition({180.0F, 160.0F});
+    positioned = runner.state->window->SetPosition({180.0F, 160.0F});
     const auto origin = runner.state->window->Position();
     if (!origin || std::abs(origin->x - 180.0F) > 1.0F || std::abs(origin->y - 160.0F) > 1.0F) {
       throw std::runtime_error("HuxerUI floating-window position did not round trip");
@@ -369,7 +369,7 @@ TEST_CASE("Win32FloatingPetPreservesDesktopAlphaFocusAndCrossProcessInput", "[.]
     static_cast<void>(runner.state->window->SetClientSize({220.0F, 180.0F}));
     static_cast<void>(runner.state->window->SetAlwaysOnTop(false));
   });
-  REQUIRE(result == WindowRequestResult::Submitted);
+  REQUIRE(positioned);
   REQUIRE((GetWindowLongPtrW(native, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0);
   const DWORD gdi_baseline = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
   runner.Invoke([&] { runner.state->window->Close(); });

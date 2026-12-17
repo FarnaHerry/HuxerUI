@@ -97,6 +97,7 @@ enum class WindowCommand;
 
 namespace detail {
 
+class ExternalOpenTransport;
 class ExternalTextureFrameRequester;
 class ApplicationTimerQueue;
 class FilePickerTransport;
@@ -186,6 +187,7 @@ enum class ApplicationLifecycleState {
 
 namespace detail {
 class ApplicationService;
+class ExternalOpenController;
 class FileAccessStore;
 class FileDropReceiver;
 class GlobalShortcutService;
@@ -398,6 +400,10 @@ struct AppOptions {
   /// Whether closing the last framework-owned desktop window requests application shutdown.
   /// Hidden windows still count. External UI attachments and an initially windowless Runtime do not trigger this.
   bool quit_on_last_window_closed = true;
+  /// Enforces one running desktop process per user session and executable identity.
+  /// Subsequent launches forward their normalized activation (including LaunchActivation) to the existing instance's
+  /// ApplicationContext::OnActivation() and exit with code 0. Ignored on Android, iOS, and Web.
+  bool single_instance = false;
   /// Application installers, called once per Runtime in declaration order before windows or queued work.
   /// The list may be empty; an empty callback throws std::invalid_argument during application initialization.
   std::vector<ApplicationHook> application_hooks{};
@@ -632,6 +638,12 @@ protected:
   /// Hosts without top-level window creation use the empty capabilities returned by the default implementation.
   virtual WindowCapabilities QueryWindowSupport() const noexcept;
 
+  /// Queries the currently connected displays on the application thread during initialization.
+  virtual std::vector<DisplayInfo> QueryDisplays() const;
+
+  /// Publishes updated display geometry on the application thread (for example on monitor hot-plug or DPI changes).
+  void UpdateDisplays(std::vector<DisplayInfo> displays);
+
   /// Creates an initialized, hidden window belonging to this Runtime without starting another event loop.
   /// Shared admission and configuration checks precede this call. Failure must release partial native facilities.
   virtual std::unique_ptr<UiWindow> CreateUiWindow(ViewFactory content, const WindowOptions& options);
@@ -639,6 +651,10 @@ protected:
   /// Captures platform-selected application storage directories during initialization.
   /// @return Directory values without performing application I/O, or std::nullopt if unsupported.
   virtual std::optional<AppDirectories> CreateAppDirectories();
+
+  /// Creates the platform external-opening capability during initialization.
+  /// @return An application-owned transport, or null if the platform cannot open external URIs or files.
+  virtual std::shared_ptr<detail::ExternalOpenTransport> CreateExternalOpenTransport();
 
   /// Creates optional application-owned storage for restorable file references.
   virtual std::shared_ptr<detail::FileAccessStore> CreateFileAccessStore(const AppDirectories& directories);
@@ -779,6 +795,10 @@ public:
   /// A disconnected application or a host without top-level window creation returns all flags false.
   WindowCapabilities WindowSupport() const;
 
+  /// Reads the currently known displays on the application thread.
+  /// Reading during composition subscribes the current scope to display hot-plug and scale changes.
+  std::vector<DisplayInfo> Displays() const;
+
   /// Creates and presents an independently composed window sharing this application's services and State.
   /// The retained factory executes later in the new window's root scope, with a fresh root Environment.
   /// Requires the original application thread, outside composition and application/window installation.
@@ -914,6 +934,45 @@ public:
   /// becomes active.
   Task<bool> OpenPermissionSettingsAsync(
       Permission permission, PermissionSettingsTarget target = PermissionSettingsTarget::Application) const;
+
+  /// Reports external-opening capabilities available on the currently connected host.
+  /// A disconnected application or unsupported host returns all flags false.
+  ExternalOpenCapabilities ExternalOpenSupport() const;
+
+  /// Asks the operating system or browser to open an external URI with its default handler.
+  /// @param uri Validated external URI (for example `https://...`, `mailto:...`, or a custom app scheme).
+  /// @return A lazy Task resolving true when the host accepted the launch request, or false if refused, blocked, or
+  /// unsupported. Non-external or unsafe schemes (`file`, `content`, `javascript`, `data`, `vbscript`, `blob`, `about`)
+  /// are rejected by returning false; use `OpenFileAsync()` for local files.
+  /// @code{.cpp}
+  /// auto application = UseApplication();
+  /// auto tasks = UseTaskScope();
+  /// return Text(paragraph).On<TextEvents::LinkActivated>([application, tasks](const TextLinkActivation& link) {
+  ///   tasks.Launch([application, uri = link.target]() -> Task<void> {
+  ///     co_await application.OpenUriAsync(uri);
+  ///   });
+  /// });
+  /// @endcode
+  Task<bool> OpenUriAsync(Uri uri) const;
+
+  /// Asks the operating system to open an existing local file or directory with its default handler.
+  /// @param file Existing local file or directory path; applications must not pass untrusted executables.
+  /// @return A lazy Task resolving true when the host accepted the open/preview request, or false otherwise.
+  Task<bool> OpenFileAsync(File file) const;
+
+  /// Asks the operating system to open a granted `FileReference` with its default handler.
+  /// Retains the reference's access capability until the open request finishes.
+  /// @throws std::logic_error If `file` was moved from or called from the wrong thread.
+  Task<bool> OpenFileAsync(FileReference file) const;
+
+  /// Opens the system file manager showing and highlighting an existing local file or directory.
+  /// @return A lazy Task resolving true when accepted, or false if missing, failed, or unsupported on the host.
+  Task<bool> RevealInFileManagerAsync(File file) const;
+
+  /// Opens the system file manager showing and highlighting a local-path-backed `FileReference`.
+  /// References without a local path (such as Android document URIs or Web handles) resolve to false.
+  /// @throws std::logic_error If `file` was moved from or called from the wrong thread.
+  Task<bool> RevealInFileManagerAsync(FileReference file) const;
 
   /// Requests orderly whole-application termination through Runtime.
   void Quit() const;
@@ -1067,21 +1126,10 @@ public:
   virtual WindowNativeCapabilities NativeWindowCapabilities() const { return {}; }
 
   /// Native requests run on the application thread; Submitted does not promise window-manager application.
-  virtual WindowRequestResult RequestWindowPosition(Point) { return WindowRequestResult::Unavailable; }
-
-  virtual WindowRequestResult RequestWindowSize(Size) { return WindowRequestResult::Unavailable; }
-
   virtual WindowRequestResult RequestWindowMove() { return WindowRequestResult::Unavailable; }
 
   /// Current monitor work area in logical screen coordinates, when the host exposes it.
   virtual std::optional<Rect> WindowWorkArea() const { return std::nullopt; }
-
-  /// Reads the current client-area origin in logical screen coordinates, with X increasing right and Y down.
-  /// @return The client origin, or std::nullopt when the platform does not expose window positions.
-  /// Called on the application thread; adapters with compositor-owned placement (Wayland) report std::nullopt.
-  virtual std::optional<Point> WindowScreenOrigin() const {
-    return std::nullopt;
-  }
 
   /// Applies this window's native ownership. The Runtime resolves blocked input state from the relationship
   /// registry and pushes it through SetWindowModalState; ownership here covers ordering, minimization follow, and
@@ -1102,6 +1150,28 @@ public:
   /// Changes the native hit testing policy for the entire window on the application thread.
   /// Enabling releases this window's pointer capture. The default implementation returns false.
   virtual bool SetWindowPointerPassThrough(bool) { return false; }
+
+  /// Applies a platform window title on the application thread.
+  /// @return Whether the host accepted the requested title. The default implementation returns false.
+  virtual bool SetWindowTitle(std::string_view) { return false; }
+
+  /// Applies a new logical client-content size on the application thread.
+  virtual bool SetWindowClientSize(Size) { return false; }
+
+  /// Applies or clears the minimum logical client-content size constraint on the application thread.
+  virtual bool SetWindowMinimumSize(std::optional<Size>) { return false; }
+
+  /// Applies or clears the maximum logical client-content size constraint on the application thread.
+  virtual bool SetWindowMaximumSize(std::optional<Size>) { return false; }
+
+  /// Changes whether the user can interactively resize this window on the application thread.
+  virtual bool SetWindowResizable(bool) { return false; }
+
+  /// Moves this window's outer-frame top-left corner in logical desktop coordinates on the application thread.
+  virtual bool SetWindowPosition(Point) { return false; }
+
+  /// Centers this window inside its current display work area on the application thread.
+  virtual bool CenterWindow() { return false; }
 
   /// Updates native system-bar foreground contrast on the application thread.
   /// The first SystemBarContentBrightness argument describes the status bar; the second describes the navigation bar.
@@ -1267,6 +1337,18 @@ protected:
 
   /// Publishes the actual fullscreen state after the host confirms a change.
   void UpdateFullscreen(bool fullscreen);
+
+  /// Publishes the host-confirmed maximized state on the application thread.
+  void UpdateWindowMaximized(bool maximized);
+
+  /// Publishes the host-confirmed minimized state on the application thread.
+  void UpdateWindowMinimized(bool minimized);
+
+  /// Publishes the host-confirmed outer-frame top-left position in logical desktop coordinates.
+  void UpdateWindowPosition(std::optional<Point> position);
+
+  /// Publishes the display currently hosting this window on the application thread.
+  void UpdateWindowDisplay(std::optional<DisplayInfo> display);
 
   /// Applies the desktop F11 default after an unhandled key event on a host that opts into this behavior.
   bool HandleFullscreenShortcut(const KeyEvent& event);

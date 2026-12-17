@@ -145,7 +145,9 @@ Use `Path::Contains(point, fill_rule)` for fill-area hit testing matching the pa
 - `Chip` takes an optional icon and controlled selected state; `SegmentedButton` and `Select` take items and a controlled selected index.
 - `ComboBox` takes a controlled `TextEditingValue` and an application-supplied suggestion range.
 - `DatePicker` takes a controlled `std::chrono::year_month_day`; `TimePicker` takes controlled minutes since midnight.
-- `Slider` takes a controlled value with optional `Range` and `Step`; `ProgressCircle` and `ProgressBar` support determinate and indeterminate states.
+- `Slider` takes a controlled value with optional `Range` and `Step`; `RangeSlider` takes controlled `start` and `end` floats with optional `Range`, `Step`, `MinSeparation`, `StartLabel`/`EndLabel`, and the same `OnStarted`/`OnChanged`/`OnCommitted`/`OnCanceled` lifecycle while reusing `SliderStyle`; `ProgressCircle` and `ProgressBar` support determinate and indeterminate states.
+- `SpinBox` takes a controlled `double` with optional `Range`/`Minimum`/`Maximum`, `Step`, `PageStep`, `Decimals`, `Prefix`/`Suffix`, `ButtonPlacement` (`Compact`, `Split`, `Hidden`), `Wrap`, and `WheelStep`; it emits `OnChanged` and `OnCommitted` while keeping in-progress text drafts mounted until Enter, blur, or step actions commit (Escape reverts).
+- `Breadcrumb` renders a controlled hierarchical trail of `BreadcrumbItem` values (supporting icons, icon-only items with semantic labels, and per-item `Enabled`), automatically collapses intermediate ancestors into an anchored `UseMenu()` overflow trigger when bounded width or `MaxVisibleItems` is exceeded, keeps the trailing current item non-interactive, and emits `OnSelected(std::size_t)` with original zero-based indices.
 
 ```cpp
 [[huxerui::composable]]
@@ -235,6 +237,20 @@ return page.On<ViewEvents::KeyIntercept>([](const KeyEvent& event) {
 ```
 
 Prefer `OnClick` for ordinary control activation instead of duplicating built-in control key handling.
+
+### Pointer focus
+
+Apply `PreventFocusChange{}` to an action or a toolbar to keep the current editor focused while using its controls. The buttons still receive clicks, and the editor keeps its selection, composition, and input session. Opt a nested search field back into normal pointer focus handling with `PreventFocusChange(false)`.
+
+```cpp
+return Row {
+  Button("Undo").OnClick(undo),
+  Button("Redo").OnClick(redo),
+  TextField(query).OnChanged(update_query).With(PreventFocusChange(false)),
+}.With(PreventFocusChange{});
+```
+
+The closest explicit declaration on the pointer hit route wins. The modifier does not make empty space interactive or change Tab traversal and explicit focus requests. Use `Focusable(false)` to exclude a control from focus traversal and requests. That setting alone still allows a press to clear the current focus.
 
 ### Programmatic focus
 
@@ -396,7 +412,7 @@ return NavigationPane(destinations, selected, true).OnChanged([selected](std::si
 });
 ```
 
-`DrawerLayout` pairs main content with controlled `StartDrawer` and/or `EndDrawer`, switching responsively between persistent and modal presentation from viewport width. `TopAppBar` displays a title, optional leading content, and actions; wire its button to open a drawer in application code.
+`DrawerLayout` pairs main content with controlled `StartDrawer` and/or `EndDrawer`, switching responsively between persistent and modal presentation from viewport width (passing an empty `StartDrawer(View{})` or `EndDrawer(View{})` omits that panel cleanly). `TopAppBar` displays a title, optional leading content, and actions; wire its button to open a drawer in application code.
 
 ## NavigationStack
 
@@ -420,7 +436,13 @@ return Canvas(content)
 
 `TransformEvent` reports incremental pan, scale, and clockwise rotation around the centroid from both multi-touch pointers and desktop trackpad pinch/rotation gestures (`device_kind == PointerDeviceKind::Trackpad`, `pointer_count == 0`), with logical coordinates and explicit cancellation; avoid duplicating built-in recognizers with raw pointer state machines or platform gesture hooks.
 
-For raw pointer input, `PointerEvent::changed_button` identifies the added/removed button, `pressed_buttons` and `IsButtonPressed()` report active chords (only the primary button drives built-in clicks, selection, drag, and scroll), `ViewEvents::Pointer` observes raw Down/Move/Up/Cancel on the deepest target, and `ViewEvents::PointerIntercept` returns `true` to claim exclusive ownership (canceling pending recognizers). Bind `ViewEvents::ContextMenuRequested` for context actions (receiving window-local position for secondary-button clicks or focused center for Context Menu / Shift+F10) without blocking primary clicks or scrolling behind the View.
+For raw pointer input, `PointerEvent::changed_button` identifies the added or removed button. `pressed_buttons` and `IsButtonPressed()` report active chords. Only the primary button drives built-in clicks, selection, drag, and scroll. `ViewEvents::Pointer` observes raw Down/Move/Up/Cancel on the deepest target.
+
+Bind `ViewEvents::PointerIntercept` directly to a View such as a `Canvas` to claim a pointer sequence. Return `true` to take ownership or `false` to keep observing while other handlers on the same hit route compete. A child that returns `false` still allows its parent to handle the click. This does not pass the press through to a sibling behind the child.
+
+When a `NodeExtension` tracks multiple touches, return `PointerResult::Observe` on each `Down` you track and remove that `pointer_id` on `Up` or `Cancel`. Returning `Ignored` on `Down` ends observation for that pointer immediately.
+
+Bind `ViewEvents::ContextMenuRequested` for context actions (receiving window-local position for secondary-button clicks or focused center for Context Menu / Shift+F10) without blocking primary clicks or scrolling behind the View.
 
 Use `ViewEvents::Hover` for mouse/pen presence without claiming pointer ownership (`position` is View-local, `window_position` is window-local; delivered directly without bubbling; disabled Views still receive it; touch never emits it; `PlatformView` owns native hover):
 
@@ -481,7 +503,7 @@ Variants are `Standard`, `Filled`, and `Outlined` (the theme controls visual lab
 
 ### Software keyboard
 
-`TextField` and `ComboBox` request the software keyboard when starting a session or tapping a focused editor; set `.InputConfiguration({.keyboard_policy = SoftwareKeyboardPolicy::Manual})` to control presentation yourself while still permitting focus, caret placement, and selection. Android and iOS resize the layout viewport by default; to keep the page fixed and lift only a toolbar, set `WindowOptions::keyboard_avoidance = KeyboardAvoidance::Overlay` and attach `AvoidKeyboard{.gap = ...}` to the toolbar (keep it outside clipped scroll regions if it needs to move beyond them).
+`TextField` and `ComboBox` request the software keyboard when starting a session or tapping a focused editor; set `.InputConfiguration({.keyboard_policy = SoftwareKeyboardPolicy::Manual})` to control presentation yourself while still permitting focus, caret placement, and selection. Android and iOS resize the layout viewport for bottom-docked keyboards by default; to keep the page fixed and lift only a toolbar or input row, set `WindowOptions::keyboard_avoidance = KeyboardAvoidance::Overlay`, place the bar as a sibling outside clipped panels or scroll regions, and pair `AvoidKeyboard{.gap = ...}` with `PreventFocusChange{}` on non-editing toolbar controls so actions preserve the active editor session.
 
 For custom layout, `UseWindow().KeyboardBounds()` returns the keyboard occlusion rectangle in window logical coordinates and subscribes composition to updates (standard Android Activities support bottom-docked keyboards from API 23 with `adjustResize`). Call `window.ShowKeyboard()` or `window.HideKeyboard()` on the application thread from an event handler using a captured `UseWindow()` handle; hiding preserves focus, session, and selection, and Web browsers may require `ShowKeyboard()` to run inside a user gesture.
 

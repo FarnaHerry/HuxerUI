@@ -343,13 +343,13 @@ TEST_CASE("MacNativeFloatingUtilityWindowsPresentAlphaGeometryAndStacking", "[ma
       checks.Check(pet.level == NSNormalWindowLevel, "SetAlwaysOnTop(false) did not clear the floating level");
       checks.Check(checks.pet->SetAlwaysOnTop(true), "SetAlwaysOnTop(true) was refused");
       checks.Check(pet.level == NSFloatingWindowLevel, "SetAlwaysOnTop(true) did not restore the floating level");
-      checks.Check(checks.pet->SetPosition({180.0F, 160.0F}) == WindowRequestResult::Submitted,
+      checks.Check(checks.pet->SetPosition({180.0F, 160.0F}),
                    "SetPosition was refused");
       const std::optional<Point> moved = checks.pet->Position();
       checks.Check(moved.has_value() && Near(moved->x, 180.0F, 1.0F) && Near(moved->y, 160.0F, 1.0F),
                    "SetPosition did not round trip");
       const Point before_resize = moved.value_or(Point{});
-      checks.Check(checks.pet->SetClientSize({220.0F, 180.0F}) == WindowRequestResult::Submitted,
+      checks.Check(checks.pet->SetClientSize({220.0F, 180.0F}),
                    "SetClientSize was refused");
       const NSSize resized = pet.contentView.bounds.size;
       const std::optional<Point> after_resize = checks.pet->Position();

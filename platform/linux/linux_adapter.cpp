@@ -4,6 +4,7 @@
 #include <malloc.h>
 #endif
 
+#include <glib-unix.h>
 #include <gtk/gtk.h>
 #include <pango/pangocairo.h>
 #ifdef GDK_WINDOWING_X11
@@ -28,14 +29,17 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -69,6 +73,7 @@
 #include "runtime/mounted_node_internal.h"
 #include "text/text_internal.h"
 #include "application/application_internal.h"
+#include "application/single_instance_internal.h"
 #include "macros_internal.h"
 #include "application/system_task_internal.h"
 
@@ -948,10 +953,45 @@ GdkClipboard* LinuxSystemClipboard() {
   return display ? gdk_display_get_clipboard(display) : nullptr;
 }
 
+DisplayInfo LinuxDisplayInfoForMonitor(GdkMonitor* monitor, guint index, bool is_primary) {
+  GdkRectangle geometry{};
+  gdk_monitor_get_geometry(monitor, &geometry);
+  const char* connector = gdk_monitor_get_connector(monitor);
+  const char* description = gdk_monitor_get_description(monitor);
+  const char* model = gdk_monitor_get_model(monitor);
+  return ResolveLinuxDisplayInfo(
+      connector != nullptr ? std::string_view(connector) : std::string_view{},
+      description != nullptr ? std::string_view(description) : std::string_view{},
+      model != nullptr ? std::string_view(model) : std::string_view{},
+      {static_cast<float>(geometry.x), static_cast<float>(geometry.y),
+       static_cast<float>(geometry.width), static_cast<float>(geometry.height)},
+      gdk_monitor_get_scale(monitor), gdk_monitor_get_scale_factor(monitor), index, is_primary);
+}
+
+std::vector<DisplayInfo> QueryLinuxDisplays() {
+  std::vector<DisplayInfo> displays;
+  GdkDisplay* display = gdk_display_get_default();
+  if (display == nullptr) return displays;
+  GListModel* monitors = gdk_display_get_monitors(display);
+  if (monitors == nullptr) return displays;
+  const guint count = g_list_model_get_n_items(monitors);
+  displays.reserve(count);
+  for (guint index = 0; index < count; ++index) {
+    auto* monitor = GDK_MONITOR(g_list_model_get_item(monitors, index));
+    if (monitor != nullptr) {
+      displays.push_back(LinuxDisplayInfoForMonitor(monitor, index, index == 0));
+      g_object_unref(monitor);
+    }
+  }
+  return displays;
+}
+
 } // namespace
 
 /// Owns application services and observes GTK toplevel state on the retained main-context dispatcher.
 /// Native facilities are prepared before shared startup and remain alive until Runtime::Retire completes.
+std::shared_ptr<ExternalOpenTransport> CreateLinuxExternalOpenTransport();
+
 class LinuxRuntime final : public Runtime, public PlatformClipboard, public PlatformResources {
 public:
   explicit LinuxRuntime(std::shared_ptr<LinuxUiThreadDispatcher> dispatcher)
@@ -976,8 +1016,16 @@ public:
     return {
         .transparent_background = gdk_display_is_rgba(display) && gdk_display_is_composited(display),
         .pointer_pass_through = gdk_display_supports_input_shapes(display) != FALSE,
+        .resize_control = true,
+        .position_control = false,
     };
   }
+
+  std::vector<DisplayInfo> QueryDisplays() const override {
+    return QueryLinuxDisplays();
+  }
+
+  void RefreshDisplays();
 
   std::unique_ptr<UiWindow> CreateUiWindow(ViewFactory content, const WindowOptions& options) override;
 
@@ -997,6 +1045,20 @@ public:
     gtk_widget_add_css_class(widget, "huxerui-transparent-window");
   }
 
+  /// Consumes the pending host-issued activation token if it has not expired.
+  std::optional<std::string> TakeActivationToken() {
+    if (!pending_activation_token_.has_value()) {
+      return std::nullopt;
+    }
+    std::string token = std::move(*pending_activation_token_);
+    pending_activation_token_.reset();
+    constexpr auto max_age = std::chrono::seconds(5);
+    if (std::chrono::steady_clock::now() - pending_activation_token_time_ > max_age) {
+      return std::nullopt;
+    }
+    return token;
+  }
+
   void ReportFailure(std::exception_ptr failure) {
     if (!failure_) failure_ = std::move(failure);
     RequestShutdown();
@@ -1012,10 +1074,17 @@ public:
 
   /// Initializes services and begins observing GTK toplevel additions/removals.
   /// @param application Declaration that outlives this Runtime, accessed on the GTK application thread.
-  void Start(const Application& application) {
-    InitializeApplication(application);
+  /// @param startup_activation Initial activation delivered after application hooks.
+  void Start(const Application& application, ApplicationActivation startup_activation = LaunchActivation{}) {
+    InitializeApplication(application, std::move(startup_activation));
     windows_ = gtk_window_get_toplevels();
     g_signal_connect(windows_, "items-changed", G_CALLBACK(WindowsChanged), this);
+    if (GdkDisplay* display = gdk_display_get_default()) {
+      monitors_ = gdk_display_get_monitors(display);
+      if (monitors_ != nullptr) {
+        g_signal_connect(monitors_, "items-changed", G_CALLBACK(MonitorsChanged), this);
+      }
+    }
     ObserveWindows();
   }
 
@@ -1030,6 +1099,14 @@ public:
     }
     RethrowFailure();
     return 0;
+  }
+
+  /// Watches a single-instance socket owned by RunPlatformApplication and delivers forwarded activations.
+  void AttachSingleInstance(PosixSingleInstanceHost* host) {
+    StopSingleInstance();
+    if (host == nullptr || host->ServerFd() < 0) return;
+    single_instance_ = host;
+    single_instance_source_ = g_unix_fd_add(host->ServerFd(), G_IO_IN, SingleInstanceReady, this);
   }
 
   /// Aggregates mapped, non-minimized GTK toplevels into application activity on the main thread.
@@ -1069,6 +1146,10 @@ public:
     return CreateLinuxHttpTransport();
   }
 
+  std::shared_ptr<ExternalOpenTransport> CreateExternalOpenTransport() override {
+    return CreateLinuxExternalOpenTransport();
+  }
+
   std::shared_ptr<GlobalShortcutTransport> CreateGlobalShortcutTransport() override {
     return CreateLinuxGlobalShortcutTransport();
   }
@@ -1078,30 +1159,6 @@ public:
         std::nullopt,
         [this](std::string token) { StoreActivationToken(std::move(token)); }
     );
-  }
-
-  /// Stores a single-use host-issued activation token (such as Wayland xdg_activation_v1) for the next window
-  /// activation on the GTK application thread.
-  void StoreActivationToken(std::string token) {
-    if (stopped_ || token.empty()) {
-      return;
-    }
-    pending_activation_token_ = std::move(token);
-    pending_activation_token_time_ = std::chrono::steady_clock::now();
-  }
-
-  /// Consumes the pending activation token if it has not expired.
-  std::optional<std::string> TakeActivationToken() {
-    if (!pending_activation_token_.has_value()) {
-      return std::nullopt;
-    }
-    std::string token = std::move(*pending_activation_token_);
-    pending_activation_token_.reset();
-    constexpr auto max_age = std::chrono::seconds(5);
-    if (std::chrono::steady_clock::now() - pending_activation_token_time_ > max_age) {
-      return std::nullopt;
-    }
-    return token;
   }
 
   std::shared_ptr<SystemTaskTransport> CreateSystemTaskTransport() override {
@@ -1283,6 +1340,10 @@ private:
     static_cast<LinuxRuntime*>(data)->ObserveWindows();
   }
 
+  static void MonitorsChanged(GListModel*, guint, guint, guint, gpointer data) {
+    static_cast<LinuxRuntime*>(data)->RefreshDisplays();
+  }
+
   /// Adds native surface-state observation when a GTK window is realized.
   /// @param data Original LinuxRuntime supplied when registering the GTK signal.
   static void WindowRealized(GtkWidget*, gpointer data) {
@@ -1330,10 +1391,33 @@ private:
     if (IsInitialized()) UpdateLifecycleState();
   }
 
+  static gboolean SingleInstanceReady(gint, GIOCondition, gpointer data);
+
+  void StopSingleInstance() noexcept {
+    if (single_instance_source_ != 0) {
+      g_source_remove(single_instance_source_);
+      single_instance_source_ = 0;
+    }
+    single_instance_ = nullptr;
+  }
+
+  /// Stores a single-use host-issued activation token (such as Wayland xdg_activation_v1) for the next window
+  /// activation on the GTK application thread.
+  void StoreActivationToken(std::string token) {
+    if (stopped_ || token.empty()) {
+      return;
+    }
+    pending_activation_token_ = std::move(token);
+    pending_activation_token_time_ = std::chrono::steady_clock::now();
+  }
+
   /// Stops toplevel and native surface observation before Runtime retirement releases native services.
   void StopObservingLifecycle() {
+    StopSingleInstance();
     if (windows_) g_signal_handlers_disconnect_by_data(windows_, this);
     windows_ = nullptr;
+    if (monitors_) g_signal_handlers_disconnect_by_data(monitors_, this);
+    monitors_ = nullptr;
     ClearWindowObservers();
   }
 
@@ -1346,7 +1430,10 @@ private:
   GdkDisplay* transparent_window_display_ = nullptr;
   GtkCssProvider* transparent_window_style_ = nullptr;
   GListModel* windows_ = nullptr;
+  GListModel* monitors_ = nullptr;
   std::vector<GObject*> observed_windows_;
+  PosixSingleInstanceHost* single_instance_ = nullptr;
+  guint single_instance_source_ = 0;
   std::optional<std::string> pending_activation_token_;
   std::chrono::steady_clock::time_point pending_activation_token_time_{};
   bool stopped_ = false;
@@ -1360,6 +1447,8 @@ public:
   explicit LinuxUiWindow(std::shared_ptr<LinuxUiThreadDispatcher> dispatcher)
       : ui_dispatcher_(std::move(dispatcher)) {}
   ~LinuxUiWindow() override { Retire(); Cleanup(); }
+
+  using UiWindow::IsInitialized;
 
   linux::WindowGeometry BorrowNativeGeometry() const {
     if (!IsInitialized() || window_ == nullptr || drawing_area_ == nullptr) return {};
@@ -1433,6 +1522,8 @@ public:
       }
     });
     UpdateRuntimeViewport(initial_size);
+    UpdateWindowMaximized(!gtk_window_is_fullscreen(window_) && gtk_window_is_maximized(window_));
+    UpdateWindowMinimized(minimized_);
     gtk_widget_grab_focus(input_area_);
     RequestFrameAt(Now());
   }
@@ -1519,7 +1610,7 @@ public:
 
   /// Reports the window origin in logical screen coordinates on X11. Wayland compositors own placement by
   /// protocol, so positions are reported as unavailable there.
-  std::optional<Point> WindowScreenOrigin() const override {
+  std::optional<Point> QueryX11WindowOrigin() const {
 #ifdef GDK_WINDOWING_X11
 #ifdef HUXERUI_LINUX_X11
     if (window_ == nullptr) {
@@ -1582,17 +1673,17 @@ public:
     return capabilities;
   }
 
-  WindowRequestResult RequestWindowPosition(Point position) override {
+  bool SetWindowPosition(Point position) override {
 #if defined(GDK_WINDOWING_X11) && defined(HUXERUI_LINUX_X11)
     if (!UsingX11SurfaceBackend()) {
-      return WindowRequestResult::Unavailable;
+      return false;
     }
-    if (window_ == nullptr || gtk_window_is_fullscreen(window_) || !IsInitialized()) {
-      return WindowRequestResult::Rejected;
+    if (window_ == nullptr || gtk_window_is_fullscreen(window_) || gtk_window_is_maximized(window_) || !IsInitialized()) {
+      return false;
     }
     X11SurfaceRequest request{window_};
     if (!request) {
-      return WindowRequestResult::Rejected;
+      return false;
     }
     GdkSurface* surface = gtk_native_get_surface(GTK_NATIVE(window_));
     const double scale = gdk_surface_get_scale_factor(surface);
@@ -1613,27 +1704,15 @@ public:
     const int submitted = XSendEvent(request.display, DefaultRootWindow(request.display), False,
         SubstructureRedirectMask | SubstructureNotifyMask, &message);
     XFlush(request.display);
-    return submitted != 0 ? WindowRequestResult::Submitted : WindowRequestResult::Rejected;
+    if (submitted != 0) {
+      UpdateWindowPosition(position);
+      return true;
+    }
+    return false;
 #else
     static_cast<void>(position);
-    return WindowRequestResult::Unavailable;
+    return false;
 #endif
-  }
-
-  WindowRequestResult RequestWindowSize(Size size) override {
-    if (window_ == nullptr || !IsInitialized() || gtk_window_is_fullscreen(window_)) {
-      return WindowRequestResult::Rejected;
-    }
-    if (minimum_size_.has_value()) {
-      size.width = std::max(size.width, minimum_size_->width);
-      size.height = std::max(size.height, minimum_size_->height);
-    }
-    // GTK owns logical sizes, so the DIP request maps one to one to the widget-space default size;
-    // the mapped surface adopts it even while non-resizable, as probe-verified on both backends.
-    const int width = ResolveWindowPositionCoordinate(std::max(1.0F, size.width), 1, std::numeric_limits<int>::max());
-    const int height = ResolveWindowPositionCoordinate(std::max(1.0F, size.height), 1, std::numeric_limits<int>::max());
-    gtk_window_set_default_size(window_, width, height);
-    return WindowRequestResult::Submitted;
   }
 
   WindowRequestResult RequestWindowMove() override {
@@ -1759,6 +1838,66 @@ public:
     return true;
   }
 
+  bool SetWindowTitle(std::string_view title) override {
+    if (window_ == nullptr) return false;
+    gtk_window_set_title(window_, std::string(title).c_str());
+    return true;
+  }
+
+  bool SetWindowClientSize(Size size) override {
+    if (window_ == nullptr || gtk_window_is_maximized(window_) || gtk_window_is_fullscreen(window_) || minimized_) {
+      return false;
+    }
+    const auto [width, height] = ResolveLinuxWindowPixelSize(size);
+    gtk_window_set_default_size(window_, width, height);
+    return true;
+  }
+
+  bool SetWindowMinimumSize(std::optional<Size> size) override {
+    if (window_ == nullptr || drawing_area_ == nullptr) return false;
+    minimum_size_ = size;
+    if (size.has_value()) {
+      const auto [width, height] = ResolveLinuxMinimumPixelSize(*size);
+      gtk_widget_set_size_request(GTK_WIDGET(drawing_area_), width, height);
+    } else {
+      gtk_widget_set_size_request(GTK_WIDGET(drawing_area_), -1, -1);
+    }
+    return true;
+  }
+
+  bool SetWindowResizable(bool resizable) override {
+    if (window_ == nullptr) return false;
+    gtk_window_set_resizable(window_, resizable);
+    return true;
+  }
+
+  void SyncWindowDisplay() {
+    if (!IsInitialized() || window_ == nullptr) return;
+    GdkSurface* surface = gtk_native_get_surface(GTK_NATIVE(window_));
+    GdkDisplay* display = gtk_widget_get_display(GTK_WIDGET(window_));
+    GdkMonitor* monitor =
+        (surface != nullptr && display != nullptr) ? gdk_display_get_monitor_at_surface(display, surface) : nullptr;
+    if (monitor == nullptr) {
+      UpdateWindowDisplay(std::nullopt);
+      return;
+    }
+    guint matched_index = 0;
+    if (GListModel* monitors = gdk_display_get_monitors(display)) {
+      const guint count = g_list_model_get_n_items(monitors);
+      for (guint index = 0; index < count; ++index) {
+        auto* candidate = GDK_MONITOR(g_list_model_get_item(monitors, index));
+        if (candidate != nullptr) {
+          const bool match = candidate == monitor;
+          g_object_unref(candidate);
+          if (match) {
+            matched_index = index;
+            break;
+          }
+        }
+      }
+    }
+    UpdateWindowDisplay(LinuxDisplayInfoForMonitor(monitor, matched_index, matched_index == 0));
+  }
   bool DispatchWindowRequest(WindowCommand command) noexcept {
     try {
       return IsInitialized() && UiWindow::HandleWindowRequest(command);
@@ -1783,6 +1922,7 @@ private:
     custom_title_bar_height_ = options.title_bar_height;
     minimum_size_ = options.minimum_size;
     window_ = GTK_WINDOW(gtk_window_new());
+    g_object_set_data(G_OBJECT(window_), "huxerui-ui-window", this);
     gtk_window_set_title(window_, options.title.c_str());
     gtk_window_set_default_size(
         window_,
@@ -2180,6 +2320,8 @@ private:
       minimized_ = (gdk_toplevel_get_state(toplevel_) & GDK_TOPLEVEL_STATE_MINIMIZED) != 0;
       g_signal_connect(toplevel_, "notify::state", G_CALLBACK(ToplevelStateChanged), this);
       g_signal_connect_after(surface, "layout", G_CALLBACK(ToplevelLayoutChanged), this);
+      g_signal_connect(surface, "enter-monitor", G_CALLBACK(SurfaceMonitorChanged), this);
+      g_signal_connect(surface, "leave-monitor", G_CALLBACK(SurfaceMonitorChanged), this);
     }
   }
 
@@ -2329,6 +2471,7 @@ private:
     DetachCanvasCallbacks();
     if (window_ != nullptr) {
       GtkWindow* window = window_;
+      g_object_set_data(G_OBJECT(window), "huxerui-ui-window", nullptr);
       g_signal_handlers_disconnect_by_data(window, this);
       window_ = nullptr;
       drawing_area_ = nullptr;
@@ -2439,7 +2582,7 @@ private:
     }
     const Point position = *pending_initial_position_;
     pending_initial_position_.reset();
-    static_cast<void>(RequestWindowPosition(position));
+    static_cast<void>(SetWindowPosition(position));
 #endif
 #endif
   }
@@ -2489,6 +2632,7 @@ private:
     ExecutionGuard guard(InternalAccess::WindowExecution(self));
     self.CancelPointer();
     self.key_tracker_.Reset();
+    if (self.window_ != nullptr) g_object_set_data(G_OBJECT(self.window_), "huxerui-ui-window", nullptr);
     if (self.IsInitialized()) self.CloseWindow();
     self.ReleaseNativeFacilities();
     self.DetachCanvasCallbacks();
@@ -2511,6 +2655,14 @@ private:
     if (self.pointer_pass_through_ && self.toplevel_) self.UpdatePointerInputRegion(GDK_SURFACE(self.toplevel_));
 
     self.UpdateLifecycleState();
+    if (self.IsInitialized()) {
+      self.UpdateWindowMaximized(!gtk_window_is_fullscreen(self.window_) && gtk_window_is_maximized(self.window_));
+      self.UpdateWindowMinimized(self.minimized_);
+      if (const auto origin = self.QueryX11WindowOrigin()) {
+        self.UpdateWindowPosition(origin);
+      }
+      self.SyncWindowDisplay();
+    }
   }
 
   static void WindowRealizedForChrome(GtkWidget*, gpointer data) {
@@ -2557,6 +2709,12 @@ private:
     if (self.pointer_pass_through_) self.UpdatePointerInputRegion(surface);
   }
 
+  static void SurfaceMonitorChanged(GdkSurface*, GdkMonitor*, gpointer data) {
+    auto& self = *static_cast<LinuxUiWindow*>(data);
+    ExecutionGuard guard(InternalAccess::WindowExecution(self));
+    self.SyncWindowDisplay();
+  }
+
   static void ToplevelStateChanged(GObject*, GParamSpec*, gpointer data) {
     auto& self = *static_cast<LinuxUiWindow*>(data);
     ExecutionGuard guard(InternalAccess::WindowExecution(self));
@@ -2571,6 +2729,9 @@ private:
     }
     self.minimized_ = minimized;
     if (minimized) self.pointer_inside_ = false;
+    if (self.IsInitialized()) {
+      self.UpdateWindowMinimized(minimized);
+    }
     self.UpdateLifecycleState();
     self.UpdateRuntimeViewport();
   }
@@ -2578,7 +2739,11 @@ private:
   static void WindowResizeStateChanged(GObject*, GParamSpec*, gpointer data) {
     auto& self = *static_cast<LinuxUiWindow*>(data);
     ExecutionGuard guard(InternalAccess::WindowExecution(self));
-    if (self.IsInitialized()) self.UpdateFullscreen(gtk_window_is_fullscreen(self.window_));
+    if (self.IsInitialized()) {
+      const bool fullscreen = gtk_window_is_fullscreen(self.window_) != FALSE;
+      self.UpdateFullscreen(fullscreen);
+      self.UpdateWindowMaximized(!fullscreen && gtk_window_is_maximized(self.window_) != FALSE);
+    }
     self.UpdateRuntimeViewport();
   }
 
@@ -2590,6 +2755,7 @@ private:
       self.host_draw_pending_ = true;
       self.UiWindow::UpdateResourceConfiguration(self.Configuration());
       self.UpdateRuntimeViewport();
+      self.SyncWindowDisplay();
       self.RequestFrameAt(self.Now());
     }
   }
@@ -3194,15 +3360,254 @@ private:
   LinuxKeyTracker key_tracker_;
 };
 
+void LinuxRuntime::RefreshDisplays() {
+  if (!IsInitialized()) return;
+  Runtime::UpdateDisplays(QueryDisplays());
+  GListModel* toplevels = gtk_window_get_toplevels();
+  if (toplevels == nullptr) return;
+  const guint count = g_list_model_get_n_items(toplevels);
+  for (guint index = 0; index < count; ++index) {
+    auto* window = GTK_WINDOW(g_list_model_get_item(toplevels, index));
+    if (window != nullptr) {
+      if (auto* ui = static_cast<LinuxUiWindow*>(g_object_get_data(G_OBJECT(window), "huxerui-ui-window"));
+          ui != nullptr && ui->IsInitialized()) {
+        ExecutionGuard guard(InternalAccess::WindowExecution(*ui));
+        ui->SyncWindowDisplay();
+      }
+      g_object_unref(window);
+    }
+  }
+}
+
 std::unique_ptr<UiWindow> LinuxRuntime::CreateUiWindow(ViewFactory content, const WindowOptions& options) {
   auto window = std::make_unique<LinuxUiWindow>(dispatcher_);
   window->Initialize(*this, std::move(content), options);
   return window;
 }
 
+namespace {
+
+GtkWindow* ActiveLinuxPresenterWindow() noexcept {
+  if (const std::shared_ptr<ExecutionContext> context = CurrentExecutionContext()) {
+    if (const std::shared_ptr<UiExecutionState> ui = context->ui.lock()) {
+      if (auto* linux_window = dynamic_cast<LinuxUiWindow*>(ui->ui_window)) {
+        if (GtkWindow* window = linux_window->Window()) {
+          return window;
+        }
+      }
+    }
+  }
+  GListModel* windows = gtk_window_get_toplevels();
+  if (!windows) {
+    return nullptr;
+  }
+  GtkWindow* fallback = nullptr;
+  const guint count = g_list_model_get_n_items(windows);
+  for (guint index = 0; index < count; ++index) {
+    auto* candidate = GTK_WINDOW(g_list_model_get_item(windows, index));
+    if (candidate) {
+      const bool mapped = gtk_widget_get_mapped(GTK_WIDGET(candidate)) != FALSE;
+      const bool active = gtk_window_is_active(candidate) != FALSE;
+      if (mapped && active) {
+        g_object_unref(candidate);
+        return candidate;
+      }
+      if (mapped && fallback == nullptr) {
+        fallback = candidate;
+      }
+      g_object_unref(candidate);
+    }
+  }
+  return fallback;
+}
+
+struct LinuxExternalOpenCall {
+  ExternalOpenCompletion completion;
+};
+
+void FinishLinuxUriLaunch(GObject* source, GAsyncResult* result, gpointer user_data) {
+  std::unique_ptr<LinuxExternalOpenCall> call(static_cast<LinuxExternalOpenCall*>(user_data));
+  GError* error = nullptr;
+  const gboolean ok = gtk_uri_launcher_launch_finish(GTK_URI_LAUNCHER(source), result, &error);
+  if (error != nullptr) {
+    g_error_free(error);
+  }
+  call->completion(ok != FALSE);
+}
+
+void FinishLinuxFileLaunch(GObject* source, GAsyncResult* result, gpointer user_data) {
+  std::unique_ptr<LinuxExternalOpenCall> call(static_cast<LinuxExternalOpenCall*>(user_data));
+  GError* error = nullptr;
+  const gboolean ok = gtk_file_launcher_launch_finish(GTK_FILE_LAUNCHER(source), result, &error);
+  if (error != nullptr) {
+    g_error_free(error);
+  }
+  call->completion(ok != FALSE);
+}
+
+void FinishLinuxRevealLaunch(GObject* source, GAsyncResult* result, gpointer user_data) {
+  std::unique_ptr<LinuxExternalOpenCall> call(static_cast<LinuxExternalOpenCall*>(user_data));
+  GError* error = nullptr;
+  const gboolean ok = gtk_file_launcher_open_containing_folder_finish(GTK_FILE_LAUNCHER(source), result, &error);
+  if (error != nullptr) {
+    g_error_free(error);
+  }
+  call->completion(ok != FALSE);
+}
+
+std::function<void()> MakeGObjectCancellation(GCancellable* cancellable) {
+  g_object_ref(cancellable);
+  auto shared = std::shared_ptr<GCancellable>(cancellable, [](GCancellable* handle) { g_object_unref(handle); });
+  return [shared = std::move(shared)] { g_cancellable_cancel(shared.get()); };
+}
+
+class LinuxExternalOpenTransport final : public ExternalOpenTransport {
+public:
+  ExternalOpenCapabilities Capabilities() const noexcept override {
+    return {
+        .can_open_uri = true,
+        .can_open_file = true,
+        .can_reveal_in_file_manager = true,
+    };
+  }
+
+  std::function<void()> OpenUri(Uri uri, ExternalOpenCompletion completion) override {
+    GtkUriLauncher* launcher = gtk_uri_launcher_new(uri.ToString().c_str());
+    GCancellable* cancellable = g_cancellable_new();
+    auto cancel = MakeGObjectCancellation(cancellable);
+    auto* call = new LinuxExternalOpenCall{std::move(completion)};
+    gtk_uri_launcher_launch(launcher, ActiveLinuxPresenterWindow(), cancellable, FinishLinuxUriLaunch, call);
+    g_object_unref(cancellable);
+    g_object_unref(launcher);
+    return cancel;
+  }
+
+  std::function<void()> OpenFile(File file, ExternalOpenCompletion completion) override {
+    std::error_code error;
+    if (!std::filesystem::exists(std::filesystem::path(file.Path()), error) || error) {
+      completion(false);
+      return {};
+    }
+    GFile* gfile = g_file_new_for_path(file.Path().c_str());
+    GtkFileLauncher* launcher = gtk_file_launcher_new(gfile);
+    g_object_unref(gfile);
+    GCancellable* cancellable = g_cancellable_new();
+    auto cancel = MakeGObjectCancellation(cancellable);
+    auto* call = new LinuxExternalOpenCall{std::move(completion)};
+    gtk_file_launcher_launch(launcher, ActiveLinuxPresenterWindow(), cancellable, FinishLinuxFileLaunch, call);
+    g_object_unref(cancellable);
+    g_object_unref(launcher);
+    return cancel;
+  }
+
+  std::function<void()> RevealFile(File file, ExternalOpenCompletion completion) override {
+    std::error_code error;
+    if (!std::filesystem::exists(std::filesystem::path(file.Path()), error) || error) {
+      completion(false);
+      return {};
+    }
+    GFile* gfile = g_file_new_for_path(file.Path().c_str());
+    GtkFileLauncher* launcher = gtk_file_launcher_new(gfile);
+    g_object_unref(gfile);
+    GCancellable* cancellable = g_cancellable_new();
+    auto cancel = MakeGObjectCancellation(cancellable);
+    auto* call = new LinuxExternalOpenCall{std::move(completion)};
+    gtk_file_launcher_open_containing_folder(
+        launcher, ActiveLinuxPresenterWindow(), cancellable, FinishLinuxRevealLaunch, call);
+    g_object_unref(cancellable);
+    g_object_unref(launcher);
+    return cancel;
+  }
+};
+
+std::vector<std::string> CurrentLinuxStartupArguments() {
+  std::ifstream input("/proc/self/cmdline", std::ios::binary);
+  if (!input) return {};
+  std::vector<char> bytes((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+  return ParseProcCmdlineArguments(bytes);
+}
+
+ApplicationActivation ParseLinuxApplicationActivation(std::span<const std::string> arguments) {
+  if (arguments.empty()) return LaunchActivation{};
+  if (arguments.size() == 1) {
+    if (std::optional<Uri> uri = Uri::Parse(arguments[0]); uri && uri->Scheme() != "file") {
+      return UrlActivation{std::move(*uri)};
+    }
+  }
+  std::vector<FileReference> files;
+  files.reserve(arguments.size());
+  for (const std::string& argument : arguments) {
+    if (argument.empty()) return LaunchActivation{};
+    try {
+      std::optional<File> file;
+      if (std::optional<Uri> uri = Uri::Parse(argument); uri && uri->Scheme() == "file") {
+        file = File(*uri);
+      } else {
+        file = File(argument);
+      }
+      const IoResult<FileInfo> stat = file->Stat();
+      if (!stat.Succeeded() || stat.Value().type != FileType::File) {
+        return LaunchActivation{};
+      }
+      std::optional<FileReference> reference = MakeLinuxFileReference(*file, false, true);
+      if (!reference.has_value()) {
+        return LaunchActivation{};
+      }
+      files.push_back(std::move(*reference));
+    } catch (...) {
+      return LaunchActivation{};
+    }
+  }
+  if (!files.empty()) {
+    return FileActivation{std::move(files)};
+  }
+  return LaunchActivation{};
+}
+
+} // namespace
+
+gboolean LinuxRuntime::SingleInstanceReady(gint, GIOCondition, gpointer data) {
+  auto& self = *static_cast<LinuxRuntime*>(data);
+  if (!self.IsInitialized() || self.single_instance_ == nullptr) {
+    self.single_instance_source_ = 0;
+    return G_SOURCE_REMOVE;
+  }
+  try {
+    for (const std::vector<std::string>& batch : self.single_instance_->DrainPendingConnections()) {
+      self.Runtime::HandleApplicationActivation(ParseLinuxApplicationActivation(batch));
+    }
+  } catch (...) {
+    self.ReportFailure(std::current_exception());
+  }
+  return G_SOURCE_CONTINUE;
+}
+
+std::shared_ptr<ExternalOpenTransport> CreateLinuxExternalOpenTransport() {
+  return std::make_shared<LinuxExternalOpenTransport>();
+}
+
 int RunPlatformApplication(const Application& application) {
+  const std::vector<std::string> arguments = CurrentLinuxStartupArguments();
+  // Keep the single-instance host alive past LinuxRuntime teardown so the lock releases after shutdown.
+  std::unique_ptr<PosixSingleInstanceHost> single_instance;
+  if (application.options.single_instance) {
+    const char* app_image = std::getenv("APPIMAGE");
+    const std::string identity = ResolvePosixSingleInstanceIdentity(
+        app_image != nullptr ? std::string_view(app_image) : std::string_view{}, {}, ResolveLinuxExecutablePath());
+    const char* runtime_dir = std::getenv("XDG_RUNTIME_DIR");
+    const PosixSingleInstancePaths paths = ResolvePosixSingleInstancePaths(
+        runtime_dir != nullptr ? std::string_view(runtime_dir) : std::string_view{},
+        static_cast<std::uint32_t>(geteuid()), FormatSingleInstanceHash(HashSingleInstanceIdentity(identity)));
+    single_instance = std::make_unique<PosixSingleInstanceHost>();
+    if (single_instance->AcquireOrForward(paths, arguments) != PosixSingleInstanceAcquireResult::Primary) {
+      return 0;
+    }
+  }
   LinuxRuntime runtime(InitializeGtk());
-  runtime.Start(application);
+  runtime.Start(application, ParseLinuxApplicationActivation(arguments));
+  if (single_instance) {
+    runtime.AttachSingleInstance(single_instance.get());
+  }
   return runtime.RunApplication(application);
 }
 

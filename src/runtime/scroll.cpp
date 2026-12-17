@@ -459,7 +459,7 @@ float ScrollNodeBy(MountedNode& node, Axis axis, float delta, ScrollSource sourc
   return offset - previous;
 }
 
-bool ScrollNodeRectIntoView(MountedNode& node, Rect& rect) {
+bool ScrollNodeRectIntoView(MountedNode& node, Rect& rect, std::optional<float> window_bottom_limit) {
   if (!node.interaction.enabled || !IsScrollContainer(node) || !AllowsScrollSource(node, ScrollSource::FocusReveal)) {
     return false;
   }
@@ -469,7 +469,25 @@ bool ScrollNodeRectIntoView(MountedNode& node, Rect& rect) {
     return false;
   }
 
-  const Rect viewport = ScrollViewport(node);
+  Rect viewport = ScrollViewport(node);
+  if (window_bottom_limit.has_value() && (node.kind == NodeKind::ScrollView || node.kind == NodeKind::VirtualLayout)) {
+    const Rect window_viewport = TransformBounds(node.presentation.resolved_transform, viewport);
+    if (*window_bottom_limit <= window_viewport.y) {
+      return false;
+    }
+    if (*window_bottom_limit < window_viewport.y + window_viewport.height) {
+      const Rect visible_window_viewport{
+          window_viewport.x,
+          window_viewport.y,
+          window_viewport.width,
+          *window_bottom_limit - window_viewport.y,
+      };
+      if (const auto local_viewport =
+              InverseTransformBounds(node.presentation.resolved_transform, visible_window_viewport)) {
+        viewport = viewport.Intersection(*local_viewport);
+      }
+    }
+  }
   bool moved = false;
   for (Axis axis : node.scroll_state->Axes()) {
     const bool vertical = axis == Axis::Vertical;
@@ -541,7 +559,7 @@ void ScrollMotion::Reset() noexcept {
   mode_ = Mode::Idle;
 }
 
-void ScrollMotion::Stop(MountedNode& node, Axis axis, ScrollPhase phase) {
+bool ScrollMotion::Stop(MountedNode& node, Axis axis, ScrollPhase phase) {
   const Mode mode = mode_;
   const float overscroll = std::exchange(overscroll_offset, 0.0F);
   Reset();
@@ -557,6 +575,7 @@ void ScrollMotion::Stop(MountedNode& node, Axis axis, ScrollPhase phase) {
     }
     InternalAccess::RequestFrame(*node.ui_window);
   }
+  return mode == Mode::Momentum;
 }
 
 bool ScrollMotion::StartMomentum(MountedNode& node, Axis axis, float velocity) {
@@ -768,18 +787,18 @@ bool AdvanceMountedNodeFrame(MountedNode& node, const FrameInfo& frame) {
   return AdvanceMountedNodeFrameImpl(node, frame, scroll_ancestors);
 }
 
-void StopScrollNodeMotion(MountedNode& node, Axis axis, ScrollPhase phase) {
-  if (node.scroll_state) {
-    node.scroll_state->Motion(axis).Stop(node, axis, phase);
-  }
+bool StopScrollNodeMotion(MountedNode& node, Axis axis, ScrollPhase phase) {
+  return node.scroll_state && node.scroll_state->Motion(axis).Stop(node, axis, phase);
 }
 
-void StopScrollNodeMotion(MountedNode& node, ScrollPhase phase) {
+bool StopScrollNodeMotion(MountedNode& node, ScrollPhase phase) {
+  bool interrupted_momentum = false;
   if (node.scroll_state) {
     for (Axis axis : node.scroll_state->Axes()) {
-      StopScrollNodeMotion(node, axis, phase);
+      interrupted_momentum |= StopScrollNodeMotion(node, axis, phase);
     }
   }
+  return interrupted_momentum;
 }
 
 namespace {

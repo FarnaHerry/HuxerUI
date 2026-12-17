@@ -88,6 +88,16 @@ bool HandlesPointerEvents(const MountedNode& node) {
          HasEventBinding<ViewEvents::Pointer>(node.event_bindings);
 }
 
+bool PreventsFocusChange(const std::vector<MountedNode*>& route) {
+  for (auto node = route.rbegin(); node != route.rend(); ++node) {
+    const auto prevent = (*node)->properties.prevent_focus_change;
+    if (prevent.has_value()) {
+      return *prevent;
+    }
+  }
+  return false;
+}
+
 float PointerDelta(Point previous, Point current, Axis axis) {
   return axis == Axis::Vertical ? previous.y - current.y : previous.x - current.x;
 }
@@ -1629,12 +1639,15 @@ GestureDecision detail::PointerInteraction::UpdatePointerRecognition(
       return event.type == PointerEventType::Cancel ? GestureDecision::Reject : GestureDecision::Continue;
     }
 
-    detail::MountedNode* released = HitTestPointer(*runtime_state_.mounted_root_, event.position);
-    tap_state->activates = tap_state->activates && released && released->interaction.enabled &&
-                           released->identity == tap_state->node_identity;
-
     std::vector<detail::MountedNode*> route;
-    const bool has_route = BuildPointerRoute(*runtime_state_.mounted_root_, event.position, route);
+    const bool has_route = BuildPointerPressRoute(*runtime_state_.mounted_root_, event.position, route);
+    if (tap_state->activates) {
+      const auto released = std::find_if(route.rbegin(), route.rend(), [](const MountedNode* node) {
+        return HandlesPointerEvents(*node);
+      });
+      tap_state->activates = released != route.rend() && (*released)->interaction.enabled &&
+                             (*released)->identity == tap_state->node_identity;
+    }
     const auto owner = has_route
                            ? std::ranges::find_if(route, [&](const detail::MountedNode* node) {
                                return node->identity == tap_state->node_identity;
@@ -2118,10 +2131,14 @@ bool detail::PointerInteraction::CommitPendingPointerFocus(PointerSession& sessi
   const std::optional<std::uint64_t> pending = std::exchange(session.pending_focus_identity, std::nullopt);
 
   std::vector<detail::MountedNode*> route;
-  const std::optional<std::uint64_t> released =
-      runtime_state_.mounted_root_ && BuildPointerRoute(*runtime_state_.mounted_root_, event.position, route)
-          ? runtime_state_.owner_.ResolvePointerFocusTarget(route)
-          : std::nullopt;
+  // A move or recomposition can change the route before touch focus commits.
+  std::optional<std::uint64_t> released;
+  if (runtime_state_.mounted_root_ && BuildPointerPressRoute(*runtime_state_.mounted_root_, event.position, route)) {
+    if (PreventsFocusChange(route)) {
+      return false;
+    }
+    released = runtime_state_.owner_.ResolvePointerFocusTarget(route);
+  }
   if (released != pending) {
     return false;
   }
@@ -2179,7 +2196,7 @@ void detail::PointerInteraction::HandlePointerDown(const PointerEvent& event) {
   const bool primary = initiating_button == PointerButton::Primary && !HasMultipleButtons(pressed_buttons);
   const bool secondary = initiating_button == PointerButton::Secondary && !HasMultipleButtons(pressed_buttons);
   std::vector<detail::MountedNode*> route;
-  const auto build_route = secondary ? BuildContextMenuRoute : BuildPointerRoute;
+  const auto build_route = secondary ? BuildContextMenuRoute : BuildPointerPressRoute;
   if (!build_route(*runtime_state_.mounted_root_, event.position, route) &&
       (event.device_kind != PointerDeviceKind::Touch || initiating_button != PointerButton::Primary)) {
     return;
@@ -2187,17 +2204,13 @@ void detail::PointerInteraction::HandlePointerDown(const PointerEvent& event) {
   if (!primary) {
     runtime_state_.text_->ResetSelectionGesture();
   }
-  if (primary) {
-    for (detail::MountedNode* node : route) {
-      if (IsScrollContainer(*node)) {
-        StopScrollNodeMotion(*node);
-      }
-    }
-  }
 
   PointerSession session;
   session.route.reserve(route.size());
-  for (const detail::MountedNode* node : route) {
+  for (detail::MountedNode* node : route) {
+    if (primary && IsScrollContainer(*node)) {
+      session.interrupted_momentum |= StopScrollNodeMotion(*node);
+    }
     session.route.push_back(node->identity);
   }
   session.down_position = event.position;
@@ -2211,9 +2224,7 @@ void detail::PointerInteraction::HandlePointerDown(const PointerEvent& event) {
     RecordScrollVelocitySample(session, event.position, timestamp);
   }
   std::optional<std::uint64_t> focus_target;
-  if (primary && std::ranges::none_of(route, [](const detail::MountedNode* node) {
-        return node->preserve_pointer_focus;
-      })) {
+  if (primary && !PreventsFocusChange(route)) {
     focus_target = runtime_state_.owner_.ResolvePointerFocusTarget(route);
     if (event.device_kind == PointerDeviceKind::Touch) {
       session.focus_pending = true;
@@ -2483,13 +2494,9 @@ void detail::PointerInteraction::HandlePointerCancel(const PointerEvent& event) 
   if (captured == pointer_sessions_.end()) {
     return;
   }
-  const PointerSession* session = &captured->second;
-  if (!captured->second.quarantined) {
-    CancelPointerSession(captured->second, event);
-  }
-  captured = pointer_sessions_.find(event.pointer_id);
-  if (captured != pointer_sessions_.end() && &captured->second == session) {
-    pointer_sessions_.erase(captured);
+  auto cancelled = pointer_sessions_.extract(captured);
+  if (!cancelled.mapped().quarantined) {
+    CancelPointerSession(cancelled.mapped(), event);
   }
 }
 
@@ -2509,12 +2516,18 @@ void detail::PointerInteraction::HandlePointerUp(const PointerEvent& event) {
   session.pressed_buttons = event.pressed_buttons;
   const bool final_release = session.pressed_buttons == PointerButton::None;
   if (!session.chorded &&
-      (session.pressed_buttons != PointerButton::None || event.changed_button != session.initiating_button) &&
-      !BeginPointerChord(session, event)) {
-    if (final_release) {
-      pointer_sessions_.erase(captured);
+      (session.pressed_buttons != PointerButton::None || event.changed_button != session.initiating_button)) {
+    const bool chord_started = BeginPointerChord(session, event);
+    captured = pointer_sessions_.find(event.pointer_id);
+    if (captured == pointer_sessions_.end() || &captured->second != &session) {
+      return;
     }
-    return;
+    if (!chord_started) {
+      if (final_release) {
+        pointer_sessions_.erase(captured);
+      }
+      return;
+    }
   }
   if (captured->second.quarantined) {
     if (final_release) {
@@ -2542,6 +2555,13 @@ void detail::PointerInteraction::HandlePointerUp(const PointerEvent& event) {
     return;
   }
 
+  // Wait until release so a drag, long press or transform can still claim the touch.
+  if (session.device_kind == PointerDeviceKind::Touch && session.interrupted_momentum && !session.owner) {
+    auto stopped = pointer_sessions_.extract(captured);
+    CancelPointerSession(stopped.mapped(), event);
+    return;
+  }
+
   // Selection updates may cancel this sequence or start another with the same pointer ID.
   const auto continue_release = [&] {
     captured = pointer_sessions_.find(event.pointer_id);
@@ -2558,13 +2578,18 @@ void detail::PointerInteraction::HandlePointerUp(const PointerEvent& event) {
   std::array<std::optional<float>, 2> scroll_velocity;
   std::optional<std::uint64_t> scroll_origin;
   if (const std::optional<std::size_t> owner = RecognitionOwnerIndex(session)) {
-    PointerRecognition& recognition = session.recognitions[*owner];
-    if (auto* scroll = std::get_if<ScrollRecognitionState>(&recognition.state)) {
+    if (auto* scroll = std::get_if<ScrollRecognitionState>(&session.recognitions[*owner].state)) {
       if (scroll->both_axes) {
         scroll_origin = scroll->node_identity;
       }
-      for (Axis axis : ScrollAxes(scroll->axis, scroll->both_axes)) {
-        const bool settling = FinishDragScroll(*scroll, axis, ScrollPhase::End);
+      const Axis scroll_axis = scroll->axis;
+      const bool both_axes = scroll->both_axes;
+      for (Axis axis : ScrollAxes(scroll_axis, both_axes)) {
+        auto& active_scroll = std::get<ScrollRecognitionState>(session.recognitions[*owner].state);
+        const bool settling = FinishDragScroll(active_scroll, axis, ScrollPhase::End);
+        if (!continue_release()) {
+          return;
+        }
         if (!settling && session.device_kind == PointerDeviceKind::Touch) {
           scroll_velocity[ScrollAxisIndex(axis)] = EstimateScrollVelocity(session, axis, runtime_state_.owner_.Now());
         }
@@ -2604,10 +2629,13 @@ void detail::PointerInteraction::HandlePointerUp(const PointerEvent& event) {
         return;
       }
       if (decision == GestureDecision::Accept) {
-        if (!AcceptPointerRecognition(session, index, event) || !continue_release()) {
+        const bool accepted = AcceptPointerRecognition(session, index, event);
+        if (!continue_release()) {
           return;
         }
-        break;
+        if (accepted) {
+          break;
+        }
       }
       session.recognitions[index].active = false;
     }
@@ -2656,8 +2684,12 @@ void detail::PointerInteraction::HandlePointerUp(const PointerEvent& event) {
           return;
         }
         if (decision == GestureDecision::Accept) {
-          if (!AcceptPointerRecognition(session, index, event) || !continue_release()) {
+          const bool accepted = AcceptPointerRecognition(session, index, event);
+          if (!continue_release()) {
             return;
+          }
+          if (!accepted) {
+            break;
           }
           if (const auto* tap = std::get_if<TapRecognitionState>(&session.recognitions[index].state)) {
             TapRecognitionState tap_copy = *tap;

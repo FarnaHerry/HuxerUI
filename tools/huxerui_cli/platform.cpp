@@ -283,6 +283,18 @@ void PlatformDriver::ValidateBuildAbis(const PlatformCommandContext&) const {}
 
 void PlatformDriver::VerifyBuildAbis(const PlatformCommandContext&) const {}
 
+std::vector<ProcessCommand> PlatformDriver::LibraryBuildCommands(const PlatformCommandContext& context) const {
+  // Desktop BuildCommands validate application installer tools (hdiutil, appimagetool, WiX) when context.package is
+  // true, and library CMakeLists.txt projects do not consume HUXERUI_PACKAGE.
+  PlatformCommandContext library_context = context;
+  library_context.package = false;
+  std::vector<ProcessCommand> commands = BuildCommands(library_context);
+  if (!commands.empty()) {
+    std::erase(commands.front().arguments, "-DHUXERUI_PACKAGE=OFF");
+  }
+  return commands;
+}
+
 std::vector<ProcessCommand> PlatformDriver::OpenCommands(const PlatformCommandContext&) const {
   throw std::logic_error("platform does not support opening a development project: " + std::string(Id()));
 }

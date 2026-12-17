@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 if (CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-    project(huxerui_cli VERSION 0.7.1 LANGUAGES CXX)
+    project(huxerui_cli VERSION 0.8.0 LANGUAGES CXX)
 endif ()
 
 include("${CMAKE_CURRENT_LIST_DIR}/../../3dparty/cmrc/CMakeRC.cmake")
@@ -38,6 +38,8 @@ cmrc_add_resource_library(huxerui_cli_installer_resources
 
 add_library(huxerui_cli_core STATIC
         cli.cpp
+        ios_signing.cpp
+        library_package.cpp
         platform.cpp
         platform/android.cpp
         platform/ios.cpp
@@ -83,6 +85,26 @@ target_compile_options(huxerui_cli PRIVATE
         "$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wextra>"
         "$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wpedantic>"
 )
+option(HUXERUI_CLI_STATIC_RUNTIME
+        "Link the HuxerUI CLI against static C++ runtime libraries on Windows (MSVC) and Linux"
+        ON
+)
+
+if (HUXERUI_CLI_STATIC_RUNTIME)
+    if (MSVC AND NOT CMAKE_MSVC_RUNTIME_LIBRARY)
+        set_target_properties(
+                huxerui_cli
+                huxerui_cli_core
+                huxerui_cli_template_resources
+                huxerui_cli_installer_resources
+                PROPERTIES
+                MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+        )
+    elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_link_options(huxerui_cli PRIVATE -static-libstdc++ -static-libgcc)
+    endif ()
+endif ()
+
 set_target_properties(huxerui_cli PROPERTIES
         CXX_EXTENSIONS OFF
         OUTPUT_NAME "huxerui"

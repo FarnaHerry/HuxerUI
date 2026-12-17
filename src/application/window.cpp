@@ -8,6 +8,7 @@
 #include <huxerui/modifier.h>
 
 #include "huxerui_builtin_resources.h"
+#include "io/data_internal.h"
 #include "runtime/runtime_text_internal.h"
 #include "runtime/ui_window_internal.h"
 #include "window_internal.h"
@@ -18,42 +19,6 @@
 namespace huxerui {
 
 namespace detail {
-
-void ValidateWindowOptions(const WindowOptions& options) {
-  if (!std::isfinite(options.initial_size.width) || options.initial_size.width <= 0.0F ||
-      !std::isfinite(options.initial_size.height) || options.initial_size.height <= 0.0F) {
-    throw std::invalid_argument("HuxerUI initial window size must be finite and positive");
-  }
-  if (options.initial_position &&
-      (!std::isfinite(options.initial_position->x) || !std::isfinite(options.initial_position->y))) {
-    throw std::invalid_argument("HuxerUI initial window position must be finite");
-  }
-  if (options.minimum_size &&
-      (!std::isfinite(options.minimum_size->width) || options.minimum_size->width <= 0.0F ||
-       !std::isfinite(options.minimum_size->height) || options.minimum_size->height <= 0.0F)) {
-    throw std::invalid_argument("HuxerUI minimum window size must be finite and positive");
-  }
-  if (options.content_mode != WindowContentMode::SafeArea && options.content_mode != WindowContentMode::EdgeToEdge) {
-    throw std::invalid_argument("HuxerUI window content mode is invalid");
-  }
-  if (options.chrome_mode != WindowChromeMode::System && options.chrome_mode != WindowChromeMode::Custom &&
-      options.chrome_mode != WindowChromeMode::None) {
-    throw std::invalid_argument("HuxerUI window chrome mode is invalid");
-  }
-  if (options.keyboard_avoidance != KeyboardAvoidance::Resize &&
-      options.keyboard_avoidance != KeyboardAvoidance::Overlay) {
-    throw std::invalid_argument("HuxerUI keyboard avoidance mode is invalid");
-  }
-  if (!std::isfinite(options.title_bar_height) || options.title_bar_height <= 0.0F) {
-    throw std::invalid_argument("HuxerUI window title-bar height must be finite and positive");
-  }
-  if (options.presentation != WindowPresentation::Standard && options.presentation != WindowPresentation::Utility) {
-    throw std::invalid_argument("HuxerUI window presentation is invalid");
-  }
-  if (options.transparent_surface && options.presentation != WindowPresentation::Utility) {
-    throw std::invalid_argument("HuxerUI transparent surfaces require utility presentation");
-  }
-}
 
 int ResolveWindowPositionCoordinate(double coordinate, int minimum, int maximum) {
   const double rounded = std::round(coordinate);
@@ -233,6 +198,67 @@ bool IsValidSystemBarsAppearance(const SystemBarsAppearance& appearance) noexcep
          valid_brightness(appearance.status_bar_content) && valid_brightness(appearance.navigation_bar_content);
 }
 
+void ValidatePositiveWindowSize(Size size, const char* label) {
+  if (!std::isfinite(size.width) || size.width <= 0.0F || !std::isfinite(size.height) || size.height <= 0.0F) {
+    throw std::invalid_argument(label);
+  }
+}
+
+void ValidateWindowTitle(std::string_view title) {
+  if (title.find('\0') != std::string_view::npos || !IsValidUtf8(title)) {
+    throw std::invalid_argument("HuxerUI window title must be valid UTF-8 without null characters");
+  }
+}
+
+void ValidateWindowPosition(Point position) {
+  if (!std::isfinite(position.x) || !std::isfinite(position.y)) {
+    throw std::invalid_argument("HuxerUI window position must be finite");
+  }
+}
+
+void ValidateWindowOptions(const WindowOptions& window_options) {
+  ValidateWindowTitle(window_options.title);
+  ValidatePositiveWindowSize(window_options.initial_size, "HuxerUI initial window size must be finite and positive");
+  if (window_options.minimum_size.has_value()) {
+    ValidatePositiveWindowSize(*window_options.minimum_size, "HuxerUI minimum window size must be finite and positive");
+  }
+  if (window_options.maximum_size.has_value()) {
+    ValidatePositiveWindowSize(*window_options.maximum_size, "HuxerUI maximum window size must be finite and positive");
+  }
+  if (window_options.minimum_size.has_value() && window_options.maximum_size.has_value() &&
+      (window_options.minimum_size->width > window_options.maximum_size->width ||
+       window_options.minimum_size->height > window_options.maximum_size->height)) {
+    throw std::invalid_argument("HuxerUI minimum window size must not exceed maximum window size");
+  }
+  if (window_options.initial_position.has_value()) {
+    ValidateWindowPosition(*window_options.initial_position);
+    if (window_options.center_on_open) {
+      throw std::invalid_argument("HuxerUI window cannot set both initial_position and center_on_open");
+    }
+  }
+  if (window_options.content_mode != WindowContentMode::SafeArea &&
+      window_options.content_mode != WindowContentMode::EdgeToEdge) {
+    throw std::invalid_argument("HuxerUI window content mode is invalid");
+  }
+  if (window_options.chrome_mode != WindowChromeMode::System &&
+      window_options.chrome_mode != WindowChromeMode::Custom && window_options.chrome_mode != WindowChromeMode::None) {
+    throw std::invalid_argument("HuxerUI window chrome mode is invalid");
+  }
+  if (window_options.keyboard_avoidance != KeyboardAvoidance::Resize &&
+      window_options.keyboard_avoidance != KeyboardAvoidance::Overlay) {
+    throw std::invalid_argument("HuxerUI keyboard avoidance mode is invalid");
+  }
+  if (!std::isfinite(window_options.title_bar_height) || window_options.title_bar_height <= 0.0F) {
+    throw std::invalid_argument("HuxerUI window title-bar height must be finite and positive");
+  }
+  if (window_options.presentation != WindowPresentation::Standard &&
+      window_options.presentation != WindowPresentation::Utility) {
+    throw std::invalid_argument("HuxerUI window presentation is invalid");
+  }
+  if (window_options.transparent_surface && window_options.presentation != WindowPresentation::Utility) {
+    throw std::invalid_argument("HuxerUI transparent surfaces require utility presentation");
+  }
+}
 void ValidateWindowSupport(const WindowOptions& options, const WindowCapabilities& support) {
   if (options.transparent_background && !support.transparent_background) {
     throw std::runtime_error("HuxerUI host does not support transparent window backgrounds");
@@ -268,6 +294,8 @@ void WindowService::Attach(UiWindow& ui_window) {
 void WindowService::Disconnect() noexcept {
   if (!ui_window_) return;
   UpdateKeyboardBounds(std::nullopt);
+  UpdatePosition(std::nullopt);
+  UpdateDisplay(std::nullopt);
   if (session_command_) {
     lifecycle_state_ = WindowLifecycleState::Background;
   } else {
@@ -309,6 +337,128 @@ bool WindowService::IsFullscreen() const {
   return IsOpen() && fullscreen_.Get();
 }
 
+std::string WindowService::Title() const {
+  return IsOpen() ? title_.Get() : std::string{};
+}
+
+bool WindowService::SetTitle(std::string title) {
+  ValidateWindowTitle(title);
+  if (!ui_window_ || !IsOpen()) return false;
+  ExecutionGuard guard(InternalAccess::WindowExecution(*ui_window_));
+  if (!ui_window_->SetWindowTitle(title)) return false;
+  if (title_.Get() != title) {
+    title_ = std::move(title);
+  }
+  return true;
+}
+
+void WindowService::UpdateTitle(std::string title) {
+  if (title_.Get() != title) {
+    title_ = std::move(title);
+  }
+}
+
+bool WindowService::IsMaximized() const {
+  return IsOpen() && maximized_.Get();
+}
+
+void WindowService::UpdateMaximized(bool maximized) {
+  if (maximized_.Get() != maximized) {
+    maximized_ = maximized;
+  }
+}
+
+bool WindowService::IsMinimized() const {
+  return IsOpen() && minimized_.Get();
+}
+
+void WindowService::UpdateMinimized(bool minimized) {
+  if (minimized_.Get() != minimized) {
+    minimized_ = minimized;
+  }
+}
+
+Size WindowService::ClientSize() const {
+  return IsOpen() ? client_size_.Get() : Size{};
+}
+
+void WindowService::UpdateClientSize(Size size) {
+  if (client_size_.Get() != size) {
+    client_size_ = size;
+  }
+}
+
+bool WindowService::SetClientSize(Size size) {
+  ValidatePositiveWindowSize(size, "HuxerUI window client size must be finite and positive");
+  if (!ui_window_ || !IsOpen() || maximized_.Get() || fullscreen_.Get()) return false;
+  ExecutionGuard guard(InternalAccess::WindowExecution(*ui_window_));
+  return ui_window_->SetWindowClientSize(size);
+}
+
+bool WindowService::SetMinimumSize(std::optional<Size> size) {
+  if (size.has_value()) {
+    ValidatePositiveWindowSize(*size, "HuxerUI minimum window size must be finite and positive");
+  }
+  if (!ui_window_ || !IsOpen()) return false;
+  ExecutionGuard guard(InternalAccess::WindowExecution(*ui_window_));
+  return ui_window_->SetWindowMinimumSize(size);
+}
+
+bool WindowService::SetMaximumSize(std::optional<Size> size) {
+  if (size.has_value()) {
+    ValidatePositiveWindowSize(*size, "HuxerUI maximum window size must be finite and positive");
+  }
+  if (!ui_window_ || !IsOpen()) return false;
+  ExecutionGuard guard(InternalAccess::WindowExecution(*ui_window_));
+  return ui_window_->SetWindowMaximumSize(size);
+}
+
+bool WindowService::SetResizable(bool resizable) {
+  if (!ui_window_ || !IsOpen()) return false;
+  ExecutionGuard guard(InternalAccess::WindowExecution(*ui_window_));
+  if (!ui_window_->SetWindowResizable(resizable)) return false;
+  if (ui_window_->state_->window_->resizable != resizable) {
+    ui_window_->state_->window_->resizable = resizable;
+    if (ui_window_->state_->window_->chrome_mode == WindowChromeMode::Custom && ui_window_->state_->mounted_root_) {
+      ui_window_->ReconcileWindowControls();
+    }
+  }
+  return true;
+}
+
+std::optional<Point> WindowService::Position() const {
+  return IsOpen() ? position_.Get() : std::nullopt;
+}
+
+void WindowService::UpdatePosition(std::optional<Point> position) {
+  if (position_.Get() != position) {
+    position_ = position;
+  }
+}
+
+bool WindowService::SetPosition(Point position) {
+  ValidateWindowPosition(position);
+  if (!ui_window_ || !IsOpen() || maximized_.Get() || fullscreen_.Get()) return false;
+  ExecutionGuard guard(InternalAccess::WindowExecution(*ui_window_));
+  return ui_window_->SetWindowPosition(position);
+}
+
+bool WindowService::Center() {
+  if (!ui_window_ || !IsOpen() || maximized_.Get() || fullscreen_.Get()) return false;
+  ExecutionGuard guard(InternalAccess::WindowExecution(*ui_window_));
+  return ui_window_->CenterWindow();
+}
+
+std::optional<DisplayInfo> WindowService::CurrentDisplay() const {
+  return IsOpen() ? current_display_.Get() : std::nullopt;
+}
+
+void WindowService::UpdateDisplay(std::optional<DisplayInfo> display) {
+  if (current_display_.Get() != display) {
+    current_display_ = std::move(display);
+  }
+}
+
 void WindowService::Open() {
   open_ = true;
 }
@@ -320,13 +470,6 @@ void WindowService::BeginClose() {
 
 WindowLifecycleState WindowService::LifecycleState() const {
   return lifecycle_state_.Get();
-}
-
-std::optional<Point> WindowService::Position() const {
-  if (ui_window_ == nullptr) {
-    return std::nullopt;
-  }
-  return ui_window_->WindowScreenOrigin();
 }
 
 void WindowService::UpdateLifecycleState(WindowLifecycleState state) {
@@ -790,22 +933,6 @@ WindowNativeCapabilities WindowHandle::Capabilities() const {
   return window ? window->NativeWindowCapabilities() : WindowNativeCapabilities{};
 }
 
-WindowRequestResult WindowHandle::SetPosition(Point position) const {
-  if (!std::isfinite(position.x) || !std::isfinite(position.y)) {
-    throw std::invalid_argument("HuxerUI window position must be finite");
-  }
-  auto* window = service_->NativeWindow();
-  return window ? window->RequestWindowPosition(position) : WindowRequestResult::Disconnected;
-}
-
-WindowRequestResult WindowHandle::SetClientSize(Size size) const {
-  if (!std::isfinite(size.width) || size.width <= 0.0F || !std::isfinite(size.height) || size.height <= 0.0F) {
-    throw std::invalid_argument("HuxerUI window client size must be finite and positive");
-  }
-  auto* window = service_->NativeWindow();
-  return window ? window->RequestWindowSize(size) : WindowRequestResult::Disconnected;
-}
-
 WindowRequestResult WindowHandle::BeginMove() const {
   auto* window = service_->NativeWindow();
   return window ? window->RequestWindowMove() : WindowRequestResult::Disconnected;
@@ -814,6 +941,30 @@ WindowRequestResult WindowHandle::BeginMove() const {
 std::optional<Rect> WindowHandle::WorkArea() const {
   const auto* window = service_->NativeWindow();
   return window ? window->WindowWorkArea() : std::nullopt;
+}
+
+std::string WindowHandle::Title() const {
+  return service_->Title();
+}
+
+bool WindowHandle::IsMaximized() const {
+  return service_->IsMaximized();
+}
+
+bool WindowHandle::IsMinimized() const {
+  return service_->IsMinimized();
+}
+
+Size WindowHandle::ClientSize() const {
+  return service_->ClientSize();
+}
+
+std::optional<Point> WindowHandle::Position() const {
+  return service_->Position();
+}
+
+std::optional<DisplayInfo> WindowHandle::CurrentDisplay() const {
+  return service_->CurrentDisplay();
 }
 
 WindowLifecycleState WindowHandle::LifecycleState() const {
@@ -879,6 +1030,34 @@ bool WindowHandle::SetPointerPassThrough(bool enabled) const {
   return service_->SetPointerPassThrough(enabled);
 }
 
+bool WindowHandle::SetTitle(std::string title) const {
+  return service_->SetTitle(std::move(title));
+}
+
+bool WindowHandle::SetClientSize(Size size) const {
+  return service_->SetClientSize(size);
+}
+
+bool WindowHandle::SetMinimumSize(std::optional<Size> size) const {
+  return service_->SetMinimumSize(size);
+}
+
+bool WindowHandle::SetMaximumSize(std::optional<Size> size) const {
+  return service_->SetMaximumSize(size);
+}
+
+bool WindowHandle::SetResizable(bool resizable) const {
+  return service_->SetResizable(resizable);
+}
+
+bool WindowHandle::SetPosition(Point position) const {
+  return service_->SetPosition(position);
+}
+
+bool WindowHandle::Center() const {
+  return service_->Center();
+}
+
 void WindowHandle::Minimize() const {
   service_->Request(WindowCommand::Minimize);
 }
@@ -901,10 +1080,6 @@ void WindowHandle::SetFullscreen(bool fullscreen) const {
 
 void WindowHandle::Close() const {
   service_->Request(WindowCommand::Close);
-}
-
-std::optional<Point> WindowHandle::Position() const {
-  return service_->Position();
 }
 
 std::function<void()>

@@ -189,6 +189,12 @@ BottomSheetStyle FlatBottomSheetStyle(const ThemeSpec& theme) {
   };
 }
 
+PopupStyle FlatPopupStyle(const ThemeSpec&) {
+  return {
+      .motion = std::nullopt,
+  };
+}
+
 MenuStyle FlatMenuStyle(const ThemeSpec& theme) {
   Color separator = theme.colors.on_surface;
   separator.alpha *= 0.12F;
@@ -318,6 +324,7 @@ ThemeDefinition FlatDefinition(ThemeSpec theme) {
   definition.Set(FlatTooltipStyle(theme));
   definition.Set(FlatDialogStyle(theme));
   definition.Set(FlatBottomSheetStyle(theme));
+  definition.Set(FlatPopupStyle(theme));
   definition.Set(FlatMenuStyle(theme));
   definition.Set(FlatNavigationStyle(theme));
   definition.Set(FlatTopAppBarStyle(theme));
@@ -843,6 +850,73 @@ SliderStyle MaterialSliderStyle(const ThemeSpec& theme) {
   };
 }
 
+SpinBoxStyle MaterialSpinBoxStyle(const ThemeSpec& theme) {
+  Color disabled = theme.colors.on_surface;
+  disabled.alpha *= 0.38F;
+  Color hover_bg = theme.colors.on_surface;
+  hover_bg.alpha *= 0.08F;
+  Color press_bg = theme.colors.on_surface;
+  press_bg.alpha *= 0.12F;
+  Color divider = theme.colors.outline;
+  divider.alpha *= 0.4F;
+  return {
+      .variant = TextFieldVariant::Filled,
+      .button_placement = SpinBoxButtonPlacement::Compact,
+      .minimum_height = 44.0F,
+      .padding = EdgeInsets::Symmetric(12.0F, 8.0F),
+      .button_width = 28.0F,
+      .split_button_width = 38.0F,
+      .icon_size = 12.0F,
+      .affix_spacing = 6.0F,
+      .button_foreground = theme.colors.on_surface_variant,
+      .hovered_button_foreground = theme.colors.on_surface,
+      .pressed_button_foreground = theme.colors.primary,
+      .disabled_button_foreground = disabled,
+      .button_hover_background = hover_bg,
+      .button_press_background = press_bg,
+      .divider = divider,
+      .affix_foreground = theme.colors.on_surface_variant,
+      .disabled_affix_foreground = disabled,
+      .repeat_delay = 0.4,
+      .repeat_interval = 0.075,
+  };
+}
+
+BreadcrumbStyle MaterialBreadcrumbStyle(const ThemeSpec& theme) {
+  Color disabled = theme.colors.on_surface;
+  disabled.alpha *= 0.38F;
+  Color hover_bg = theme.colors.primary;
+  hover_bg.alpha *= 0.08F;
+  Color press_bg = theme.colors.primary;
+  press_bg.alpha *= 0.14F;
+  Color separator = theme.colors.on_surface_variant;
+  separator.alpha *= 0.55F;
+  return {
+      .item_text_style = TextStyle{
+          Font::FromFamily(theme.typography.family, theme.typography.body_medium),
+          theme.colors.on_surface_variant,
+      },
+      .current_text_style = TextStyle{
+          Font::FromFamily(theme.typography.family, theme.typography.body_medium).WithWeight(FontWeight::Medium),
+          theme.colors.on_surface,
+      },
+      .hovered_foreground = theme.colors.on_surface,
+      .disabled_foreground = disabled,
+      .hover_background = hover_bg,
+      .press_background = press_bg,
+      .separator_color = separator,
+      .minimum_item_height = 32.0F,
+      .item_padding = EdgeInsets::Symmetric(10.0F, 6.0F),
+      .icon_spacing = 6.0F,
+      .icon_size = 14.0F,
+      .separator_size = 12.0F,
+      .item_spacing = 2.0F,
+      .maximum_item_width = 220.0F,
+      .item_corner_radii = CornerRadii{theme.shapes.small},
+      .indication = MaterialIndication(theme.colors.primary, theme),
+  };
+}
+
 ScrollBarStyle MaterialScrollBarStyle(const ThemeSpec& theme) {
   Color thumb = theme.colors.on_surface;
   thumb.alpha *= 0.38F;
@@ -987,6 +1061,16 @@ BottomSheetStyle MaterialBottomSheetStyle(const ThemeSpec& theme) {
       .maximum_width = 640.0F,
       .enter = TweenSpec{.duration = theme.motion.slow},
       .exit = TweenSpec{.duration = theme.motion.normal},
+  };
+}
+
+PopupStyle MaterialPopupStyle(const ThemeSpec& theme) {
+  return {
+      .motion = PresentationMotion{
+          .initial_scale = 0.96F,
+          .enter = TweenSpec{.duration = theme.motion.fast},
+          .exit = TweenSpec{.duration = theme.motion.fast},
+      },
   };
 }
 
@@ -1136,12 +1220,15 @@ ThemeDefinition MaterialDefinition(ThemeSpec theme) {
   definition.Set(MaterialRefreshBoxStyle(theme));
   definition.Set(MaterialProgressBarStyle(theme));
   definition.Set(MaterialSliderStyle(theme));
+  definition.Set(MaterialSpinBoxStyle(theme));
+  definition.Set(MaterialBreadcrumbStyle(theme));
   definition.Set(MaterialScrollBarStyle(theme));
   definition.Set(MaterialToastStyle(theme));
   definition.Set(MaterialSnackBarStyle(theme));
   definition.Set(MaterialTooltipStyle(theme));
   definition.Set(MaterialDialogStyle(theme));
   definition.Set(MaterialBottomSheetStyle(theme));
+  definition.Set(MaterialPopupStyle(theme));
   definition.Set(MaterialMenuStyle(theme));
   definition.Set(MaterialNavigationStyle(theme));
   definition.Set(MaterialTopAppBarStyle(theme));
@@ -1780,6 +1867,73 @@ SliderStyle DefaultSliderStyle(const ThemeSpec& theme) {
   };
 }
 
+SpinBoxStyle DefaultSpinBoxStyle(const ThemeSpec& theme) {
+  Color disabled = theme.colors.on_surface;
+  disabled.alpha *= theme.interactions.disabled_opacity;
+  Color hover_bg = theme.colors.on_surface;
+  hover_bg.alpha *= 0.06F;
+  Color press_bg = theme.colors.on_surface;
+  press_bg.alpha *= 0.12F;
+  Color divider = theme.colors.on_surface;
+  divider.alpha *= 0.24F;
+  return {
+      .variant = TextFieldVariant::Outlined,
+      .button_placement = SpinBoxButtonPlacement::Compact,
+      .minimum_height = 36.0F,
+      .padding = EdgeInsets::Symmetric(10.0F, 6.0F),
+      .button_width = 26.0F,
+      .split_button_width = 34.0F,
+      .icon_size = 12.0F,
+      .affix_spacing = 6.0F,
+      .button_foreground = theme.colors.on_surface_variant,
+      .hovered_button_foreground = theme.colors.on_surface,
+      .pressed_button_foreground = theme.colors.on_surface,
+      .disabled_button_foreground = disabled,
+      .button_hover_background = hover_bg,
+      .button_press_background = press_bg,
+      .divider = divider,
+      .affix_foreground = theme.colors.on_surface_variant,
+      .disabled_affix_foreground = disabled,
+      .repeat_delay = 0.4,
+      .repeat_interval = 0.075,
+  };
+}
+
+BreadcrumbStyle DefaultBreadcrumbStyle(const ThemeSpec& theme) {
+  Color disabled = theme.colors.on_surface;
+  disabled.alpha *= theme.interactions.disabled_opacity;
+  Color hover_bg = theme.colors.on_surface;
+  hover_bg.alpha *= 0.06F;
+  Color press_bg = theme.colors.on_surface;
+  press_bg.alpha *= 0.11F;
+  Color separator = theme.colors.on_surface_variant;
+  separator.alpha *= 0.55F;
+  return {
+      .item_text_style = TextStyle{
+          Font::FromFamily(theme.typography.family, theme.typography.body_medium),
+          theme.colors.on_surface_variant,
+      },
+      .current_text_style = TextStyle{
+          Font::FromFamily(theme.typography.family, theme.typography.body_medium).WithWeight(FontWeight::Medium),
+          theme.colors.on_surface,
+      },
+      .hovered_foreground = theme.colors.on_surface,
+      .disabled_foreground = disabled,
+      .hover_background = hover_bg,
+      .press_background = press_bg,
+      .separator_color = separator,
+      .minimum_item_height = 28.0F,
+      .item_padding = EdgeInsets::Symmetric(8.0F, 4.0F),
+      .icon_spacing = 6.0F,
+      .icon_size = 14.0F,
+      .separator_size = 12.0F,
+      .item_spacing = 2.0F,
+      .maximum_item_width = 220.0F,
+      .item_corner_radii = CornerRadii{theme.shapes.extra_small},
+      .indication = std::nullopt,
+  };
+}
+
 } // namespace detail
 
 TextStyle TextStyle::Default() {
@@ -1862,6 +2016,14 @@ SliderStyle SliderStyle::Default() {
   return detail::DefaultSliderStyle(ThemeSpec::Default());
 }
 
+SpinBoxStyle SpinBoxStyle::Default() {
+  return detail::DefaultSpinBoxStyle(ThemeSpec::Default());
+}
+
+BreadcrumbStyle BreadcrumbStyle::Default() {
+  return detail::DefaultBreadcrumbStyle(ThemeSpec::Default());
+}
+
 ToastStyle ToastStyle::Default() {
   return FlatToastStyle(FlatLightThemeSpec());
 }
@@ -1880,6 +2042,10 @@ DialogStyle DialogStyle::Default() {
 
 BottomSheetStyle BottomSheetStyle::Default() {
   return FlatBottomSheetStyle(FlatLightThemeSpec());
+}
+
+PopupStyle PopupStyle::Default() {
+  return FlatPopupStyle(FlatLightThemeSpec());
 }
 
 MenuStyle MenuStyle::Default() {

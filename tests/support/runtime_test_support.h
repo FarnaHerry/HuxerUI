@@ -96,6 +96,7 @@ using huxerui::PopClipCommand;
 using huxerui::PopTransformCommand;
 using huxerui::PopupContext;
 using huxerui::PopupHandle;
+using huxerui::PopupStyle;
 using huxerui::ProgressBar;
 using huxerui::ProgressBarStyle;
 using huxerui::ProgressCircle;
@@ -552,6 +553,8 @@ public:
 
   ScrollPhysics ScrollDefaults() const noexcept override;
 
+  std::shared_ptr<huxerui::detail::ExternalOpenTransport> CreateExternalOpenTransport() override;
+
   std::shared_ptr<huxerui::detail::GlobalShortcutTransport> CreateGlobalShortcutTransport() override;
 
   std::shared_ptr<huxerui::detail::SystemTrayTransport> CreateSystemTrayTransport() override;
@@ -588,6 +591,7 @@ public:
   std::vector<TestPlatform*> created_windows;
   std::optional<GestureSettings> gesture_defaults;
   std::optional<ScrollPhysics> scroll_defaults;
+  std::shared_ptr<huxerui::detail::ExternalOpenTransport> external_open_transport;
   std::shared_ptr<huxerui::detail::GlobalShortcutTransport> global_shortcut_transport;
   std::shared_ptr<TestSystemTrayTransport> system_tray_transport;
   std::shared_ptr<TestPermissionTransport> permission_transport;

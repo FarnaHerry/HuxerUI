@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <memory>
 #include <optional>
 #include <span>
@@ -14,13 +15,16 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <type_traits>
 #include <variant>
 #include <vector>
 
 #include <huxerui/system.h>
+#include <huxerui/windows/platform_registry.h>
 
 #include "win32_application_internal.h"
+#include "win32_application_runner.h"
 #include "application/application_internal.h"
 
 #if !defined(HUXERUI_WINDOWS_7_COMPAT)
@@ -393,5 +397,328 @@ TEST_CASE("Win32NotificationTemplateChecksSizeAfterAddingActivationData") {
   REQUIRE_THROWS_AS(detail::BuildWin32NotificationXml(notification, provider), std::invalid_argument);
 }
 #endif
+
+TEST_CASE("Win32ExternalOpenReportsCapabilitiesAndRejectsMissingFiles") {
+  const std::shared_ptr<detail::ExternalOpenTransport> transport = detail::CreateWin32ExternalOpenTransport();
+  REQUIRE(transport != nullptr);
+  REQUIRE(transport->Capabilities() ==
+          ExternalOpenCapabilities{.can_open_uri = true, .can_open_file = true, .can_reveal_in_file_manager = true});
+
+  const File missing("C:/huxerui_nonexistent_path_for_external_open_test_12345.txt");
+  {
+    auto promise = std::make_shared<std::promise<bool>>();
+    std::future<bool> result = promise->get_future();
+    transport->OpenFile(missing, [promise](bool ok) { promise->set_value(ok); });
+    REQUIRE(result.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    REQUIRE_FALSE(result.get());
+  }
+  {
+    auto promise = std::make_shared<std::promise<bool>>();
+    std::future<bool> result = promise->get_future();
+    transport->RevealFile(missing, [promise](bool ok) { promise->set_value(ok); });
+    REQUIRE(result.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    REQUIRE_FALSE(result.get());
+  }
+}
+
+struct Win32GeometrySmokeState {
+  bool verified = false;
+  WindowCapabilities capabilities{};
+  std::vector<DisplayInfo> displays;
+  std::optional<DisplayInfo> current_display;
+  std::wstring native_title;
+  bool title_set = false;
+  bool size_set = false;
+  bool min_set = false;
+  bool max_set = false;
+  bool resizable_cleared = false;
+  bool resizable_restored = false;
+  bool position_set = false;
+  bool centered = false;
+  Size size_after_resize{};
+  std::optional<Point> position_after_move;
+};
+
+Win32GeometrySmokeState* active_win32_geometry_smoke = nullptr;
+
+View Win32GeometrySmokeApp() {
+  const auto app = UseApplication();
+  const auto window = UseWindow();
+  const auto tasks = UseApplicationTaskScope();
+  Lifecycle([app, window, tasks] {
+    tasks.Post([app, window] {
+      if (Win32GeometrySmokeState* state = active_win32_geometry_smoke) {
+        state->capabilities = app.WindowSupport();
+        state->displays = app.Displays();
+        const HWND hwnd = windows::GetPlatformWindow(window);
+        if (hwnd != nullptr) {
+          state->current_display = window.CurrentDisplay();
+          state->title_set = window.SetTitle("Win32 Updated");
+          wchar_t buffer[128]{};
+          const int length = GetWindowTextW(hwnd, buffer, static_cast<int>(std::size(buffer)));
+          if (length > 0) {
+            state->native_title.assign(buffer, static_cast<std::size_t>(length));
+          }
+          state->size_set = window.SetClientSize({560.0F, 380.0F});
+          state->size_after_resize = window.ClientSize();
+          state->min_set = window.SetMinimumSize(Size{360.0F, 260.0F});
+          state->max_set = window.SetMaximumSize(Size{960.0F, 720.0F});
+          state->resizable_cleared = window.SetResizable(false);
+          state->resizable_restored = window.SetResizable(true);
+          state->position_set = window.SetPosition({120.0F, 100.0F});
+          state->position_after_move = window.Position();
+          state->centered = window.Center();
+          state->verified = true;
+        }
+      }
+      app.Quit();
+    });
+    return [] {};
+  });
+  return Spacer();
+}
+
+TEST_CASE("Win32RuntimeSupportsWindowGeometryAndDisplays") {
+  Win32GeometrySmokeState state;
+  active_win32_geometry_smoke = &state;
+  const Application application(
+      Win32GeometrySmokeApp,
+      AppOptions{
+          .window =
+              {
+                  .title = "Win32 Initial",
+                  .initial_size = {480.0F, 320.0F},
+                  .minimum_size = Size{320.0F, 240.0F},
+                  .maximum_size = Size{1024.0F, 768.0F},
+                  .center_on_open = true,
+              },
+          .show_debug_overlay = false,
+      });
+
+  const int exit_code = detail::RunWin32PlatformApplication(application);
+  active_win32_geometry_smoke = nullptr;
+
+  REQUIRE(exit_code == 0);
+  REQUIRE(state.verified);
+  REQUIRE(state.capabilities.resize_control);
+  REQUIRE(state.capabilities.position_control);
+  REQUIRE_FALSE(state.displays.empty());
+  REQUIRE(state.current_display.has_value());
+  REQUIRE(state.current_display->scale_factor > 0.0F);
+  REQUIRE(state.title_set);
+  REQUIRE(state.native_title == L"Win32 Updated");
+  REQUIRE(state.size_set);
+  REQUIRE(state.size_after_resize.width == Catch::Approx(560.0F).margin(2.0F));
+  REQUIRE(state.size_after_resize.height == Catch::Approx(380.0F).margin(2.0F));
+  REQUIRE(state.min_set);
+  REQUIRE(state.max_set);
+  REQUIRE(state.resizable_cleared);
+  REQUIRE(state.resizable_restored);
+  REQUIRE(state.position_set);
+  REQUIRE(state.position_after_move.has_value());
+  REQUIRE(state.position_after_move->x == Catch::Approx(120.0F).margin(2.0F));
+  REQUIRE(state.position_after_move->y == Catch::Approx(100.0F).margin(2.0F));
+  REQUIRE(state.centered);
+}
+
+TEST_CASE("Win32SingleInstanceEncodingAndRelativePathNormalization") {
+  const std::vector<wchar_t> empty_payload = detail::EncodeWin32ApplicationArguments({}, true);
+  REQUIRE(empty_payload == std::vector<wchar_t>{L'\0', L'\0'});
+  REQUIRE_FALSE(detail::DecodeWin32ApplicationActivation(empty_payload, false).has_value());
+  const std::optional<ApplicationActivation> empty_decoded = detail::DecodeWin32ApplicationActivation(empty_payload, true);
+  REQUIRE(empty_decoded.has_value());
+  REQUIRE(std::holds_alternative<LaunchActivation>(*empty_decoded));
+
+  const std::vector<std::wstring> flag_arguments{L"--verbose"};
+  const std::vector<wchar_t> flag_payload = detail::EncodeWin32ApplicationArguments(flag_arguments, true);
+  REQUIRE_FALSE(detail::DecodeWin32ApplicationActivation(flag_payload, false).has_value());
+  const std::optional<ApplicationActivation> flag_decoded = detail::DecodeWin32ApplicationActivation(flag_payload, true);
+  REQUIRE(flag_decoded.has_value());
+  REQUIRE(std::holds_alternative<LaunchActivation>(*flag_decoded));
+
+  ActivationTemporaryDirectory temporary;
+  const fs::path file_path = temporary.Path() / L"sample.txt";
+  std::ofstream(file_path, std::ios::binary) << "hello";
+
+  struct CurrentDirectoryGuard {
+    fs::path previous;
+    ~CurrentDirectoryGuard() {
+      std::error_code error;
+      fs::current_path(previous, error);
+    }
+  } cwd_guard{fs::current_path()};
+  fs::current_path(temporary.Path());
+
+  const std::vector<std::wstring> raw_arguments{
+      L"sample.txt", L"missing.txt", file_path.wstring(), L"huxerui://open/42", L"--flag"};
+  const std::vector<std::wstring> normalized = detail::NormalizeWin32ForwardedArguments(raw_arguments);
+  REQUIRE(normalized.size() == 5);
+  REQUIRE(fs::path(normalized[0]).is_absolute());
+  REQUIRE(fs::equivalent(fs::path(normalized[0]), file_path));
+  REQUIRE(normalized[1] == L"missing.txt");
+  REQUIRE(fs::equivalent(fs::path(normalized[2]), file_path));
+  REQUIRE(normalized[3] == L"huxerui://open/42");
+  REQUIRE(normalized[4] == L"--flag");
+}
+
+TEST_CASE("Win32SingleInstanceLockSerializesOwnershipAndSupportsMove") {
+  static std::atomic<std::uint64_t> sequence = 0;
+  const std::wstring class_name = L"HuxerUI.SingleInstanceTest." + std::to_wstring(GetCurrentProcessId()) + L"." +
+                                  std::to_wstring(std::chrono::steady_clock::now().time_since_epoch().count()) + L"." +
+                                  std::to_wstring(sequence.fetch_add(1));
+  const std::wstring mutex_name = detail::Win32SingleInstanceMutexName(class_name);
+
+  detail::Win32SingleInstanceLock primary;
+  REQUIRE(primary.TryAcquire(mutex_name));
+  REQUIRE(primary.IsOwned());
+
+  detail::Win32SingleInstanceLock moved(std::move(primary));
+  REQUIRE_FALSE(primary.IsOwned());
+  REQUIRE(moved.IsOwned());
+
+  detail::Win32SingleInstanceLock reassigned;
+  reassigned = std::move(moved);
+  REQUIRE_FALSE(moved.IsOwned());
+  REQUIRE(reassigned.IsOwned());
+
+  bool contended = true;
+  std::thread contender([&] {
+    detail::Win32SingleInstanceLock secondary;
+    contended = secondary.TryAcquire(mutex_name);
+    REQUIRE_FALSE(secondary.IsOwned());
+  });
+  contender.join();
+  REQUIRE_FALSE(contended);
+
+  reassigned.Release();
+  REQUIRE_FALSE(reassigned.IsOwned());
+
+  bool acquired_after_release = false;
+  std::thread takeover([&] {
+    detail::Win32SingleInstanceLock next;
+    acquired_after_release = next.TryAcquire(mutex_name);
+    REQUIRE(next.IsOwned());
+  });
+  takeover.join();
+  REQUIRE(acquired_after_release);
+}
+
+TEST_CASE("Win32RuntimeSingleInstanceHoldsLockAndDeliversLaunchUrlAndFileActivations") {
+  ActivationTemporaryDirectory temporary;
+  const fs::path forwarded_file = temporary.Path() / L"forwarded.txt";
+  std::ofstream(forwarded_file, std::ios::binary) << "payload";
+  struct CurrentDirectoryGuard {
+    fs::path previous;
+    ~CurrentDirectoryGuard() {
+      std::error_code error;
+      fs::current_path(previous, error);
+    }
+  } cwd_guard{fs::current_path()};
+  fs::current_path(temporary.Path());
+
+  std::vector<std::string> observed;
+  std::atomic<bool> lock_held_during_run{false};
+  std::atomic<bool> launch_forwarded{false};
+  std::atomic<bool> url_forwarded{false};
+  std::atomic<bool> file_forwarded{false};
+  std::thread sender;
+
+  const Application application(
+      +[]() -> View { return Spacer(); },
+      AppOptions{
+          .window = {.title = "Win32 Single Instance", .initial_size = {320.0F, 240.0F}},
+          .show_debug_overlay = false,
+          .single_instance = true,
+          .application_hooks =
+              {
+                  [&](ApplicationContext& context) {
+                    context.OnActivation([&](ApplicationActivation activation) {
+                      if (std::holds_alternative<LaunchActivation>(activation)) {
+                        observed.emplace_back("launch");
+                      } else if (const auto* url = std::get_if<UrlActivation>(&activation)) {
+                        observed.push_back("url:" + url->url.ToString());
+                      } else if (const auto* files = std::get_if<FileActivation>(&activation)) {
+                        observed.push_back("file:" + (files->files.empty() ? std::string{} : files->files[0].Name()));
+                      }
+                      if (observed.size() >= 3) {
+                        UseApplication().Quit();
+                      }
+                    });
+                  },
+              },
+      });
+
+  const std::wstring class_name = detail::Win32ApplicationWindowClassName();
+  const std::wstring mutex_name = detail::Win32SingleInstanceMutexName(class_name);
+  const int exit_code = detail::RunWin32PlatformApplication(
+      application, [&](UiThreadDispatcher dispatcher, HWND) {
+        sender = std::thread([&, dispatcher = std::move(dispatcher)] {
+          detail::Win32SingleInstanceLock probe;
+          lock_held_during_run = !probe.TryAcquire(mutex_name);
+          launch_forwarded = detail::TryForwardWin32ApplicationActivation(class_name, {}, true);
+          const std::vector<std::wstring> url_args{L"huxerui://items/99"};
+          url_forwarded = detail::TryForwardWin32ApplicationActivation(class_name, url_args, true);
+          const std::vector<std::wstring> file_args{L"forwarded.txt"};
+          file_forwarded = detail::TryForwardWin32ApplicationActivation(class_name, file_args, true);
+          if (!launch_forwarded || !url_forwarded || !file_forwarded) {
+            dispatcher([] { UseApplication().Quit(); });
+          }
+        });
+      });
+
+  if (sender.joinable()) {
+    sender.join();
+  }
+  REQUIRE(exit_code == 0);
+  REQUIRE(lock_held_during_run.load());
+  REQUIRE(launch_forwarded.load());
+  REQUIRE(url_forwarded.load());
+  REQUIRE(file_forwarded.load());
+  REQUIRE(observed == std::vector<std::string>{"launch", "url:huxerui://items/99", "file:forwarded.txt"});
+
+  bool lock_released_after_exit = false;
+  std::thread post_exit_probe([&] {
+    detail::Win32SingleInstanceLock probe;
+    lock_released_after_exit = probe.TryAcquire(mutex_name);
+  });
+  post_exit_probe.join();
+  REQUIRE(lock_released_after_exit);
+}
+
+TEST_CASE("Win32RuntimeWithoutSingleInstanceRejectsForwardedLaunchActivation") {
+  std::atomic<int> activations{0};
+  std::atomic<bool> launch_accepted{true};
+  std::thread sender;
+
+  const Application application(
+      +[]() -> View { return Spacer(); },
+      AppOptions{
+          .window = {.title = "Win32 Multi Instance", .initial_size = {320.0F, 240.0F}},
+          .show_debug_overlay = false,
+          .single_instance = false,
+          .application_hooks =
+              {
+                  [&](ApplicationContext& context) {
+                    context.OnActivation([&](ApplicationActivation) { activations.fetch_add(1); });
+                  },
+              },
+      });
+
+  const std::wstring class_name = detail::Win32ApplicationWindowClassName();
+  const int exit_code = detail::RunWin32PlatformApplication(
+      application, [&](UiThreadDispatcher dispatcher, HWND) {
+        sender = std::thread([&, dispatcher = std::move(dispatcher)] {
+          launch_accepted = detail::TryForwardWin32ApplicationActivation(class_name, {}, true);
+          dispatcher([] { UseApplication().Quit(); });
+        });
+      });
+
+  if (sender.joinable()) {
+    sender.join();
+  }
+  REQUIRE(exit_code == 0);
+  REQUIRE_FALSE(launch_accepted.load());
+  REQUIRE(activations.load() == 0);
+}
 
 } // namespace huxerui::test

@@ -23,6 +23,7 @@ target_sources(huxerui_windows_tests PRIVATE
         platform_view.cpp
         renderer.cpp
         scroll_input.cpp
+        vsync_pacer.cpp
         window_chrome.cpp
 )
 
@@ -39,3 +40,6 @@ target_compile_definitions(huxerui_windows_tests PRIVATE
         HUXERUI_TEST_BUILTIN_RESOURCE_PACKAGE="${HUXERUI_TEST_BUILTIN_RESOURCE_PACKAGE}"
 )
 _huxerui_append_resource_package_input(huxerui_windows_tests "${HUXERUI_TEST_BUILTIN_RESOURCE_PACKAGE}")
+if (HUXERUI_WINDOWS_7_COMPAT)
+    target_compile_definitions(huxerui_windows_tests PRIVATE HUXERUI_WINDOWS_7_COMPAT=1)
+endif ()

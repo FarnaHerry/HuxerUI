@@ -898,6 +898,48 @@ TEST_CASE("TestTouchScrollOverTextFieldDoesNotFocusOrStartTextInput") {
   REQUIRE(text_field_scroll.Metrics().offset > 0.0F);
 }
 
+TEST_CASE("A touch that stops momentum preserves text focus, selection and keyboard state") {
+  ResetTextFieldState();
+  TextFieldPlatformInput text_input;
+  TestPlatform platform;
+  platform.platform_text_input = &text_input;
+  UiWindow runtime{ScrollableTextFieldApp, platform};
+  runtime.SetWindowMetrics({.viewport = {200, 80}});
+  runtime.BuildFrame();
+  const auto tap = [&](Point position) {
+    runtime.HandlePointerEvent({PointerEventType::Down, 1, position, PointerDeviceKind::Touch});
+    runtime.HandlePointerEvent({PointerEventType::Up, 1, position, PointerDeviceKind::Touch});
+  };
+  const bool focused = GENERATE(false, true);
+  if (focused) {
+    tap({50, 20});
+    runtime.BuildFrame();
+    platform.AdvanceTime(0.5);
+    REQUIRE(text_input.started_sessions == std::vector<TextInputSessionId>{1});
+  }
+  const auto selection = TextFieldShared().value.Get().selection;
+  const auto requests = text_input.show_requests.size();
+  runtime.HandlePointerEvent({PointerEventType::Down, 2, {20, 70}, PointerDeviceKind::Touch});
+  platform.AdvanceTime(0.016);
+  runtime.HandlePointerEvent({PointerEventType::Move, 2, {20, 60}, PointerDeviceKind::Touch});
+  runtime.HandlePointerEvent({PointerEventType::Up, 2, {20, 60}, PointerDeviceKind::Touch});
+  runtime.BuildFrame();
+  platform.AdvanceTime(0.016);
+  runtime.BuildFrame();
+  REQUIRE(text_field_scroll.Offset() > 10);
+
+  tap({20, 10});
+  REQUIRE(text_input.started_sessions.empty() == !focused);
+  REQUIRE(text_input.stopped_sessions.empty());
+  REQUIRE(text_input.show_requests.size() == requests);
+  REQUIRE(TextFieldShared().value.Get().selection == selection);
+
+  tap({20, 10});
+  REQUIRE(text_input.started_sessions == std::vector<TextInputSessionId>{1});
+  REQUIRE(text_input.show_requests.size() == requests + 1);
+  REQUIRE(TextFieldShared().value.Get().selection == TextSelection{1, 1});
+}
+
 TEST_CASE("TestTouchTapStartsTextInputOnReleaseAndRetapRequestsKeyboard") {
   ResetTextFieldState();
   TextFieldPlatformInput text_input;
@@ -942,6 +984,106 @@ TEST_CASE("TestTouchTapStartsTextInputOnReleaseAndRetapRequestsKeyboard") {
   REQUIRE(text_input.started_sessions == std::vector<TextInputSessionId>{1});
   REQUIRE(text_input.show_requests == std::vector<TextInputSessionId>{1, 1});
   REQUIRE(TextFieldShared().value.Get().selection == TextSelection{2, 2});
+}
+
+TEST_CASE("PreventFocusChange keeps the editor session and composition across toolbar presses") {
+  const auto device = GENERATE(PointerDeviceKind::Touch, PointerDeviceKind::Mouse, PointerDeviceKind::Pen);
+  static State<TextEditingValue> editing;
+  static std::optional<WindowHandle> window;
+  static int clicks;
+  clicks = 0;
+  TextFieldPlatformInput input;
+  TestPlatform platform;
+  platform.platform_text_input = &input;
+  UiWindow runtime{[]() -> View {
+    window = UseWindow();
+    editing = UseState(TextEditingValue{});
+    return Column {
+      TextField(editing)
+          .OnChanged([](const TextEditingValue& value) { editing = value; })
+          .With(huxerui::Frame{300, 60}),
+      Row {
+        Button("Undo").OnClick([] { ++clicks; }).With(huxerui::Frame{80, 60}),
+        Text("Redo").OnClick([] { ++clicks; }).With(huxerui::Frame{80, 60}, Focusable(false)),
+        TextField(TextEditingValue::FromText("Search")).With(huxerui::Frame{140, 60}, PreventFocusChange(false)),
+      }.With(PreventFocusChange{}),
+    };
+  }, platform};
+  runtime.SetWindowMetrics({.viewport = {300, 120}});
+  runtime.BuildFrame();
+  const auto press = [&](Point point, PointerEventType end = PointerEventType::Up) {
+    runtime.HandlePointerEvent({PointerEventType::Down, 1, point, device});
+    runtime.HandlePointerEvent({end, 1, point, device});
+    runtime.BuildFrame();
+  };
+  press({30, 30});
+  REQUIRE(input.started_sessions == std::vector<TextInputSessionId>{1});
+  TextInputCommand preedit;
+  preedit.kind = TextInputCommandKind::UpdateComposition;
+  preedit.text = "nihao";
+  preedit.selection_after = TextSelection{4, 1};
+  REQUIRE(runtime.HandleTextInputCommands({1, {preedit}}).result_code == TextInputResultCode::Ok);
+  runtime.BuildFrame();
+  const TextEditingValue before = editing;
+  REQUIRE(before.composition.has_value());
+  REQUIRE(before.selection == TextSelection{4, 1});
+
+  press({40, 90}, PointerEventType::Cancel);
+  REQUIRE(clicks == 0);
+  press({40, 90});
+  REQUIRE(clicks == 1);
+  window->HideKeyboard();
+  press({120, 90});
+  REQUIRE(clicks == 2);
+  REQUIRE(editing.Get() == before);
+  REQUIRE(input.stopped_sessions.empty());
+  REQUIRE(input.restarted_sessions.empty());
+  REQUIRE(input.show_requests == std::vector<TextInputSessionId>{1});
+
+  TextInputCommand commit;
+  commit.kind = TextInputCommandKind::CommitText;
+  commit.text = "你好";
+  REQUIRE(runtime.HandleTextInputCommands({1, {commit}}).result_code == TextInputResultCode::Ok);
+  REQUIRE(editing->text == "你好");
+  REQUIRE_FALSE(editing->composition.has_value());
+  press({210, 90});
+  REQUIRE(input.stopped_sessions == std::vector<TextInputSessionId>{1});
+  REQUIRE(input.started_sessions == std::vector<TextInputSessionId>{1, 2});
+}
+
+TEST_CASE("PreventFocusChange blocks deferred long press focus and automatic keyboard requests") {
+  static State<bool> prevent;
+  static std::optional<ViewHandle> field;
+  TextFieldPlatformInput input;
+  TestPlatform platform;
+  platform.platform_text_input = &input;
+  UiWindow runtime{[]() -> View {
+    prevent = UseState(false);
+    field = UseViewHandle();
+    return TextField(TextEditingValue::FromText("alpha beta"))
+        .With(huxerui::Frame{180, 40}, *field, PreventFocusChange(prevent));
+  }, platform};
+  runtime.SetWindowMetrics({.viewport = {180, 40}});
+  runtime.BuildFrame();
+  const Point point{20, 20};
+  runtime.HandlePointerEvent({PointerEventType::Down, 1, point, PointerDeviceKind::Touch});
+  prevent = true;
+  runtime.BuildFrame();
+  platform.AdvanceTime(0.6);
+  runtime.BuildFrame();
+  REQUIRE(input.started_sessions.empty());
+  runtime.HandlePointerEvent({PointerEventType::Up, 1, point, PointerDeviceKind::Touch});
+  REQUIRE(input.started_sessions.empty());
+
+  REQUIRE(field->RequestFocus());
+  REQUIRE(input.show_requests == std::vector<TextInputSessionId>{1});
+  ClickAt(runtime, point);
+  REQUIRE(input.show_requests == std::vector<TextInputSessionId>{1});
+  platform.AdvanceTime(0.5);
+  prevent = false;
+  runtime.BuildFrame();
+  ClickAt(runtime, point);
+  REQUIRE(input.show_requests == std::vector<TextInputSessionId>{1, 1});
 }
 
 TEST_CASE("TestTouchDragOverFocusedTextFieldDoesNotRequestKeyboard") {

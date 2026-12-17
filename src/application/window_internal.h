@@ -59,12 +59,42 @@ void ValidateWindowSupport(const WindowOptions& options, const WindowCapabilitie
 
 
 inline Size ResolveInitialWindowSize(const WindowOptions& options) noexcept {
-  if (!options.minimum_size.has_value()) {
-    return options.initial_size;
+  Size resolved = options.initial_size;
+  if (options.maximum_size.has_value()) {
+    resolved.width = std::min(resolved.width, options.maximum_size->width);
+    resolved.height = std::min(resolved.height, options.maximum_size->height);
   }
+  if (options.minimum_size.has_value()) {
+    resolved.width = std::max(resolved.width, options.minimum_size->width);
+    resolved.height = std::max(resolved.height, options.minimum_size->height);
+  }
+  return resolved;
+}
+
+// Floating and undocked tablet keyboards hover within the viewport without replacing its bottom work area.
+inline bool IsBottomDockedKeyboard(const Rect& keyboard, Size viewport) noexcept {
+  if (keyboard.IsEmpty() || viewport.width <= 0.0F || viewport.height <= 0.0F) {
+    return false;
+  }
+  constexpr float edge_tolerance = 1.0F;
+  return keyboard.x <= edge_tolerance && keyboard.x + keyboard.width >= viewport.width - edge_tolerance &&
+         keyboard.y + keyboard.height >= viewport.height - edge_tolerance && keyboard.y < viewport.height;
+}
+
+inline WindowMetrics ResolveKeyboardWindowMetrics(Size host_viewport, EdgeInsets safe_area,
+                                                  const std::optional<Rect>& keyboard_bounds,
+                                                  KeyboardAvoidance avoidance) noexcept {
+  const bool resize = avoidance == KeyboardAvoidance::Resize && keyboard_bounds.has_value() &&
+                      IsBottomDockedKeyboard(*keyboard_bounds, host_viewport);
   return {
-      std::max(options.initial_size.width, options.minimum_size->width),
-      std::max(options.initial_size.height, options.minimum_size->height),
+      .viewport = {host_viewport.width, resize ? std::max(0.0F, keyboard_bounds->y) : host_viewport.height},
+      .safe_area = {
+          .top = safe_area.top,
+          .right = safe_area.right,
+          .bottom = resize ? 0.0F : safe_area.bottom,
+          .left = safe_area.left,
+      },
+      .keyboard_bounds = keyboard_bounds,
   };
 }
 
@@ -73,6 +103,18 @@ struct WindowState {
       : content_mode(options.content_mode), chrome_mode(options.chrome_mode), caption_labels(options.caption_labels),
         activatable(options.activatable), resizable(options.resizable), keyboard_avoidance(options.keyboard_avoidance) {}
 
+  std::optional<Rect> OverlayKeyboardBounds() const noexcept {
+    return keyboard_avoidance == KeyboardAvoidance::Overlay ? metrics.keyboard_bounds : std::nullopt;
+  }
+
+  std::optional<float> OverlayDockedKeyboardTop() const noexcept {
+    if (keyboard_avoidance != KeyboardAvoidance::Overlay || !metrics.keyboard_bounds.has_value() ||
+        !IsBottomDockedKeyboard(*metrics.keyboard_bounds, metrics.viewport)) {
+      return std::nullopt;
+    }
+    return std::max(0.0F, metrics.keyboard_bounds->y);
+  }
+
   WindowContentMode content_mode = WindowContentMode::SafeArea;
   WindowChromeMode chrome_mode = WindowChromeMode::System;
   WindowCaptionLabels caption_labels;
@@ -80,9 +122,6 @@ struct WindowState {
   bool resizable;
   KeyboardAvoidance keyboard_avoidance;
   WindowMetrics metrics;
-  std::optional<Rect> OverlayKeyboardBounds() const noexcept {
-    return keyboard_avoidance == KeyboardAvoidance::Overlay ? metrics.keyboard_bounds : std::nullopt;
-  }
   SystemBarsAppearance appearance = SystemBarsAppearance::Default();
   Color caption_foreground = Color::Rgb(32, 32, 32);
   // This cache suppresses redundant native system-bar updates; the resolved appearance remains the paint authority.
@@ -108,6 +147,44 @@ public:
   bool IsOpen() const;
 
   bool IsFullscreen() const;
+
+  std::string Title() const;
+
+  bool SetTitle(std::string title);
+
+  void UpdateTitle(std::string title);
+
+  bool IsMaximized() const;
+
+  void UpdateMaximized(bool maximized);
+
+  bool IsMinimized() const;
+
+  void UpdateMinimized(bool minimized);
+
+  Size ClientSize() const;
+
+  void UpdateClientSize(Size size);
+
+  bool SetClientSize(Size size);
+
+  bool SetMinimumSize(std::optional<Size> size);
+
+  bool SetMaximumSize(std::optional<Size> size);
+
+  bool SetResizable(bool resizable);
+
+  std::optional<Point> Position() const;
+
+  void UpdatePosition(std::optional<Point> position);
+
+  bool SetPosition(Point position);
+
+  bool Center();
+
+  std::optional<DisplayInfo> CurrentDisplay() const;
+
+  void UpdateDisplay(std::optional<DisplayInfo> display);
 
   void Open();
 
@@ -178,10 +255,6 @@ public:
   /// @return This window's state, independent of application foreground aggregation.
   WindowLifecycleState LifecycleState() const;
 
-  /// Reads the current native window origin through the attached UiWindow.
-  /// @return The window's logical screen position, or std::nullopt when disconnected or unsupported.
-  std::optional<Point> Position() const;
-
   /// Updates this window and queues distinct transitions through the original application dispatcher.
   /// @param state Native window/scene state on the application thread; equal values produce no event.
   /// Recipient identities are captured at submission so later observers do not receive earlier transitions.
@@ -205,6 +278,12 @@ private:
   UiWindow* ui_window_ = nullptr;
   State<bool> open_{false};
   State<bool> fullscreen_{false};
+  State<std::string> title_{std::string{}};
+  State<bool> maximized_{false};
+  State<bool> minimized_{false};
+  State<Size> client_size_{Size{}};
+  State<std::optional<Point>> position_{std::optional<Point>{}};
+  State<std::optional<DisplayInfo>> current_display_{std::optional<DisplayInfo>{}};
   State<std::optional<Rect>> keyboard_bounds_{std::optional<Rect>{}};
   bool handling_minimize_request_ = false;
   bool handling_close_request_ = false;

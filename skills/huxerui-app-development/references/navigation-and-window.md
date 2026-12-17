@@ -2,7 +2,7 @@
 
 ## Navigation surfaces and stack
 
-- `NavigationBar` and `NavigationPane` are controlled destination selectors, not routers. `DrawerLayout` pairs content with `StartDrawer`/`EndDrawer` (controlled `.Open` and `.OnOpenChanged`).
+- `NavigationBar` and `NavigationPane` are controlled destination selectors, not routers. `DrawerLayout` pairs non-empty content with `StartDrawer`/`EndDrawer` (controlled `.Open` and `.OnOpenChanged`; passing `View{}` or default `StartDrawer{}`/`EndDrawer{}` omits that panel).
 - `NavigationStack(root_factory)` provides factory-based navigation. Routed navigation uses copyable, equality-comparable `Route` values, `State<NavigationPath<Route>>`, a root factory, a `Route → View` resolver, `UseNavigation<Route>()` (nearest stack), and `UseRootNavigation<Route>()` (root stack). Controller methods: `Push`, `Replace`, `Pop`, `SetPath`, `CanPop`, `Depth`. Keep route parameters in `Route`.
 
 ```cpp
@@ -17,10 +17,10 @@ return NavigationStack(
 
 ## Window content, chrome, and lifecycle
 
-- `WindowOptions` configures title, `initial_size`, optional `minimum_size` (finite positive `Size{w, h}` for framework-owned desktop windows; raises `initial_size` per axis; mobile/Web viewports are host-owned and may be smaller), `WindowContentMode` (`SafeArea` vs `EdgeToEdge`), `WindowChromeMode` (`System` vs `Custom`), custom title-bar height, and caption labels.
+- `WindowOptions` configures `title`, `initial_size`, optional `minimum_size` and `maximum_size` (finite positive `Size{w, h}` for framework-owned desktop windows; `minimum_size <= maximum_size`; mobile/Web viewports are host-owned), optional `initial_position` or `center_on_open` (mutually exclusive), `WindowContentMode` (`SafeArea` vs `EdgeToEdge`), `WindowChromeMode` (`System` vs `Custom` vs `None`), custom title-bar height, and caption labels.
 - `SafeAreaPadding` consumes selected safe-area edges (ancestor consumption updates what descendants see).
 - `WindowTitleBar` consumes platform caption insets and makes non-interactive regions draggable while keeping buttons/tabs/inputs interactive; do not duplicate platform caption buttons. Use `WindowDragRegion` for extra draggable areas.
-- `UseWindow()` exposes `Show`, `Hide`, `Activate` (restores minimized + requests foreground), `Minimize`, `Maximize`, `Restore`, `ToggleMaximize`, `Close`, `IsOpen()` (subscribes in composition), `LifecycleState()` (subscribes), and `OnLifecycleChanged()`. Hidden and minimized windows stay open; stale handles never retarget.
+- `UseWindow()` exposes `Show`, `Hide`, `Activate` (restores minimized + requests foreground), `Minimize`, `Maximize`, `Restore`, `ToggleMaximize`, `Close`, `IsOpen()` (subscribes in composition), `LifecycleState()` (subscribes), `OnLifecycleChanged()`, and runtime properties/geometry: observable `Title()`, `IsMaximized()`, `IsMinimized()`, `ClientSize()`, `Position()`, `CurrentDisplay()`, plus `SetTitle()`, `SetClientSize()`, `SetMinimumSize()`, `SetMaximumSize()`, `SetResizable()`, `SetPosition()`, and `Center()`. On desktop (Windows, macOS, Linux), `UseApplication().Displays()` and `CurrentDisplay()` observe connected displays (`DisplayInfo` in top-left-origin logical coordinates); mobile and Web report empty displays / `std::nullopt`. Check `UseApplication().WindowSupport()` for `resize_control` and `position_control` (Linux GTK 4 reports `position_control = false` and returns `false` from `SetMaximumSize`/`SetPosition`/`Center`; Web supports `SetTitle()`; `SetClientSize`/`SetPosition`/`Center` return `false` when maximized, fullscreen, closed, or unsupported). Hidden and minimized windows stay open; stale handles never retarget.
 - `OnMinimizeRequest` / `OnCloseRequest` install lifecycle-bound sync handlers (pass deps when captured values change). Return `true` to consume; `false` allows the platform action while open. Recursive same-command calls are consumed. For async close confirmation, consume now and call `Close()` after updating decision state.
 - `SystemBarsAppearance` (both a Theme value and View modifier) controls system bar background and `Light`/`Dark` icon/text foreground (distinct from `ThemeBrightness`; see [theme-animation-presentation.md](theme-animation-presentation.md#system-appearance)).
 
@@ -51,6 +51,7 @@ return Button("New window")
 ## Activation
 
 - Read optional `UseApplication().StartupActivation()` once for cold-start input (`LaunchActivation`, `UrlActivation` with validated `Uri`, `FileActivation` with `FileReference`s, `NotificationActivation` with ID + data). Register the single subsequent handler via `ApplicationContext::OnActivation()` in `AppOptions::application_hooks` (FIFO on app thread, survives UI retirement, does not replay startup, has no implicit window). Validate external routes and authorization before acting. For notification details see [local-notifications.md](local-notifications.md).
+- Single-instance desktop apps: set `AppOptions::single_instance = true` (`false` by default). Secondary launches on Windows, Linux, and macOS forward validated `LaunchActivation`, `UrlActivation`, or `FileActivation` to the primary's `ApplicationContext::OnActivation()` and exit `0`; call `WindowHandle::Activate()` (or reopen a window) in `OnActivation()` because the framework never forces window focus. On macOS, Dock reopen with no visible windows also delivers `LaunchActivation`. Android, iOS, and Web ignore `single_instance`.
 - Windows custom URL schemes: call `windows::RegisterUrlScheme(scheme, display_name)` (`<huxerui/system.h>`) before `RunApplication()` (bare ASCII scheme: letter followed by `[A-Za-z0-9+-.]`, 2–255 chars, no `:`; HKCU current exe, works on Win7 compat, persists after exit). Call `windows::UnregisterUrlScheme(scheme)` only on uninstall/relocation. Conflicts with another exe or machine-wide registration are rejected.
 
 ## System tray
