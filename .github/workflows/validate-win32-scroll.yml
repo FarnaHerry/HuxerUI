@@ -1,0 +1,28 @@
+name: Validate Win32 scroll
+on:
+  push:
+    branches: [codex/validate-win32-scroll-246]
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        compat: ['OFF', 'ON']
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Build Windows tests
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DHUXERUI_WINDOWS_7_COMPAT=${{ matrix.compat }} -DHUXERUI_BUILD_SHARED=OFF -DHUXERUI_BUILD_TESTS=ON -DHUXERUI_BUILD_EXAMPLES=OFF -DHUXERUI_BUILD_CLI=OFF || exit /b 1
+          cmake --build build --target huxerui_windows_tests --parallel 4 || exit /b 1
+          cmake --build build --target huxerui_windows_tests --parallel 4 || exit /b 1
+      - name: Run native input and frame pacing tests
+        working-directory: build
+        run: .\bin\huxerui_windows_tests.exe "Win32ManipulationFrames*,Win32VsyncPacer*,Win32Continuous*,Win32MinimizedContinuous*,Win32WakeAfter*"
