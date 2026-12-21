@@ -830,6 +830,16 @@ public:
     }
   }
 
+  IoResult<AndroidStreamDescriptor> OpenRandomDescriptor(FileAccessMode access, bool retain_parcel) {
+    return RunAndroidReferenceSync<AndroidStreamDescriptor>([&](auto completion) {
+      Start(CompleteDescriptor(bridge_, std::move(completion)), [&](JNIEnv* environment, jlong handle) {
+        const jboolean writing = access == FileAccessMode::ReadOnly ? JNI_FALSE : JNI_TRUE;
+        return android::LocalRef<jobject>(environment, environment->CallObjectMethod(
+            reference_, bridge_->PrepareOpenRandomAccess(), handle, writing, static_cast<jboolean>(retain_parcel)));
+      }, true);
+    });
+  }
+
   IoResult<InputStream> OpenReadSync() override {
     return RunAndroidReferenceSync<InputStream>([&](auto completion) {
       OpenStream(bridge_->PrepareOpenRead(), std::move(completion), MakeAndroidInput, true);
@@ -869,14 +879,22 @@ public:
     }
   }
 
-  IoResult<AndroidStreamDescriptor> OpenRandomDescriptor(FileAccessMode access, bool retain_parcel) {
-    return RunAndroidReferenceSync<AndroidStreamDescriptor>([&](auto completion) {
-      Start(CompleteDescriptor(bridge_, std::move(completion)), [&](JNIEnv* environment, jlong handle) {
-        const jboolean writing = access == FileAccessMode::ReadOnly ? JNI_FALSE : JNI_TRUE;
-        return android::LocalRef<jobject>(environment, environment->CallObjectMethod(
-            reference_, bridge_->PrepareOpenRandomAccess(), handle, writing, static_cast<jboolean>(retain_parcel)));
-      }, true);
-    });
+  IoResult<BufferReference> MapReadOnlySync() override {
+    auto opened = OpenRandomDescriptor(FileAccessMode::ReadOnly, true);
+    if (!opened.Succeeded()) {
+      return IoResult<BufferReference>(std::move(opened).Error());
+    }
+    // Keep the provider's parcel and grant alive until the last mapped slice is released.
+    struct MappedDocument {
+      std::shared_ptr<FileReferenceBackend> owner;
+      AndroidStreamDescriptor descriptor;
+    };
+    auto document = std::make_shared<MappedDocument>(shared_from_this(), std::move(opened).Value());
+    try {
+      return IoResult<BufferReference>(MapReadOnlyDescriptor(document->descriptor.Get(), document));
+    } catch (const ReferenceFailure& error) {
+      return IoResult<BufferReference>(IoError{error.code, "HuxerUI Android document mapping failed"});
+    }
   }
 
   IoResult<Bytes> ReadBytesSync() override {
@@ -1347,8 +1365,10 @@ public:
   )
       : virtual_machine_(virtual_machine), cancel_(cancel), bridge_(std::move(bridge)),
         open_completion_(std::move(completion)) {}
-  AndroidPickerOperationControl(JavaVM* virtual_machine, jmethodID cancel, FilePickerSaveCompletion completion)
-      : virtual_machine_(virtual_machine), cancel_(cancel), save_completion_(std::move(completion)) {}
+  AndroidPickerOperationControl(JavaVM* virtual_machine, jmethodID cancel,
+                                std::shared_ptr<AndroidFileReferenceBridge> bridge, FilePickerSaveCompletion completion)
+      : virtual_machine_(virtual_machine), cancel_(cancel), bridge_(std::move(bridge)),
+        save_completion_(std::move(completion)) {}
   ~AndroidPickerOperationControl() {
     DeleteOperation(TakeOperation());
   }
@@ -1385,14 +1405,6 @@ public:
     if (operation != nullptr) {
       environment->DeleteGlobalRef(operation);
     }
-    if (save_completion) {
-      save_completion(saved);
-      return;
-    }
-    if (!open_completion) {
-      return;
-    }
-
     std::vector<FileReference> references;
     try {
       references = AndroidFileReferenceBridge::DecodeReferences(bridge_, environment, values);
@@ -1400,7 +1412,15 @@ public:
       ClearJavaException(environment);
       references.clear();
     }
-    open_completion(std::move(references));
+    if (open_completion) {
+      open_completion(std::move(references));
+    } else if (save_completion) {
+      SaveFileResult result{.saved = saved};
+      if (saved && references.size() == 1) {
+        result.destination = std::move(references.front());
+      }
+      save_completion(std::move(result));
+    }
   }
 
   void Fail() noexcept {
@@ -1418,7 +1438,7 @@ public:
     if (open_completion) {
       open_completion({});
     } else if (save_completion) {
-      save_completion(false);
+      save_completion({});
     }
   }
 
@@ -1766,10 +1786,11 @@ public:
     JniEnvironment attached(virtual_machine_);
     JNIEnv* environment = attached.Get();
     if (environment == nullptr) {
-      completion(false);
+      completion({});
       return {};
     }
-    auto control = std::make_shared<AndroidPickerOperationControl>(virtual_machine_, cancel_, std::move(completion));
+    auto control =
+        std::make_shared<AndroidPickerOperationControl>(virtual_machine_, cancel_, bridge_, std::move(completion));
     try {
       android::LocalRef<jstring> source_path = android::Utf8ToJavaString(environment, source.Path());
       const std::string suggested_name = options.suggested_name.empty() ? source.Name() : options.suggested_name;
@@ -1925,7 +1946,7 @@ IoResult<void> FileDescriptor::Close() {
   return IoResult<void>::Success();
 }
 
-IoResult<FileDescriptor> OpenSeekableFileDescriptor(const FileReference& reference,
+IoResult<FileDescriptor> OpenFileDescriptor(const FileReference& reference,
     FileAccessMode access, FileOpenMode mode) {
   using namespace huxerui::detail;
   ValidateRandomAccessOpen(access, mode);

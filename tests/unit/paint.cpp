@@ -77,6 +77,78 @@ TEST_CASE("Bitmap::Render preserves logical coordinates and transparent pixels a
   CHECK(scaled->Pixels()[8 * 4 + 3] == std::byte{0});
 }
 
+TEST_CASE("Outer shadows meet the original silhouette without filling it or adding a light fringe") {
+  const float blur = GENERATE(0.0F, 9.0F);
+  const Rect box{16, 12, 48, 24};
+  const Color shadow = Color::Rgb(0, 0, 0, 0.5F);
+  const Color background = Color::Rgb(64, 64, 64);
+  const auto image = Bitmap::Render({80, 64}, [&](PaintContext& paint, Size) {
+    paint.DrawRect(paint.Bounds(), background);
+    SECTION("Rounded rectangle") {
+      paint.DrawShadow(box, shadow, {0, 6}, blur, 0, CornerRadii{8});
+    }
+    SECTION("Path") {
+      paint.DrawPathShadow(Path::RoundedRect(box, CornerRadii{8}), shadow, {0, 6}, blur);
+    }
+    SECTION("Overlapping contours with nonzero winding") {
+      Path path;
+      path.MoveTo({16, 12}).LineTo({48, 12}).LineTo({48, 36}).LineTo({16, 36}).Close();
+      path.MoveTo({32, 12}).LineTo({64, 12}).LineTo({64, 36}).LineTo({32, 36}).Close();
+      paint.DrawPathShadow(path, shadow, {0, 6}, blur, PathFillRule::NonZero);
+    }
+    SECTION("Asymmetric corners with spread") {
+      paint.DrawShadow(box, shadow, {0, 6}, blur, 3, CornerRadii::Top(8));
+    }
+  });
+  REQUIRE(image.Succeeded());
+  const auto pixels = image->Pixels();
+  const auto red = [&](int x, int y) { return std::to_integer<int>(pixels[(y * 80 + x) * 4]); };
+  CHECK(red(40, 14) == 64);
+  CHECK(red(40, 35) == 64);
+  CHECK(red(40, 36) < 55);
+  CHECK(red(40, 40) < 55);
+  int brightest = 0;
+  for (std::size_t i = 0; i < pixels.size(); i += 4) {
+    brightest = std::max(brightest, std::to_integer<int>(pixels[i]));
+  }
+  CHECK(brightest <= 65);
+}
+
+TEST_CASE("Backdrop fades interpolate the parent and filtered pixels without accumulating alpha") {
+  const Rect bounds{0, 0, 128, 80};
+  RenderNode root, group, panel;
+  root.children = {&group};
+  group.children = {&panel};
+  PaintContext background(root.content, bounds);
+  for (int x = 0; x < 128; ++x) {
+    const int gray = x % 2 ? 0 : 255;
+    background.DrawRect({static_cast<float>(x), 0, 1, 80}, Color::Rgb(gray, gray, gray, 0.5F));
+  }
+  background.Finish();
+  PaintContext paint(panel.content, bounds);
+  paint.DrawBackdrop({32, 16, 64, 48}, BackdropFilter::GaussianBlur(3.0F));
+  paint.Finish();
+
+  auto renderer = detail::OffscreenRenderer::Create();
+  RenderFrame frame{.scene = {.root = &root}, .damage = {.full = true, .rects = {}}};
+  const auto render = [&](float outer, float inner) {
+    group.opacity = outer;
+    panel.opacity = inner;
+    ++frame.revision;
+    const auto image = renderer->RenderBitmap(frame, bounds, 1.0F);
+    REQUIRE(image.Succeeded());
+    const auto pixels = image->Pixels();
+    const auto channel = [&](int x, int c) { return std::to_integer<int>(pixels[(40 * 128 + x) * 4 + c]); };
+    for (const int x : {8, 30, 64}) CHECK(channel(x, 3) == Catch::Approx(128).margin(3));
+    return channel(64, 0) - channel(65, 0);
+  };
+  // Use the full-opacity result as the reference even on hosts without a readable filter backend.
+  const int filtered = render(1.0F, 1.0F);
+  CHECK(render(0.999F, 1.0F) == Catch::Approx(filtered).margin(5));
+  CHECK(render(0.5F, 1.0F) == Catch::Approx((255 + filtered) * 0.5F).margin(5));
+  CHECK(render(0.5F, 0.5F) == Catch::Approx((765 + filtered) * 0.25F).margin(6));
+}
+
 TEST_CASE("Bitmap::Render reports unsupported live content") {
   const auto image = Bitmap::Render({20, 10}, [](PaintContext& paint, Size) {
     paint.DrawImage(TestExternalTexture(), paint.Bounds());
@@ -328,6 +400,8 @@ TEST_CASE("BackdropReplayRetainsRectangularClipsAndMarksIsolation") {
       PushClipCommand{clip, 5.0F},
   };
   CHECK(detail::PlanBackdropBatches(root, 0, 2, 1.0F)[0][0].complex_clip_or_isolated);
+  root.child_clips = {PushClipCommand{clip, {0.0F, 6.0F, 2.0F, 0.0F}}};
+  CHECK(detail::PlanBackdropBatches(root, 0, 2, 1.0F)[0][0].complex_clip_or_isolated);
   root.child_clips = {PushPathClipCommand{Path::RoundedRect(clip, {2.0F, 6.0F, 2.0F, 6.0F})}};
   CHECK(detail::PlanBackdropBatches(root, 0, 2, 1.0F)[0][0].complex_clip_or_isolated);
 
@@ -339,6 +413,8 @@ TEST_CASE("BackdropReplayRetainsRectangularClipsAndMarksIsolation") {
   REQUIRE(batches.size() == 1);
   CHECK_FALSE(batches[0][0].complex_clip_or_isolated);
   CHECK(batches[0][0].opacity == Catch::Approx(0.5F));
+  CHECK(detail::BackdropGroupBounds(root, batches, 1.0F).IsEmpty());
+  CHECK(detail::BackdropGroupBounds(child, batches, 1.0F).Contains({-4, -4}));
 
   RenderNode second_effect;
   {
@@ -351,6 +427,13 @@ TEST_CASE("BackdropReplayRetainsRectangularClipsAndMarksIsolation") {
   REQUIRE(batches.size() == 2);
   CHECK(batches[0][0].complex_clip_or_isolated);
   CHECK(batches[1][0].complex_clip_or_isolated);
+
+  second_effect.opacity = 0.5F;
+  batches = detail::PlanBackdropBatches(root, 2, 1, 1.0F);
+  REQUIRE(batches.size() == 1);
+  const auto sample = detail::BackdropGroupBounds(second_effect, batches, 2.0F);
+  CHECK_FALSE(sample.IsEmpty());
+  CHECK(detail::BackdropGroupBounds(child, batches, 2.0F) == sample);
 }
 
 TEST_CASE("PlanBackdropRepaintPrunesInactiveBatchesAndExpandsTransitiveSamples") {
@@ -521,13 +604,37 @@ TEST_CASE("PaintContextNormalizesRoundedGeometryAgainstConcreteBounds") {
   context.Finish();
 
   REQUIRE(drawing.Commands().size() == 7);
-  REQUIRE(std::get<DrawRectCommand>(drawing.Commands()[0]).corner_radius == 10.0F);
-  REQUIRE(std::get<DrawRectCommand>(drawing.Commands()[1]).corner_radius == 10.0F);
-  REQUIRE(std::get<DrawRectCommand>(drawing.Commands()[2]).corner_radius == 10.0F);
-  REQUIRE(std::get<DrawBorderCommand>(drawing.Commands()[3]).corner_radius == 10.0F);
-  REQUIRE(detail::ResolveShadow(std::get<DrawShadowCommand>(drawing.Commands()[4])).corner_radius == 12.0F);
-  REQUIRE(std::get<PushClipCommand>(drawing.Commands()[5]).corner_radius == 10.0F);
+  REQUIRE(std::get<DrawRectCommand>(drawing.Commands()[0]).corner_radii == 10.0F);
+  REQUIRE(std::get<DrawRectCommand>(drawing.Commands()[1]).corner_radii == 10.0F);
+  REQUIRE(std::get<DrawRectCommand>(drawing.Commands()[2]).corner_radii == 10.0F);
+  REQUIRE(std::get<DrawBorderCommand>(drawing.Commands()[3]).corner_radii == 10.0F);
+  REQUIRE(detail::ResolveShadow(std::get<DrawShadowCommand>(drawing.Commands()[4])).corner_radii == 12.0F);
+  REQUIRE(std::get<PushClipCommand>(drawing.Commands()[5]).corner_radii == 10.0F);
   REQUIRE(std::holds_alternative<PopClipCommand>(drawing.Commands()[6]));
+}
+
+TEST_CASE("PaintContextPreservesAsymmetricCornersInRectangleCommands") {
+  Drawing drawing;
+  PaintContext context{drawing, Rect{0.0F, 0.0F, 100.0F, 80.0F}};
+  const Rect rect{10.0F, 10.0F, 60.0F, 40.0F};
+  const CornerRadii corners{0.0F, 16.0F, 10.0F, 2.0F};
+  context.DrawShadow(rect, Color::Black(), {0.0F, 6.0F}, 4.0F, -4.0F, corners);
+  context.DrawRect(rect, Color::White(), corners);
+  context.DrawBorder(rect, Color::Black(), StrokeStyle{.width = 1.0F}, corners);
+  context.PushClip(rect, corners);
+  context.PopClip();
+  context.Finish();
+
+  REQUIRE(drawing.Commands().size() == 5);
+  const auto& shadow = std::get<DrawShadowCommand>(drawing.Commands()[0]);
+  REQUIRE(shadow.corner_radii == corners);
+  const auto resolved = detail::ResolveShadow(shadow);
+  CHECK(resolved.caster == Rect{14.0F, 20.0F, 52.0F, 32.0F});
+  CHECK(resolved.corner_radii == CornerRadii{0.0F, 12.0F, 6.0F, 0.0F});
+  REQUIRE(std::get<DrawRectCommand>(drawing.Commands()[1]).corner_radii == corners);
+  REQUIRE(std::get<DrawBorderCommand>(drawing.Commands()[2]).corner_radii == corners);
+  REQUIRE(std::get<PushClipCommand>(drawing.Commands()[3]).corner_radii == corners);
+  REQUIRE(std::holds_alternative<PopClipCommand>(drawing.Commands()[4]));
 }
 
 TEST_CASE("PaintContextRecordsPlatformNeutralBrushes") {
@@ -553,13 +660,13 @@ TEST_CASE("PaintContextRecordsPlatformNeutralBrushes") {
   const auto& linear_command = std::get<DrawRectCommand>(drawing.Commands()[0]);
   const auto& radial_command = std::get<DrawRectCommand>(drawing.Commands()[1]);
   REQUIRE(std::get<LinearGradient>(linear_command.brush.Get()) == linear);
-  REQUIRE(linear_command.corner_radius == 6.0F);
+  REQUIRE(linear_command.corner_radii == 6.0F);
   REQUIRE(std::get<RadialGradient>(radial_command.brush.Get()) == radial);
-  REQUIRE(radial_command.corner_radius == 8.0F);
+  REQUIRE(radial_command.corner_radii == 8.0F);
   REQUIRE(drawing.Bounds() == Rect{10.0F, 12.0F, 60.0F, 48.0F});
 }
 
-TEST_CASE("PaintContextLowersAsymmetricBrushCornersToOnePathFill") {
+TEST_CASE("PaintContextPreservesAsymmetricGradientRectangle") {
   Drawing drawing;
   PaintContext context{drawing, Rect{0.0F, 0.0F, 100.0F, 80.0F}};
   context.DrawRect(
@@ -570,8 +677,9 @@ TEST_CASE("PaintContextLowersAsymmetricBrushCornersToOnePathFill") {
   context.Finish();
 
   REQUIRE(drawing.Commands().size() == 1);
-  const auto& command = std::get<FillPathCommand>(drawing.Commands()[0]);
-  REQUIRE(command.brush_bounds == Rect{10.0F, 12.0F, 40.0F, 20.0F});
+  const auto& command = std::get<DrawRectCommand>(drawing.Commands()[0]);
+  REQUIRE(command.corner_radii == CornerRadii{8.0F, 4.0F, 2.0F, 0.0F});
+  REQUIRE(command.rect == Rect{10.0F, 12.0F, 40.0F, 20.0F});
   REQUIRE(std::holds_alternative<LinearGradient>(command.brush.Get()));
 }
 
@@ -836,11 +944,11 @@ TEST_CASE("ShadowResolutionClampsCornerRadiusAndRejectsCollapsedCasters") {
           .color = Color::Black(),
           .blur_radius = 6.0F,
           .spread = 3.0F,
-          .corner_radius = 4.0F,
+          .corner_radii = 4.0F,
       }
   );
   REQUIRE(expanded.caster == Rect{7.0F, 17.0F, 26.0F, 16.0F});
-  REQUIRE(expanded.corner_radius == 7.0F);
+  REQUIRE(expanded.corner_radii == 7.0F);
   REQUIRE(expanded.standard_deviation == 2.0F);
 
   const detail::ResolvedShadow collapsed = detail::ResolveShadow(
@@ -848,7 +956,7 @@ TEST_CASE("ShadowResolutionClampsCornerRadiusAndRejectsCollapsedCasters") {
           .rect = {0.0F, 0.0F, 10.0F, 10.0F},
           .color = Color::Black(),
           .spread = -5.0F,
-          .corner_radius = 8.0F,
+          .corner_radii = 8.0F,
       }
   );
   REQUIRE(collapsed.IsEmpty());
@@ -1016,27 +1124,6 @@ TEST_CASE("PaintContextValidatesGradientPathStrokesBeforeRecording") {
 
   REQUIRE(drawing.Commands().empty());
   REQUIRE(drawing.Bounds().IsEmpty());
-}
-
-TEST_CASE("PaintContextUsesPathCommandsForAsymmetricCornerRadii") {
-  Drawing drawing;
-  PaintContext context{drawing, Rect{0.0F, 0.0F, 100.0F, 80.0F}};
-  const CornerRadii corners = CornerRadii::Top(16.0F);
-  context.DrawShadow({10.0F, 10.0F, 60.0F, 40.0F}, Color::Black(), {}, 4.0F, 0.0F, corners);
-  context.DrawRect({10.0F, 10.0F, 60.0F, 40.0F}, Color::White(), corners);
-  context.DrawBorder({10.0F, 10.0F, 60.0F, 40.0F}, Color::Black(), StrokeStyle{.width = 1.0F}, corners);
-  context.PushClip({10.0F, 10.0F, 60.0F, 40.0F}, corners);
-  context.PopClip();
-  context.Finish();
-
-  REQUIRE(std::holds_alternative<DrawPathShadowCommand>(drawing.Commands()[0]));
-  REQUIRE(std::holds_alternative<FillPathCommand>(drawing.Commands()[1]));
-  REQUIRE(std::holds_alternative<StrokePathCommand>(drawing.Commands()[2]));
-  const auto* border = std::get_if<StrokePathCommand>(&drawing.Commands()[2]);
-  REQUIRE(border != nullptr);
-  REQUIRE(border->path.Bounds() == Rect{10.5F, 10.5F, 59.0F, 39.0F});
-  REQUIRE(std::holds_alternative<PushPathClipCommand>(drawing.Commands()[3]));
-  REQUIRE(std::holds_alternative<PopClipCommand>(drawing.Commands()[4]));
 }
 
 TEST_CASE("PaintContextNormalizesStrokeStylesAcrossCommands") {

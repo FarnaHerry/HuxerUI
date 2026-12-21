@@ -184,6 +184,48 @@ JavaBrush ToJavaBrush(JNIEnv* environment, Rect bounds, const Brush& brush) {
   return result;
 }
 
+struct PixelBounds {
+  int x = 0;
+  int y = 0;
+  int width = 0;
+  int height = 0;
+
+  bool Empty() const noexcept { return width <= 0 || height <= 0; }
+};
+
+Rect Union(Rect a, Rect b) {
+  if (a.IsEmpty()) return b;
+  if (b.IsEmpty()) return a;
+  const float left = std::min(a.x, b.x);
+  const float top = std::min(a.y, b.y);
+  const float right = std::max(a.x + a.width, b.x + b.width);
+  const float bottom = std::max(a.y + a.height, b.y + b.height);
+  return {left, top, right - left, bottom - top};
+}
+
+PixelBounds ToPixels(Rect rect, int width, int height, int padding = 0) {
+  if (width <= 0 || height <= 0 || rect.IsEmpty() || !std::isfinite(rect.x) || !std::isfinite(rect.y) ||
+      !std::isfinite(rect.width) || !std::isfinite(rect.height)) return {};
+  const auto clamp = [](float value, int limit) {
+    return static_cast<int>(std::clamp(value, 0.0F, static_cast<float>(limit)));
+  };
+  const int x = clamp(std::floor(rect.x) - padding, width);
+  const int y = clamp(std::floor(rect.y) - padding, height);
+  const int right = clamp(std::ceil(rect.x + rect.width) + padding, width);
+  const int bottom = clamp(std::ceil(rect.y + rect.height) + padding, height);
+  return {x, y, right - x, bottom - y};
+}
+
+PixelBounds BackdropSampleBounds(const BackdropBatch& batch, Transform2D to_pixels, int width, int height) {
+  Rect sample;
+  for (const auto& draw : batch) {
+    const auto read = TransformBounds(ComposeTransform(to_pixels, draw.transform),
+                                      BackdropAccess::SampleBounds(*draw.command));
+    sample = Union(sample, read);
+  }
+  return ToPixels(sample, width, height, 1);
+}
+
 // The owner supplies a current GL context and a premultiplied sRGB texture. Row zero is the top of the capture.
 class GlBackdrop final {
 public:
@@ -666,15 +708,6 @@ struct AndroidRenderer::BackdropRenderer {
     }
   };
 
-  struct CropBounds {
-    int left = 0;
-    int top = 0;
-    int width = 0;
-    int height = 0;
-
-    bool Empty() const noexcept { return width <= 0 || height <= 0; }
-  };
-
   ~BackdropRenderer() {
     if (context == EGL_NO_CONTEXT) return;
     {
@@ -721,36 +754,14 @@ struct AndroidRenderer::BackdropRenderer {
     return false;
   }
 
-  static CropBounds ComputeCropBounds(int width, int height, float scale, const BackdropBatch& batch) {
-    if (width <= 0 || height <= 0 || !(scale > 0.0F)) return {};
-    const Transform2D to_pixels{scale, 0, 0, scale, 0, 0};
-    int left = width;
-    int top = height;
-    int right = 0;
-    int bottom = 0;
-    for (const auto& draw : batch) {
-      const auto transform = ComposeTransform(to_pixels, draw.transform);
-      const Rect read = TransformBounds(transform, BackdropAccess::SampleBounds(*draw.command));
-      const auto pixel = [](double value, int limit) {
-        return static_cast<int>(std::clamp(value, 0.0, double(limit)));
-      };
-      left = std::min(left, pixel(std::floor(read.x) - 1, width));
-      top = std::min(top, pixel(std::floor(read.y) - 1, height));
-      right = std::max(right, pixel(std::ceil(read.x + read.width) + 1, width));
-      bottom = std::max(bottom, pixel(std::ceil(read.y + read.height) + 1, height));
-    }
-    return {left, top, right - left, bottom - top};
-  }
-
-  bool FilterCrop(std::span<const std::byte> crop_pixels, const CropBounds& crop, float scale,
+  bool FilterCrop(std::span<const std::byte> crop_pixels, const PixelBounds& crop, Transform2D to_pixels,
                   const BackdropBatch& batch, Rect& result) {
     const std::size_t byte_count = static_cast<std::size_t>(crop.width) * crop.height * 4;
     if (crop.Empty() || crop_pixels.size() < byte_count) return false;
     Binding restore{.display = display};
     if (!Prepare() || !filter) return false;
     if (!GlBackdrop::Upload(input, crop.width, crop.height, crop_pixels.data())) return false;
-    const Transform2D to_pixels{scale, 0, 0, scale, 0, 0};
-    const Point origin{static_cast<float>(crop.left), static_cast<float>(crop.top)};
+    const Point origin{static_cast<float>(crop.x), static_cast<float>(crop.y)};
     const GLuint output = filter->Filter(input, crop.width, crop.height, origin, to_pixels, batch);
     pixels.resize(byte_count);
     if (!output || output == input || !filter->Read(output, crop.width, crop.height, pixels.data())) return false;
@@ -773,6 +784,79 @@ struct AndroidRenderer::CommandRange {
     std::size_t node_count;
   };
 
+  struct Recordings {
+    struct Boundary {
+      std::size_t index;
+      const RenderNode* group;
+    };
+
+    std::vector<std::uint64_t> keys;
+    std::unordered_map<const RenderNode*, Rect> groups;
+    std::vector<Boundary> boundaries;
+
+    static std::uint64_t Mix(std::uint64_t key, std::uint64_t value) {
+      return (key ^ (value + 0x9e3779b97f4a7c15ULL + (key << 6) + (key >> 2))) * 1099511628211ULL;
+    }
+  };
+
+  // Both atlas tiles and hardware display lists replay balanced ranges of the same scene.
+  static std::size_t IndexSubtrees(const RenderNode& node, std::size_t cursor, std::vector<Subtree>& subtrees,
+                                   Recordings* records = nullptr, std::uint64_t parent = 1) {
+    if (!node.visible || node.opacity <= 0.0F) return cursor;
+    const bool group = records && records->groups.contains(&node);
+    if (group) records->boundaries.push_back({cursor, &node});
+    // A display list includes ancestor transforms and clips. A split opacity group applies its alpha outside it.
+    std::uint64_t key = 0;
+    if (records && parent && node.id) {
+      key = Recordings::Mix(Recordings::Mix(parent, node.id), node.revision);
+      if (group) key = Recordings::Mix(key, 1);
+    }
+    const auto visit = [&](const Drawing& drawing, bool foreground) {
+      const auto stamp = records ? Recordings::Mix(Recordings::Mix(key, drawing.Revision()), foreground) : 0;
+      std::size_t ordinal = 0;
+      for (const auto& command : drawing.Commands()) {
+        if (std::holds_alternative<PlacePlatformViewCommand>(command)) continue;
+        if (records) {
+          // A mailbox can publish without changing the Drawing. Never pin its bitmap in a cached display list.
+          const bool reusable = key && !std::holds_alternative<DrawExternalTextureCommand>(command);
+          records->keys.push_back(reusable ? Recordings::Mix(stamp, ordinal) : 0);
+          ++ordinal;
+        }
+        ++cursor;
+      }
+    };
+    const auto index = subtrees.size();
+    subtrees.emplace_back();
+    visit(node.content, false);
+    for (const auto* child : node.children) {
+      if (child) cursor = IndexSubtrees(*child, cursor, subtrees, records, key);
+    }
+    visit(node.foreground, true);
+    if (group) records->boundaries.push_back({cursor, nullptr});
+    subtrees[index] = {cursor, subtrees.size() - index};
+    return cursor;
+  }
+
+  std::size_t OrdinaryPartEnd(std::size_t begin, std::size_t limit, const BackdropReplayBounds& replay,
+                              Rect sample) const {
+    if (sample.IsEmpty()) return limit;
+    // Split substantial runs outside the batch's sample so HWUI can skip them during capture.
+    // Never split an ordinary opacity group, which must be blended as a unit.
+    std::size_t visible = 0;
+    bool sampled = false;
+    bool isolated = false;
+    for (auto i = begin; i < limit && i - first < replay.ordinary.size(); ++i) {
+      const auto& item = replay.ordinary[i - first];
+      if (item.bounds.IsEmpty()) continue;
+      const bool intersects = item.bounds.Intersects(sample);
+      if (visible >= 4 && sampled != intersects && !isolated && !item.isolated) return i;
+      ++visible;
+      sampled = intersects;
+      isolated = item.isolated;
+    }
+    return limit;
+  }
+
   std::size_t first = 0;
   std::size_t end = 0;
   std::size_t cursor = 0;
@@ -791,31 +875,24 @@ struct AndroidRenderer::CommandRange {
   std::span<const Subtree> subtrees{};
   std::span<const AndroidRenderSubtreePlan> plans{};
   android::LocalRef<jbyteArray> empty_bytes{};
+  const Recordings* recordings = nullptr;
+  const BackdropDraw* blur = nullptr;
 };
 
 struct AndroidRenderer::GpuBackdropRenderer {
   static constexpr int maximum_size = 4096;
 
-  struct Pixels {
-    int x = 0;
-    int y = 0;
-    int width = 0;
-    int height = 0;
-
-    bool Empty() const { return width <= 0 || height <= 0; }
-  };
-
   struct Tile {
     std::size_t first;
     std::size_t end;
-    Pixels bounds;
+    PixelBounds bounds;
     int atlas_x = 0;
     int atlas_y = 0;
     std::optional<std::size_t> batch = std::nullopt;
   };
 
   struct Fill {
-    Pixels bounds;
+    PixelBounds bounds;
     Color color;
   };
 
@@ -843,7 +920,10 @@ struct AndroidRenderer::GpuBackdropRenderer {
       for (const auto& batch : source) count += batch.size();
       commands.reserve(count);
       for (auto& batch : source) {
-        for (auto& draw : batch) draw.command = &commands.emplace_back(*draw.command);
+        for (auto& draw : batch) {
+          draw.command = &commands.emplace_back(*draw.command);
+          draw.opacity_groups.clear();
+        }
       }
       batches = std::move(source);
     }
@@ -876,25 +956,6 @@ struct AndroidRenderer::GpuBackdropRenderer {
 
   ~GpuBackdropRenderer() {
     if (filter) filter->AbandonContext();
-  }
-
-  static std::size_t IndexSubtrees(const RenderNode& node, std::size_t cursor,
-                                   std::vector<CommandRange::Subtree>& subtrees) {
-    if (!node.visible || node.opacity <= 0.0F) return cursor;
-    const auto raster_count = [](const Drawing& drawing) {
-      return std::ranges::count_if(drawing.Commands(), [](const PaintCommand& command) {
-        return !std::holds_alternative<PlacePlatformViewCommand>(command);
-      });
-    };
-    const auto index = subtrees.size();
-    subtrees.emplace_back();
-    cursor += raster_count(node.content);
-    for (const auto* child : node.children) {
-      if (child) cursor = IndexSubtrees(*child, cursor, subtrees);
-    }
-    cursor += raster_count(node.foreground);
-    subtrees[index] = {cursor, subtrees.size() - index};
-    return cursor;
   }
 
   Atlas BuildAtlas(const CommandRange& range, const BackdropReplayBounds& replay, int limit) {
@@ -939,13 +1000,13 @@ struct AndroidRenderer::GpuBackdropRenderer {
 
       auto bounds = choose_pixels(suffix.front());
       if (end_slot > begin_slot + 1 && !bounds.Empty()) {
-        const auto area = [](Pixels rect) { return rect.width * rect.height; };
+        const auto area = [](PixelBounds rect) { return rect.width * rect.height; };
         int best_saving = std::max(65536, area(bounds) / 8);
         std::size_t split = 0;
         Rect prefix;
         bool previous_isolated = false;
-        Pixels prefix_pixels;
-        Pixels suffix_pixels;
+        PixelBounds prefix_pixels;
+        PixelBounds suffix_pixels;
         for (auto slot = begin_slot; slot < end_slot; ++slot) {
           const auto& entry = ordinary[slot];
           if (entry.bounds.IsEmpty()) continue;
@@ -1149,29 +1210,6 @@ private:
     return {best_width, best_height};
   }
 
-  static Rect Union(Rect a, Rect b) {
-    if (a.IsEmpty()) return b;
-    if (b.IsEmpty()) return a;
-    const float left = std::min(a.x, b.x);
-    const float top = std::min(a.y, b.y);
-    const float right = std::max(a.x + a.width, b.x + b.width);
-    const float bottom = std::max(a.y + a.height, b.y + b.height);
-    return {left, top, right - left, bottom - top};
-  }
-
-  static Pixels ToPixels(Rect rect, int width, int height, int padding = 0) {
-    if (rect.IsEmpty() || !std::isfinite(rect.x) || !std::isfinite(rect.y) ||
-        !std::isfinite(rect.width) || !std::isfinite(rect.height)) return {};
-    const auto clamp = [](float value, int limit) {
-      return static_cast<int>(std::clamp(value, 0.0F, static_cast<float>(limit)));
-    };
-    const int x = clamp(std::floor(rect.x) - padding, width);
-    const int y = clamp(std::floor(rect.y) - padding, height);
-    const int right = clamp(std::ceil(rect.x + rect.width) + padding, width);
-    const int bottom = clamp(std::ceil(rect.y + rect.height) + padding, height);
-    return {x, y, right - x, bottom - y};
-  }
-
   void Target(int width, int height) {
     glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
     glViewport(0, 0, width, height);
@@ -1215,13 +1253,7 @@ private:
   }
 
   bool DrawBatch(int width, int height, Transform2D to_pixels, const BackdropBatch& batch) {
-    Rect sample;
-    for (const auto& draw : batch) {
-      const auto read = TransformBounds(ComposeTransform(to_pixels, draw.transform),
-                                        BackdropAccess::SampleBounds(*draw.command));
-      sample = Union(sample, read);
-    }
-    const auto crop = ToPixels(sample, width, height, 1);
+    const auto crop = BackdropSampleBounds(batch, to_pixels, width, height);
     if (crop.Empty()) return true;
 
     auto& storage = AcquireScratch(crop.width, crop.height);
@@ -1250,7 +1282,7 @@ private:
       const Rect bounds = TransformBounds(ComposeTransform(to_pixels, draw.transform), draw.command->rect);
       const Rect clip = draw.clip ? TransformBounds(to_pixels, *draw.clip)
                                   : Rect{0, 0, static_cast<float>(width), static_cast<float>(height)};
-      const Pixels output = ToPixels(bounds.Intersection(clip), width, height);
+      const PixelBounds output = ToPixels(bounds.Intersection(clip), width, height);
       if (output.Empty()) continue;
       glScissor(output.x, output.y, output.width, output.height);
       glUniform4f(replace_uniforms.clip, clip.x, clip.y, clip.x + clip.width, clip.y + clip.height);
@@ -1446,7 +1478,7 @@ AndroidRenderer::~AndroidRenderer() = default;
 
 void AndroidRenderer::Initialize(JNIEnv* environment, jclass view_class) {
   draw_brush_rect_ =
-      environment->GetMethodID(view_class, "drawBrushRect", "(Landroid/graphics/Canvas;FFFFII[F[F[IF)V");
+      environment->GetMethodID(view_class, "drawBrushRect", "(Landroid/graphics/Canvas;FFFFII[F[F[IFFFF)V");
   draw_text_ =
       environment->GetMethodID(view_class, "drawText", "(Landroid/graphics/Canvas;[BFFFFFFIFI[BIIIIIII[B[B)V");
   draw_prepared_text_ = environment->GetMethodID(
@@ -1463,14 +1495,16 @@ void AndroidRenderer::Initialize(JNIEnv* environment, jclass view_class) {
   draw_circle_ = environment->GetMethodID(view_class, "drawCircle", "(Landroid/graphics/Canvas;FFFI)V");
   draw_line_ = environment->GetMethodID(view_class, "drawLine", "(Landroid/graphics/Canvas;FFFFIFIIF[FF)V");
   draw_arc_ = environment->GetMethodID(view_class, "drawArc", "(Landroid/graphics/Canvas;FFFFFIFIIF[FF)V");
-  draw_border_ = environment->GetMethodID(view_class, "drawBorder", "(Landroid/graphics/Canvas;FFFFIFF)V");
-  draw_shadow_ = environment->GetMethodID(view_class, "drawShadow", "(Landroid/graphics/Canvas;FFFFIFF)V");
+  draw_border_ = environment->GetMethodID(view_class, "drawBorder", "(Landroid/graphics/Canvas;FFFFIFFFFF)V");
+  draw_shadow_ =
+      environment->GetMethodID(view_class, "drawShadow", "(Landroid/graphics/Canvas;FFFFIFFFFFFFFFFFF)V");
   fill_brush_path_ =
       environment->GetMethodID(view_class, "fillBrushPath", "(Landroid/graphics/Canvas;[FIII[F[F[I)V");
   stroke_brush_path_ =
       environment->GetMethodID(view_class, "strokeBrushPath", "(Landroid/graphics/Canvas;[FII[F[F[IFIIF[FF)V");
-  draw_path_shadow_ = environment->GetMethodID(view_class, "drawPathShadow", "(Landroid/graphics/Canvas;[FFFFFIFFFI)V");
-  push_clip_ = environment->GetMethodID(view_class, "pushClip", "(Landroid/graphics/Canvas;FFFFF)V");
+  draw_path_shadow_ =
+      environment->GetMethodID(view_class, "drawPathShadow", "(Landroid/graphics/Canvas;[F[FFFFFIFFFI)V");
+  push_clip_ = environment->GetMethodID(view_class, "pushClip", "(Landroid/graphics/Canvas;FFFFFFFF)V");
   push_path_clip_ = environment->GetMethodID(view_class, "pushPathClip", "(Landroid/graphics/Canvas;[FI)V");
   pop_clip_ = environment->GetMethodID(view_class, "popClip", "(Landroid/graphics/Canvas;)V");
   push_opacity_ = environment->GetMethodID(view_class, "pushOpacity", "(Landroid/graphics/Canvas;F)V");
@@ -1489,19 +1523,23 @@ void AndroidRenderer::Initialize(JNIEnv* environment, jclass view_class) {
       environment->GetMethodID(view_class, "endCachedRenderNode", "(Landroid/graphics/Canvas;JZ)V");
   evict_cached_render_node_ = environment->GetMethodID(view_class, "evictCachedRenderNode", "(J)V");
 
-  begin_backdrop_ = environment->GetMethodID(
-      view_class, "beginBackdropCanvas", "(Landroid/graphics/Canvas;I)Landroid/graphics/Canvas;");
-  finish_backdrop_ = environment->GetMethodID(
-      view_class, "finishBackdropCanvas", "(Landroid/graphics/Canvas;Landroid/graphics/Canvas;F)V");
-  backdrop_crop_pixels_ = environment->GetMethodID(
-      view_class, "backdropCropPixels", "(Landroid/graphics/Canvas;IIII)Ljava/nio/ByteBuffer;");
-  make_backdrop_bitmap_ = environment->GetMethodID(
-      view_class, "makeBackdropBitmap", "(IILjava/nio/ByteBuffer;)Landroid/graphics/Bitmap;");
-  draw_backdrop_ = environment->GetMethodID(
-      view_class, "drawBackdropBitmap", "(Landroid/graphics/Canvas;Landroid/graphics/Bitmap;FF)V");
   get_width_ = environment->GetMethodID(view_class, "getWidth", "()I");
   get_height_ = environment->GetMethodID(view_class, "getHeight", "()I");
   backdrop_density_ = environment->GetMethodID(view_class, "backdropDensity", "()F");
+
+  begin_hardware_backdrop_ = environment->GetMethodID(
+      view_class, "beginHardwareBackdrop", "(Landroid/graphics/Canvas;Z)Z");
+  begin_backdrop_part_ = environment->GetMethodID(view_class, "beginBackdropPart", "(JIIII)Landroid/graphics/Canvas;");
+  prepare_backdrop_blur_ = environment->GetMethodID(view_class, "prepareBackdropBlur", "(IIIIF)V");
+  draw_backdrop_blur_ = environment->GetMethodID(view_class, "drawBackdropBlur", "(Landroid/graphics/Canvas;)V");
+  push_backdrop_group_ = environment->GetMethodID(view_class, "pushBackdropGroup", "(IIIIF)V");
+  pop_backdrop_group_ = environment->GetMethodID(view_class, "popBackdropGroup", "()V");
+  finish_hardware_backdrop_ = environment->GetMethodID(
+      view_class, "finishHardwareBackdrop", "(Landroid/graphics/Canvas;)V");
+  if (!begin_hardware_backdrop_ || !begin_backdrop_part_ || !prepare_backdrop_blur_ || !draw_backdrop_blur_ ||
+      !push_backdrop_group_ || !pop_backdrop_group_ || !finish_hardware_backdrop_) {
+    throw std::runtime_error("HuxerUI Android hardware backdrop methods do not match the platform backend");
+  }
 
   reuse_gpu_backdrop_ = environment->GetMethodID(view_class, "reuseGpuBackdrop", "(Landroid/graphics/Canvas;J)Z");
   prepare_gpu_backdrop_ = environment->GetMethodID(view_class, "prepareGpuBackdrop", "(Landroid/graphics/Canvas;)I");
@@ -1510,7 +1548,6 @@ void AndroidRenderer::Initialize(JNIEnv* environment, jclass view_class) {
   push_gpu_backdrop_tile_ =
       environment->GetMethodID(view_class, "pushGpuBackdropTile", "(Landroid/graphics/Canvas;IIIIII)V");
   end_gpu_backdrop_ = environment->GetMethodID(view_class, "endGpuBackdrop", "(Landroid/graphics/Canvas;JZ)I");
-
   if (!reuse_gpu_backdrop_ || !prepare_gpu_backdrop_ || !use_gpu_backdrop_ || !begin_gpu_backdrop_ ||
       !push_gpu_backdrop_tile_ || !end_gpu_backdrop_) {
     throw std::runtime_error("HuxerUI Android GPU backdrop methods do not match the platform backend");
@@ -1519,6 +1556,17 @@ void AndroidRenderer::Initialize(JNIEnv* environment, jclass view_class) {
       !end_cached_render_node_ || !evict_cached_render_node_) {
     throw std::runtime_error("HuxerUI Android RenderNode cache methods do not match the platform backend");
   }
+
+  begin_backdrop_ = environment->GetMethodID(
+      view_class, "beginBackdropCanvas", "(Landroid/graphics/Canvas;IIIII)Landroid/graphics/Canvas;");
+  finish_backdrop_ = environment->GetMethodID(
+      view_class, "finishBackdropCanvas", "(Landroid/graphics/Canvas;Landroid/graphics/Canvas;F)V");
+  backdrop_crop_pixels_ = environment->GetMethodID(
+      view_class, "backdropCropPixels", "(Landroid/graphics/Canvas;IIII)Ljava/nio/ByteBuffer;");
+  make_backdrop_bitmap_ = environment->GetMethodID(
+      view_class, "makeBackdropBitmap", "(IILjava/nio/ByteBuffer;)Landroid/graphics/Bitmap;");
+  draw_backdrop_ = environment->GetMethodID(
+      view_class, "drawBackdropBitmap", "(Landroid/graphics/Canvas;Landroid/graphics/Bitmap;FF)V");
   if (!begin_backdrop_ || !finish_backdrop_ || !backdrop_crop_pixels_ || !make_backdrop_bitmap_ ||
       !draw_backdrop_ || !get_width_ || !get_height_ || !backdrop_density_) {
     throw std::runtime_error("HuxerUI Android backdrop methods do not match the platform backend");
@@ -1756,10 +1804,16 @@ bool AndroidRenderer::RenderSceneNode(
     range->subtrees = range->subtrees.subspan(1);
   }
 
-  if (apply_opacity && opacity < 1.0F && range != nullptr && !range->batches.empty() &&
-      RenderSceneHasBackdrop(&node)) {
-    auto readable = android::LocalRef<jobject>(
-        environment, environment->CallObjectMethod(view, begin_backdrop_, canvas, 0));
+  Rect sample;
+  if (apply_opacity && opacity < 1.0F && range != nullptr && !range->batches.empty()) {
+    const auto remaining = std::span{range->batches}.subspan(range->batch_index);
+    sample = BackdropGroupBounds(node, remaining, range->scale).Intersection(
+        {0, 0, static_cast<float>(range->width), static_cast<float>(range->height)});
+  }
+  if (!sample.IsEmpty()) {
+    auto readable = android::LocalRef<jobject>(environment, environment->CallObjectMethod(
+        view, begin_backdrop_, canvas, 0, static_cast<jint>(sample.x), static_cast<jint>(sample.y),
+        static_cast<jint>(sample.width), static_cast<jint>(sample.height)));
     if (environment->ExceptionCheck()) return false;
     if (readable) {
       const bool saved_cache = std::exchange(range->use_render_node_cache, false);
@@ -1782,7 +1836,9 @@ bool AndroidRenderer::RenderSceneNode(
     }
   }
 
-  const bool translucent = apply_opacity && opacity < 1.0F;
+  // A group spanning multiple recordings applies opacity once when its last part is complete.
+  const bool translucent = apply_opacity && opacity < 1.0F &&
+                           !(range && range->recordings && range->recordings->groups.contains(&node));
   if (translucent) {
     environment->CallVoidMethod(view, push_opacity_, canvas, opacity);
     if (environment->ExceptionCheck()) {
@@ -1897,7 +1953,8 @@ void AndroidRenderer::RenderCommand(JNIEnv* environment, jobject view, jobject c
       brush.geometry.Get(),
       brush.stops.Get(),
       brush.colors.Get(),
-      command.corner_radius
+      command.corner_radii.top_left, command.corner_radii.top_right,
+      command.corner_radii.bottom_right, command.corner_radii.bottom_left
   );
 }
 
@@ -2196,64 +2253,6 @@ void AndroidRenderer::RenderCommand(JNIEnv* environment, jobject view, jobject c
   }
 }
 
-void AndroidRenderer::RenderCommand(JNIEnv* environment, jobject view, jobject canvas, const FillPathCommand& command) {
-  android::LocalRef<jfloatArray> path(environment, ToPathArray(environment, command.path));
-  JavaBrush brush = ToJavaBrush(environment, command.brush_bounds, command.brush);
-  if (!path || !brush.IsValid()) {
-    return;
-  }
-  environment->CallVoidMethod(
-      view, fill_brush_path_, canvas, path.Get(), static_cast<jint>(command.fill_rule), brush.kind, brush.color,
-      brush.geometry.Get(), brush.stops.Get(), brush.colors.Get()
-  );
-}
-
-void AndroidRenderer::RenderCommand(
-    JNIEnv* environment, jobject view, jobject canvas, const StrokePathCommand& command
-) {
-  android::LocalRef<jfloatArray> path(environment, ToPathArray(environment, command.path));
-  JavaBrush brush = ToJavaBrush(environment, command.brush_bounds, command.brush);
-  android::LocalRef<jfloatArray> dashes(
-      environment,
-      command.style.dash_pattern.empty() ? nullptr : ToFloatArray(environment, command.style.dash_pattern)
-  );
-  if (!path || !brush.IsValid() || (!command.style.dash_pattern.empty() && !dashes)) {
-    return;
-  }
-  environment->CallVoidMethod(
-      view, stroke_brush_path_, canvas, path.Get(), brush.kind, brush.color, brush.geometry.Get(), brush.stops.Get(),
-      brush.colors.Get(), command.style.width,
-      static_cast<jint>(command.style.cap), static_cast<jint>(command.style.join), command.style.miter_limit,
-      dashes.Get(), command.style.dash_offset
-  );
-}
-
-void AndroidRenderer::RenderCommand(
-    JNIEnv* environment, jobject view, jobject canvas, const DrawPathShadowCommand& command
-) {
-  jfloatArray path = ToPathArray(environment, command.path);
-  if (path == nullptr) {
-    return;
-  }
-  const Rect bounds = command.path.Bounds();
-  environment->CallVoidMethod(
-      view,
-      draw_path_shadow_,
-      canvas,
-      path,
-      bounds.x,
-      bounds.y,
-      bounds.width,
-      bounds.height,
-      PackColor(command.color),
-      command.offset.x,
-      command.offset.y,
-      command.blur_radius,
-      static_cast<jint>(command.fill_rule)
-  );
-  environment->DeleteLocalRef(path);
-}
-
 void AndroidRenderer::RenderCommand(JNIEnv* environment, jobject view, jobject canvas, const DrawArcCommand& command) {
   jfloatArray dashes =
       command.style.dash_pattern.empty() ? nullptr : ToFloatArray(environment, command.style.dash_pattern);
@@ -2289,7 +2288,7 @@ void AndroidRenderer::RenderCommand(
       command.style.miter_limit != 4.0F) {
     RenderCommand(environment, view, canvas,
                   StrokePathCommand{
-                      CreateBorderStrokePath(command.rect, CornerRadii{command.corner_radius}, command.style.width),
+                      CreateBorderStrokePath(command.rect, command.corner_radii, command.style.width),
                       command.color,
                       command.rect,
                       command.style,
@@ -2306,7 +2305,8 @@ void AndroidRenderer::RenderCommand(
       command.rect.height,
       PackColor(command.color),
       command.style.width,
-      command.corner_radius
+      command.corner_radii.top_left, command.corner_radii.top_right,
+      command.corner_radii.bottom_right, command.corner_radii.bottom_left
   );
 }
 
@@ -2318,37 +2318,49 @@ void AndroidRenderer::RenderCommand(
     return;
   }
   environment->CallVoidMethod(
-      view,
-      draw_shadow_,
-      canvas,
-      resolved.caster.x,
-      resolved.caster.y,
-      resolved.caster.width,
-      resolved.caster.height,
-      PackColor(command.color),
-      command.blur_radius,
-      resolved.corner_radius
+      view, draw_shadow_, canvas, resolved.caster.x, resolved.caster.y, resolved.caster.width, resolved.caster.height,
+      PackColor(command.color), command.blur_radius, command.offset.x, command.offset.y, command.spread,
+      resolved.corner_radii.top_left, resolved.corner_radii.top_right,
+      resolved.corner_radii.bottom_right, resolved.corner_radii.bottom_left,
+      command.corner_radii.top_left, command.corner_radii.top_right,
+      command.corner_radii.bottom_right, command.corner_radii.bottom_left
   );
 }
 
 void AndroidRenderer::RenderBackdrop(JNIEnv* environment, jobject view, jobject canvas,
                                      const DrawBackdropCommand& command, CommandRange& range) {
+  if (range.blur) {
+    const auto& transform = range.blur->transform;
+    const auto inverse = InverseTransform(transform);
+    if (!inverse) return;
+    // Keep the actual Canvas clip stack for replacement. Only the sample uses window coordinates.
+    RenderCommand(environment, view, canvas, PushClipCommand{command.rect, command.corner_radii});
+    if (environment->ExceptionCheck()) return;
+    RenderCommand(environment, view, canvas, PushTransformCommand{*inverse});
+    if (environment->ExceptionCheck()) return;
+    environment->CallVoidMethod(view, draw_backdrop_blur_, canvas);
+    if (environment->ExceptionCheck()) return;
+    RenderCommand(environment, view, canvas, PopTransformCommand{});
+    if (!environment->ExceptionCheck()) RenderCommand(environment, view, canvas, PopClipCommand{});
+    return;
+  }
   if (range.batch_index >= range.batches.size()) return;
   const auto& batch = range.batches[range.batch_index];
   if (batch[range.draw_index].command_index != range.cursor - 1) return;
   if (range.draw_index == 0) {
-    const auto crop = BackdropRenderer::ComputeCropBounds(range.width, range.height, range.scale, batch);
+    const Transform2D to_pixels{range.scale, 0, 0, range.scale, 0, 0};
+    const auto crop = BackdropSampleBounds(batch, to_pixels, range.width, range.height);
     if (!crop.Empty()) {
       auto pixels = android::LocalRef<jobject>(
           environment,
           environment->CallObjectMethod(
-              view, backdrop_crop_pixels_, canvas, crop.left, crop.top, crop.width, crop.height));
+              view, backdrop_crop_pixels_, canvas, crop.x, crop.y, crop.width, crop.height));
       if (pixels && !environment->ExceptionCheck()) {
         auto* buffer = static_cast<const std::byte*>(environment->GetDirectBufferAddress(pixels.Get()));
         const auto size = environment->GetDirectBufferCapacity(pixels.Get());
         if (buffer && size > 0 && !environment->ExceptionCheck()) {
           if (!backdrop_) backdrop_ = std::make_unique<BackdropRenderer>();
-          if (backdrop_->FilterCrop({buffer, static_cast<std::size_t>(size)}, crop, range.scale, batch,
+          if (backdrop_->FilterCrop({buffer, static_cast<std::size_t>(size)}, crop, to_pixels, batch,
                                     range.filtered_bounds)) {
             // This buffer borrows the filter's storage. makeBackdropBitmap copies the pixels before returning.
             auto output = android::LocalRef<jobject>(
@@ -2381,6 +2393,59 @@ void AndroidRenderer::RenderBackdrop(JNIEnv* environment, jobject view, jobject 
   }
 }
 
+void AndroidRenderer::RenderCommand(JNIEnv* environment, jobject view, jobject canvas, const FillPathCommand& command) {
+  android::LocalRef<jfloatArray> path(environment, ToPathArray(environment, command.path));
+  JavaBrush brush = ToJavaBrush(environment, command.brush_bounds, command.brush);
+  if (!path || !brush.IsValid()) {
+    return;
+  }
+  environment->CallVoidMethod(
+      view, fill_brush_path_, canvas, path.Get(), static_cast<jint>(command.fill_rule), brush.kind, brush.color,
+      brush.geometry.Get(), brush.stops.Get(), brush.colors.Get()
+  );
+}
+
+void AndroidRenderer::RenderCommand(
+    JNIEnv* environment, jobject view, jobject canvas, const StrokePathCommand& command
+) {
+  android::LocalRef<jfloatArray> path(environment, ToPathArray(environment, command.path));
+  JavaBrush brush = ToJavaBrush(environment, command.brush_bounds, command.brush);
+  android::LocalRef<jfloatArray> dashes(
+      environment,
+      command.style.dash_pattern.empty() ? nullptr : ToFloatArray(environment, command.style.dash_pattern)
+  );
+  if (!path || !brush.IsValid() || (!command.style.dash_pattern.empty() && !dashes)) {
+    return;
+  }
+  environment->CallVoidMethod(
+      view, stroke_brush_path_, canvas, path.Get(), brush.kind, brush.color, brush.geometry.Get(), brush.stops.Get(),
+      brush.colors.Get(), command.style.width,
+      static_cast<jint>(command.style.cap), static_cast<jint>(command.style.join), command.style.miter_limit,
+      dashes.Get(), command.style.dash_offset
+  );
+}
+
+void AndroidRenderer::RenderCommand(
+    JNIEnv* environment, jobject view, jobject canvas, const DrawPathShadowCommand& command
+) {
+  android::LocalRef<jfloatArray> path(environment, ToPathArray(environment, command.path));
+  if (!path) {
+    return;
+  }
+  android::LocalRef<jfloatArray> excluded_path(
+      environment, command.excluded_path ? ToPathArray(environment, *command.excluded_path) : nullptr
+  );
+  if (command.excluded_path && !excluded_path) {
+    return;
+  }
+  const Rect bounds = command.path.Bounds();
+  environment->CallVoidMethod(
+      view, draw_path_shadow_, canvas, path.Get(), excluded_path.Get(), bounds.x, bounds.y, bounds.width, bounds.height,
+      PackColor(command.color), command.offset.x, command.offset.y, command.blur_radius,
+      static_cast<jint>(command.fill_rule)
+  );
+}
+
 void AndroidRenderer::RenderCommand(JNIEnv* environment, jobject view, jobject canvas, const PushClipCommand& command) {
   environment->CallVoidMethod(
       view,
@@ -2390,7 +2455,8 @@ void AndroidRenderer::RenderCommand(JNIEnv* environment, jobject view, jobject c
       command.rect.y,
       command.rect.width,
       command.rect.height,
-      command.corner_radius
+      command.corner_radii.top_left, command.corner_radii.top_right,
+      command.corner_radii.bottom_right, command.corner_radii.bottom_left
   );
 }
 
@@ -2429,6 +2495,115 @@ void AndroidRenderer::RenderCommand(
     JNIEnv*, jobject, jobject, const PlacePlatformViewCommand&
 ) {}
 
+bool AndroidRenderer::DrawHardwareBackdrop(
+    JNIEnv* environment, jobject view, jobject canvas, const RenderNode& root, const CommandRange& range,
+    const BackdropReplayBounds& replay, bool background
+) {
+  // Choose the backend before recording anything. A later shader may read all earlier filter output in this slice.
+  for (const auto& batch : range.batches) {
+    for (const auto& draw : batch) {
+      const auto& transform = draw.transform;
+      if (BackdropAccess::Shader(draw.command->filter) || transform.m11 <= 0.0F || transform.m11 != transform.m22 ||
+          transform.m12 != 0.0F || transform.m21 != 0.0F) {
+        return false;
+      }
+    }
+  }
+  if (!environment->CallBooleanMethod(view, begin_hardware_backdrop_, canvas, static_cast<jboolean>(background))) {
+    return false;
+  }
+
+  CommandRange::Recordings records;
+  const std::span<const BackdropBatch> batches = range.batches;
+  for (std::size_t i = 0; i < batches.size(); ++i) {
+    for (const auto* group : batches[i].front().opacity_groups) {
+      if (!records.groups.contains(group)) {
+        records.groups.emplace(group, BackdropGroupBounds(*group, batches.subspan(i), range.scale));
+      }
+    }
+  }
+  std::vector<CommandRange::Subtree> subtrees;
+  const auto end = std::min(range.end, CommandRange::IndexSubtrees(root, 0, subtrees, &records));
+  const Transform2D to_pixels{range.scale, 0, 0, range.scale, 0, 0};
+  const auto record = [&](std::size_t first, std::size_t last, const BackdropDraw* blur) {
+    if (first >= last || environment->ExceptionCheck()) return;
+    Rect bounds{};
+    auto key = CommandRange::Recordings::Mix(first, last);
+    if (blur) {
+      bounds = TransformBounds(blur->transform, blur->command->rect);
+      key = 0;
+    } else {
+      for (auto i = first; i < last; ++i) {
+        const auto slot = i - range.first;
+        if (slot < replay.ordinary.size()) {
+          bounds = Union(bounds, replay.ordinary[slot].bounds);
+        }
+        key = key && records.keys[i] ? CommandRange::Recordings::Mix(key, records.keys[i]) : 0;
+      }
+    }
+    const auto area = ToPixels(TransformBounds(to_pixels, bounds), range.width, range.height, 2);
+    if (area.Empty()) return;
+    android::LocalRef<jobject> target(environment, environment->CallObjectMethod(
+        view, begin_backdrop_part_, static_cast<jlong>(key), area.x, area.y, area.width, area.height));
+    if (!target || environment->ExceptionCheck()) return;
+    CommandRange pass{first, last, 0};
+    pass.width = range.width;
+    pass.height = range.height;
+    pass.scale = range.scale;
+    pass.replay_stacks = true;
+    pass.subtrees = subtrees;
+    pass.recordings = &records;
+    pass.blur = blur;
+    HUXERUI_DISCARD(RenderSceneNode(environment, view, target.Get(), root, &pass));
+  };
+
+  std::size_t first = range.first;
+  auto boundary = records.boundaries.begin();
+  const auto record_until = [&](std::size_t last, Rect sample = {}) {
+    while (first < last || boundary != records.boundaries.end()) {
+      const bool at_group = boundary != records.boundaries.end() && std::min(boundary->index, end) <= last;
+      const auto stop = at_group ? std::clamp(boundary->index, range.first, end) : last;
+      while (first < stop) {
+        const auto next = range.OrdinaryPartEnd(first, stop, replay, sample);
+        record(first, next, nullptr);
+        if (environment->ExceptionCheck()) return;
+        first = next;
+      }
+      if (!at_group) return;
+      if (const auto* group = boundary->group) {
+        const auto area = ToPixels(records.groups.at(group), range.width, range.height);
+        environment->CallVoidMethod(view, push_backdrop_group_, area.x, area.y, area.width, area.height,
+                                    group->opacity);
+      } else {
+        environment->CallVoidMethod(view, pop_backdrop_group_);
+      }
+      if (environment->ExceptionCheck()) return;
+      ++boundary;
+    }
+  };
+
+  for (const auto& batch : batches) {
+    const auto crop = BackdropSampleBounds(batch, to_pixels, range.width, range.height);
+    const Rect sample{crop.x / range.scale, crop.y / range.scale, crop.width / range.scale, crop.height / range.scale};
+    for (std::size_t i = 0; i < batch.size(); ++i) {
+      const auto& effect = batch[i];
+      record_until(effect.command_index, i == 0 ? sample : Rect{});
+      if (environment->ExceptionCheck()) return true;
+      if (i == 0 && !crop.Empty()) {
+        const auto sigma = BackdropAccess::Sampling(effect.command->filter).blur_sigma;
+        environment->CallVoidMethod(view, prepare_backdrop_blur_, crop.x, crop.y, crop.width, crop.height,
+                                    sigma * range.scale * effect.transform.m11);
+      }
+      if (!crop.Empty()) record(effect.command_index, effect.command_index + 1, &effect);
+      if (environment->ExceptionCheck()) return true;
+      first = effect.command_index + 1;
+    }
+  }
+  record_until(end);
+  if (!environment->ExceptionCheck()) environment->CallVoidMethod(view, finish_hardware_backdrop_, canvas);
+  return true;
+}
+
 bool AndroidRenderer::CaptureGpuBackdrop(JNIEnv* environment, jobject view, jobject canvas, const RenderFrame& frame,
                                          const CommandRange& range, const BackdropReplayBounds& replay) {
   for (const auto& batch : range.batches) {
@@ -2460,7 +2635,7 @@ bool AndroidRenderer::CaptureGpuBackdrop(JNIEnv* environment, jobject view, jobj
   atlas.revision = revision;
   std::vector<CommandRange::Subtree> subtrees;
   const auto& root = *frame.scene.root;
-  GpuBackdropRenderer::IndexSubtrees(root, 0, subtrees);
+  CommandRange::IndexSubtrees(root, 0, subtrees);
   atlas.RetainBatches(range.batches);
 
   auto capture = android::LocalRef<jobject>(environment, environment->CallObjectMethod(
@@ -2583,15 +2758,17 @@ void AndroidRenderer::DrawSlice(
     BackdropReplayBounds replay;
     if (filter && width > 0 && height > 0 && width <= GpuBackdropRenderer::maximum_size &&
         height <= GpuBackdropRenderer::maximum_size && std::isfinite(scale) && scale > 0.0F) {
-      range.batches = PlanBackdropBatches(*root, first, last - first, 1.0F / scale, entire_base ? &replay : nullptr);
+      range.batches = PlanBackdropBatches(*root, first, last - first, 1.0F / scale, &replay);
     }
     if (!range.batches.empty()) {
+      if (DrawHardwareBackdrop(environment, view, canvas, *root, range, replay, background)) return;
+      if (environment->ExceptionCheck()) return;
       if (entire_base && CaptureGpuBackdrop(environment, view, canvas, frame, range, replay)) {
         return;
       }
       if (environment->ExceptionCheck()) return;
       auto readable = android::LocalRef<jobject>(environment, environment->CallObjectMethod(
-          view, begin_backdrop_, canvas, background ? 1 : 2));
+          view, begin_backdrop_, canvas, background ? 1 : 2, 0, 0, 0, 0));
       if (environment->ExceptionCheck()) return;
       if (readable) {
         range.replay_stacks = true;

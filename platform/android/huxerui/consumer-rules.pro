@@ -31,7 +31,14 @@
     private void drawPreparedText(android.graphics.Canvas, java.lang.Object, float, float, float, float, float, float,
         int);
     private float backdropDensity();
-    private android.graphics.Canvas beginBackdropCanvas(android.graphics.Canvas, int);
+    private boolean beginHardwareBackdrop(android.graphics.Canvas, boolean);
+    private android.graphics.Canvas beginBackdropPart(long, int, int, int, int);
+    private void prepareBackdropBlur(int, int, int, int, float);
+    private void drawBackdropBlur(android.graphics.Canvas);
+    private void pushBackdropGroup(int, int, int, int, float);
+    private void popBackdropGroup();
+    private void finishHardwareBackdrop(android.graphics.Canvas);
+    private android.graphics.Canvas beginBackdropCanvas(android.graphics.Canvas, int, int, int, int, int);
     private void finishBackdropCanvas(android.graphics.Canvas, android.graphics.Canvas, float);
     private java.nio.ByteBuffer backdropCropPixels(android.graphics.Canvas, int, int, int, int);
     private android.graphics.Bitmap makeBackdropBitmap(int, int, java.nio.ByteBuffer);

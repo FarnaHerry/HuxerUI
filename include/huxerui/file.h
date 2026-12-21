@@ -197,6 +197,14 @@ public:
       FileAccessMode access = FileAccessMode::ReadOnly, FileOpenMode mode = FileOpenMode::OpenExisting
   ) const;
 
+  /// @brief Maps an ordinary file into read-only memory on the calling thread without copying its contents.
+  /// @return A retained view of the whole file, empty for an empty file. Web and files that cannot be mapped
+  /// report Unsupported. A file too large to address reports TooLarge.
+  /// Copies and slices keep the mapping alive. AsBytes() only borrows the memory.
+  /// @warning Keep the file unchanged until the last view is released. Truncation or loss of the backing
+  /// storage can fault on a later memory access, after this call has succeeded.
+  IoResult<BufferReference> MapReadOnly() const;
+
   /// @brief Reads an entire ordinary file into owned memory.
   /// @return Bytes, including an empty buffer for an empty file, or an IoError such as NotFound, IsDirectory,
   /// Unsupported for a non-ordinary entry, or TooLarge when the result cannot be represented.
@@ -465,6 +473,13 @@ public:
       FileAccessMode access = FileAccessMode::ReadOnly, FileOpenMode mode = FileOpenMode::OpenExisting
   ) const;
 
+  /// @brief Maps the whole referenced file on the calling thread, retaining access for the mapping's lifetime.
+  /// @return A read-only view, empty for an empty file. Providers without direct mapping support, including
+  /// Web and documents requiring coordinated reads, report Unsupported without copying the file.
+  /// @throws std::logic_error If this reference was moved from.
+  /// @warning As with File::MapReadOnly(), keep the file unchanged while any view or slice survives.
+  IoResult<BufferReference> MapReadOnly() const;
+
   /// @brief Reads the complete referenced file into owned memory on the calling thread.
   /// @return Bytes or an IoError. An empty file yields a successful empty buffer. A provider without
   /// synchronous access reports Unsupported before reading.
@@ -659,12 +674,22 @@ struct SaveFileOptions {
   FilePickerFilter filter;
 };
 
+/// @brief Outcome of saving an existing local file through FilePicker::SaveFileAsync().
+struct SaveFileResult {
+  /// True once the file was saved, even if the provider granted no further access.
+  bool saved = false;
+  /// The actual destination when access could be retained. Empty on failure or an export without access.
+  /// Keep this reference alive and check CanWrite() before using ReplaceWithAsync() for subsequent saves.
+  /// Use RememberAsync() to request access across launches on supported platforms.
+  std::optional<FileReference> destination{};
+};
+
 /// @brief The per-UiWindow service for system file selection, directory selection, and file export.
 /// Obtain a shared instance with UseService<FilePicker>() during composition. Capability queries do not
 /// present UI or request permission. Picker tasks are lazy; launch their owning TaskScope operation from a
 /// user event. Presentations share a queue within this service, while FileReference I/O does not use that queue.
 ///
-/// User dismissal is an ordinary empty/false result. Task cancellation instead suppresses continuation delivery
+/// User dismissal yields an empty selection or an unsaved result. Task cancellation suppresses continuation delivery
 /// and may not immediately dismiss native UI. On Web, picker presentation requires transient user activation:
 /// do not await unrelated work before opening the picker, and prepare files for export before the initiating click.
 /// @code{.cpp}
@@ -716,17 +741,17 @@ public:
   /// @brief Asks the user where to export an existing local file, then copies its contents to that destination.
   /// @param source An existing ordinary local file, prepared before presentation; the source is not moved or deleted.
   /// @param options Suggested output name and type hints. An empty suggested_name uses source.Name().
-  /// @return A task yielding true after export succeeds, or false on dismissal, denial, unsupported operation,
-  /// invalid source entry, or I/O failure. No selected path or writable FileReference is returned.
+  /// @return A task reporting whether the copy succeeded and any retained destination. Dismissal, denial,
+  /// unsupported operation, invalid source or I/O failure yield saved == false and no destination.
   /// @throws std::invalid_argument If the filter or suggested name is invalid, before returning the lazy task.
   /// @code{.cpp}
-  /// Task<bool> ExportReport(std::shared_ptr<FilePicker> picker, File prepared_file) {
+  /// Task<SaveFileResult> SaveReport(std::shared_ptr<FilePicker> picker, File prepared_file) {
   ///   SaveFileOptions options{
   ///       .suggested_name = "report.txt", .filter = {.name = "Text files", .extensions = {"txt"}}};
   ///   co_return co_await picker->SaveFileAsync(prepared_file, options);
   /// }
   /// @endcode
-  Task<bool> SaveFileAsync(File source, SaveFileOptions options = {}) const;
+  Task<SaveFileResult> SaveFileAsync(File source, SaveFileOptions options = {}) const;
 
   /// @brief Asks the user to select one existing directory and retains access to that directory tree.
   /// @param writable False requests a read-only grant enforced by reference operations for the directory and its

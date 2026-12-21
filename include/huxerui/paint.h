@@ -270,14 +270,14 @@ private:
   friend struct detail::BackdropAccess;
 };
 
-/// Fills one rectangle with a Brush and uniform corner radius.
+/// Fills a rounded rectangle with a Brush.
 struct DrawRectCommand {
   /// Destination rectangle in the active logical coordinate space.
   Rect rect;
   /// Source paint evaluated relative to rect.
   Brush brush;
-  /// Uniform outer corner radius normalized to fit rect.
-  float corner_radius = 0.0F;
+  /// Outer corner radii normalized to fit rect.
+  CornerRadii corner_radii{};
 
   bool operator==(const DrawRectCommand&) const = default;
 };
@@ -406,13 +406,13 @@ struct DrawBorderCommand {
   Color color;
   /// Normalized stroke configuration.
   StrokeStyle style;
-  /// Uniform outer corner radius normalized to fit rect.
-  float corner_radius = 0.0F;
+  /// Outer corner radii normalized to fit rect.
+  CornerRadii corner_radii{};
 
   bool operator==(const DrawBorderCommand&) const = default;
 };
 
-/// Draws a blurred solid-color shadow from a rounded rectangular caster.
+/// Draws an outer shadow, excluding the original rounded rectangle.
 struct DrawShadowCommand {
   /// Untranslated caster rectangle before spread is applied.
   Rect rect;
@@ -424,8 +424,8 @@ struct DrawShadowCommand {
   float blur_radius = 0.0F;
   /// Signed expansion applied to the caster before blurring.
   float spread = 0.0F;
-  /// Uniform caster corner radius.
-  float corner_radius = 0.0F;
+  /// Corner radii of the original rectangle before spread is applied.
+  CornerRadii corner_radii{};
 
   bool operator==(const DrawShadowCommand&) const = default;
 };
@@ -470,7 +470,7 @@ struct StrokePathCommand {
   bool operator==(const StrokePathCommand&) const = default;
 };
 
-/// Draws a blurred solid-color shadow from a filled path caster.
+/// Draws an outer shadow, excluding the original filled path.
 struct DrawPathShadowCommand {
   /// Caster geometry in the active logical coordinate space.
   Path path;
@@ -482,23 +482,20 @@ struct DrawPathShadowCommand {
   float blur_radius = 0.0F;
   /// Rule used to resolve overlapping caster contours.
   PathFillRule fill_rule = PathFillRule::NonZero;
+  /// Untranslated outline excluded from the shadow. Defaults to path when spread has not changed the outline.
+  std::optional<Path> excluded_path{};
 
   bool operator==(const DrawPathShadowCommand&) const = default;
 };
 
-/// Begins a rectangular clip with a uniform corner radius.
+/// Begins a rounded rectangle clip.
 struct PushClipCommand {
   /// Clip rectangle in the active logical coordinate space.
   Rect rect;
-  /// Uniform outer corner radius normalized to fit rect.
-  float corner_radius = 0.0F;
+  /// Outer corner radii normalized to fit rect.
+  CornerRadii corner_radii{};
 
   bool operator==(const PushClipCommand&) const = default;
-};
-
-/// Ends the most recently pushed clip.
-struct PopClipCommand {
-  bool operator==(const PopClipCommand&) const = default;
 };
 
 /// Begins a clip using the filled region of one path.
@@ -509,6 +506,11 @@ struct PushPathClipCommand {
   PathFillRule fill_rule = PathFillRule::NonZero;
 
   bool operator==(const PushPathClipCommand&) const = default;
+};
+
+/// Ends the most recently pushed clip.
+struct PopClipCommand {
+  bool operator==(const PopClipCommand&) const = default;
 };
 
 /// Concatenates a transform for subsequent commands.
@@ -763,13 +765,13 @@ public:
   /// Dashed borders begin on the top edge after the top-left corner and proceed clockwise.
   void DrawBorder(Rect rect, Color color, StrokeStyle style, CornerRadii corner_radii = {});
 
-  /// Draws a rounded rectangular shadow translated by offset.
+  /// Draws an outer shadow. Offset and spread move or resize only the shadow, never the excluded rectangle.
   ///
   /// blur_radius is the non-negative outer falloff around the spread caster; a negative spread contracts the caster.
   void DrawShadow(Rect rect, Color color, Point offset, float blur_radius, float spread = 0.0F,
                   CornerRadii corner_radii = {});
 
-  /// Filters pixels already composited in this drawing slice and opacity group.
+  /// Filters pixels already composited in this drawing slice, including the backdrop behind opacity groups.
   ///
   /// The active transform, clip and corner radii constrain the output. Sampling outsets may extend beyond rect.
   /// If the backdrop is unreadable, the command leaves the destination pixels intact.
@@ -796,7 +798,7 @@ public:
   /// @endcode
   void StrokePath(Path path, Brush brush, Rect brush_bounds, StrokeStyle style);
 
-  /// Draws a filled path shadow translated by offset.
+  /// Draws a translated shadow outside the original filled path.
   ///
   /// blur_radius is the non-negative outer falloff. Arbitrary path shadows do not support spread.
   void DrawPathShadow(Path path, Color color, Point offset, float blur_radius,

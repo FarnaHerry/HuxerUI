@@ -359,6 +359,98 @@ void main() {
   return Emval.toHandle(state);
 });
 
+EM_JS(void, CompositeBackdropGroup,
+      (emscripten::EM_VAL target, emscripten::EM_VAL group, float opacity, float x, float y, float w, float h), {
+  const context = Emval.toValue(target);
+  const canvas = Emval.toValue(group);
+  context.save();
+  try {
+    context.resetTransform();
+    context.globalAlpha *= opacity;
+    // The inherited pixels already contain the parent. Interpolate both color and alpha there.
+    context.globalCompositeOperation = "destination-out";
+    context.fillStyle = "black";
+    context.fillRect(x, y, w, h);
+    context.globalCompositeOperation = "lighter";
+    context.drawImage(canvas, x, y, w, h, x, y, w, h);
+    context.globalCompositeOperation = "source-over";
+    const outside = new Path2D();
+    outside.rect(0, 0, canvas.width, canvas.height);
+    outside.rect(x, y, w, h);
+    context.clip(outside, "evenodd");
+    context.drawImage(canvas, 0, 0);
+  } finally {
+    context.restore();
+  }
+});
+
+EM_JS(void, DrawExteriorShadow,
+      (emscripten::EM_VAL target, emscripten::EM_VAL source, emscripten::EM_VAL outline, emscripten::EM_VAL layer,
+       const char* color, float blur, float dx, float dy, float x, float y, float width, float height), {
+  const output = Emval.toValue(target);
+  const caster = Emval.toValue(source);
+  const excludedPath = Emval.toValue(outline);
+  const canvas = Emval.toValue(layer);
+  const matrix = output.getTransform();
+  const w = Math.abs(matrix.a * width) + Math.abs(matrix.c * height);
+  const h = Math.abs(matrix.b * width) + Math.abs(matrix.d * height);
+  const bounds = new Path2D();
+  bounds.rect(x, y, width, height);
+  let context = output;
+  let left, top;
+  if (canvas) {
+    // A nonzero winding path cannot be inverted with an even-odd clip. Isolate just the visible shadow.
+    const center = matrix.transformPoint({x: x + width / 2, y: y + height / 2});
+    left = Math.max(0, Math.floor(center.x - w / 2));
+    top = Math.max(0, Math.floor(center.y - h / 2));
+    const columns = Math.min(output.canvas.width, Math.ceil(center.x + w / 2)) - left;
+    const rows = Math.min(output.canvas.height, Math.ceil(center.y + h / 2)) - top;
+    if (!(columns > 0 && rows > 0)) return;
+    if (canvas.width !== columns) canvas.width = columns;
+    if (canvas.height !== rows) canvas.height = rows;
+    // The destination samples this mask after every fill. Avoid repeated GPU readbacks on software canvases.
+    context = canvas.getContext("2d", {willReadFrequently: true});
+    if (!context) return;
+    context.clearRect(0, 0, columns, rows);
+    matrix.e -= left;
+    matrix.f -= top;
+  }
+  context.save();
+  context.setTransform(matrix);
+  context.clip(bounds);
+  if (!canvas) {
+    bounds.addPath(excludedPath);
+    context.clip(bounds, "evenodd");
+  }
+  context.translate(dx, dy);
+  if (blur > 0) {
+    // Canvas shadow offsets use device pixels. Keep the opaque source outside the clipped output.
+    const shift = Math.ceil(w) + 2;
+    const transform = context.getTransform();
+    transform.e += shift;
+    context.setTransform(transform);
+    context.shadowOffsetX = -shift;
+    context.shadowColor = UTF8ToString(color);
+    context.shadowBlur = blur;
+    context.fillStyle = "black";
+  } else {
+    context.fillStyle = UTF8ToString(color);
+  }
+  context.fill(caster, canvas ? "nonzero" : "evenodd");
+  context.restore();
+  if (canvas) {
+    context.save();
+    context.setTransform(matrix);
+    context.globalCompositeOperation = "destination-out";
+    context.fill(excludedPath);
+    context.restore();
+    output.save();
+    output.resetTransform();
+    output.drawImage(canvas, left, top);
+    output.restore();
+  }
+});
+
 EM_JS(bool, PrepareWebFont, (const char* name, const void* data, std::size_t size), {
   const family = UTF8ToString(name);
   const fonts = Module.huxerUIFontFaces ||= new Map();
@@ -753,23 +845,23 @@ val CreateBrushStyle(val& context, Rect bounds, const Brush& brush) {
   );
 }
 
-void AddRoundedRect(val& context, Rect rect, float radius) {
-  radius = std::clamp(radius, 0.0F, std::min(rect.width, rect.height) * 0.5F);
-  if (radius <= 0.0F) {
+void AddRoundedRect(val& context, Rect rect, CornerRadii radii) {
+  if (radii == CornerRadii{}) {
     context.call<void>("rect", rect.x, rect.y, rect.width, rect.height);
     return;
   }
   const float right = rect.x + rect.width;
   const float bottom = rect.y + rect.height;
-  context.call<void>("moveTo", rect.x + radius, rect.y);
-  context.call<void>("lineTo", right - radius, rect.y);
-  context.call<void>("arcTo", right, rect.y, right, rect.y + radius, radius);
-  context.call<void>("lineTo", right, bottom - radius);
-  context.call<void>("arcTo", right, bottom, right - radius, bottom, radius);
-  context.call<void>("lineTo", rect.x + radius, bottom);
-  context.call<void>("arcTo", rect.x, bottom, rect.x, bottom - radius, radius);
-  context.call<void>("lineTo", rect.x, rect.y + radius);
-  context.call<void>("arcTo", rect.x, rect.y, rect.x + radius, rect.y, radius);
+  const auto [tl, tr, br, bl] = radii;
+  context.call<void>("moveTo", rect.x + tl, rect.y);
+  context.call<void>("lineTo", right - tr, rect.y);
+  context.call<void>("arcTo", right, rect.y, right, rect.y + tr, tr);
+  context.call<void>("lineTo", right, bottom - br);
+  context.call<void>("arcTo", right, bottom, right - br, bottom, br);
+  context.call<void>("lineTo", rect.x + bl, bottom);
+  context.call<void>("arcTo", rect.x, bottom, rect.x, bottom - bl, bl);
+  context.call<void>("lineTo", rect.x, rect.y + tl);
+  context.call<void>("arcTo", rect.x, rect.y, rect.x + tl, rect.y, tl);
   context.call<void>("closePath");
 }
 
@@ -807,27 +899,6 @@ void AddPath(val& context, const Path& path) {
       break;
     }
   }
-}
-
-template <typename AddCaster>
-void DrawExteriorShadow(
-    val& context, Rect bounds, Color color, float blur, PathFillRule fill_rule, const AddCaster& add_caster
-) {
-  if (bounds.IsEmpty()) {
-    return;
-  }
-  context.call<void>("save");
-  context.call<void>("beginPath");
-  context.call<void>("rect", bounds.x, bounds.y, bounds.width, bounds.height);
-  add_caster(context);
-  context.call<void>("clip", std::string("evenodd"));
-  context.set("shadowColor", CssColor(color));
-  context.set("shadowBlur", blur);
-  context.set("fillStyle", std::string("rgba(255,255,255,1)"));
-  context.call<void>("beginPath");
-  add_caster(context);
-  context.call<void>("fill", std::string(fill_rule == PathFillRule::EvenOdd ? "evenodd" : "nonzero"));
-  context.call<void>("restore");
 }
 
 float MeasureWidth(val& context, std::string_view text) {
@@ -1562,14 +1633,19 @@ void WebRenderer::RenderSceneNode(const RenderNode& node, CommandRange* range, b
     return;
   }
 
-  if (apply_opacity && opacity < 1.0F && range != nullptr && range->batch_index < range->batches.size() &&
-      RenderSceneHasBackdrop(&node)) {
+  Rect sample;
+  if (apply_opacity && opacity < 1.0F && range != nullptr) {
+    sample = BackdropGroupBounds(node, std::span{range->batches}.subspan(range->batch_index), display_scale_);
+  }
+  if (!sample.IsEmpty()) {
     val canvas = val::global("document").call<val>("createElement", std::string("canvas"));
     canvas.set("width", context_["canvas"]["width"]);
     canvas.set("height", context_["canvas"]["height"]);
     val parent = context_;
     context_ = canvas.call<val>("getContext", std::string("2d"));
     try {
+      context_.call<void>("drawImage", parent["canvas"], sample.x, sample.y, sample.width, sample.height,
+                          sample.x, sample.y, sample.width, sample.height);
       context_.call<void>("setTransform", parent.call<val>("getTransform"));
       RenderSceneNode(node, range, false);
     } catch (...) {
@@ -1577,11 +1653,8 @@ void WebRenderer::RenderSceneNode(const RenderNode& node, CommandRange* range, b
       throw;
     }
     context_ = std::move(parent);
-    context_.call<void>("save");
-    context_.call<void>("setTransform", 1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
-    context_.set("globalAlpha", context_["globalAlpha"].as<double>() * opacity);
-    context_.call<void>("drawImage", canvas, 0.0, 0.0);
-    context_.call<void>("restore");
+    CompositeBackdropGroup(context_.as_handle(), canvas.as_handle(), opacity,
+                           sample.x, sample.y, sample.width, sample.height);
     return;
   }
 
@@ -1619,12 +1692,12 @@ void WebRenderer::RenderCommand(const DrawRectCommand& command) {
     return;
   }
   context_.set("fillStyle", CreateBrushStyle(context_, command.rect, command.brush));
-  if (command.corner_radius <= 0.0F) {
+  if (command.corner_radii == CornerRadii{}) {
     context_.call<void>("fillRect", command.rect.x, command.rect.y, command.rect.width, command.rect.height);
     return;
   }
   context_.call<void>("beginPath");
-  AddRoundedRect(context_, command.rect, command.corner_radius);
+  AddRoundedRect(context_, command.rect, command.corner_radii);
   context_.call<void>("fill");
 }
 
@@ -1834,10 +1907,10 @@ void WebRenderer::RenderCommand(const DrawBorderCommand& command) {
   if (command.style.width <= 0.0F) {
     return;
   }
-  if (!command.style.dash_pattern.empty() || command.style.join != StrokeJoin::Miter ||
-      command.style.miter_limit != 4.0F) {
+  if (!command.corner_radii.IsUniform() || !command.style.dash_pattern.empty() ||
+      command.style.join != StrokeJoin::Miter || command.style.miter_limit != 4.0F) {
     RenderCommand(StrokePathCommand{
-        CreateBorderStrokePath(command.rect, CornerRadii{command.corner_radius}, command.style.width),
+        CreateBorderStrokePath(command.rect, command.corner_radii, command.style.width),
         command.color,
         command.rect,
         command.style,
@@ -1853,7 +1926,7 @@ void WebRenderer::RenderCommand(const DrawBorderCommand& command) {
   };
   context_.call<void>("save");
   context_.call<void>("beginPath");
-  AddRoundedRect(context_, rect, std::max(0.0F, command.corner_radius - inset));
+  AddRoundedRect(context_, rect, std::max(0.0F, command.corner_radii.top_left - inset));
   context_.set("strokeStyle", CssColor(command.color));
   ApplyStrokeStyle(context_, command.style);
   context_.call<void>("stroke");
@@ -1865,18 +1938,14 @@ void WebRenderer::RenderCommand(const DrawShadowCommand& command) {
   if (resolved.IsEmpty() || command.color.alpha <= 0.0F) {
     return;
   }
-  if (command.blur_radius <= 0.0F) {
-    RenderCommand(DrawRectCommand{resolved.caster, command.color, resolved.corner_radius});
-    return;
-  }
-  DrawExteriorShadow(
-      context_,
-      resolved.bounds,
-      command.color,
-      resolved.standard_deviation * 2.0F,
-      PathFillRule::NonZero,
-      [&resolved](val& context) { AddRoundedRect(context, resolved.caster, resolved.corner_radius); }
-  );
+  val caster = val::global("Path2D").new_();
+  val excluded_path = val::global("Path2D").new_();
+  AddRoundedRect(caster, resolved.caster, resolved.corner_radii);
+  AddRoundedRect(excluded_path, command.rect, command.corner_radii);
+  const Rect bounds = resolved.bounds;
+  DrawExteriorShadow(context_.as_handle(), caster.as_handle(), excluded_path.as_handle(), val::undefined().as_handle(),
+                     CssColor(command.color).c_str(), resolved.standard_deviation * 2.0F, 0, 0,
+                     bounds.x, bounds.y, bounds.width, bounds.height);
 }
 
 void WebRenderer::RenderBackdrop(const DrawBackdropCommand& command, CommandRange& range) {
@@ -1961,38 +2030,28 @@ void WebRenderer::RenderCommand(const DrawPathShadowCommand& command) {
   if (command.color.alpha <= 0.0F || command.path.IsEmpty()) {
     return;
   }
-  context_.call<void>("save");
-  context_.call<void>("translate", command.offset.x, command.offset.y);
-  if (command.blur_radius <= 0.0F) {
-    context_.set("fillStyle", CssColor(command.color));
-    context_.call<void>("beginPath");
-    AddPath(context_, command.path);
-    context_.call<void>("fill", std::string(command.fill_rule == PathFillRule::EvenOdd ? "evenodd" : "nonzero"));
-    context_.call<void>("restore");
-    return;
+  val caster = val::global("Path2D").new_();
+  AddPath(caster, command.path);
+  val excluded_path = caster;
+  if (command.excluded_path) {
+    excluded_path = val::global("Path2D").new_();
+    AddPath(excluded_path, *command.excluded_path);
   }
-  const Rect caster = command.path.Bounds();
-  const Rect bounds{
-      caster.x - command.blur_radius,
-      caster.y - command.blur_radius,
-      caster.width + command.blur_radius * 2.0F,
-      caster.height + command.blur_radius * 2.0F,
-  };
-  DrawExteriorShadow(
-      context_,
-      bounds,
-      command.color,
-      command.blur_radius * 2.0F / 3.0F,
-      command.fill_rule,
-      [&command](val& context) { AddPath(context, command.path); }
-  );
-  context_.call<void>("restore");
+  const bool winding = command.fill_rule == PathFillRule::NonZero;
+  if (winding && shadow_canvas_.isUndefined()) {
+    shadow_canvas_ = val::global("document").call<val>("createElement", std::string("canvas"));
+  }
+  const Rect bounds = ShadowBounds(command);
+  DrawExteriorShadow(context_.as_handle(), caster.as_handle(), excluded_path.as_handle(),
+                     winding ? shadow_canvas_.as_handle() : val::undefined().as_handle(),
+                     CssColor(command.color).c_str(), command.blur_radius * 2.0F / 3.0F, command.offset.x,
+                     command.offset.y, bounds.x, bounds.y, bounds.width, bounds.height);
 }
 
 void WebRenderer::RenderCommand(const PushClipCommand& command) {
   context_.call<void>("save");
   context_.call<void>("beginPath");
-  AddRoundedRect(context_, command.rect, command.corner_radius);
+  AddRoundedRect(context_, command.rect, command.corner_radii);
   context_.call<void>("clip");
 }
 

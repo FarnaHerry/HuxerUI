@@ -4,6 +4,9 @@
 #include <catch2/catch_amalgamated.hpp>
 #ifdef GDK_WINDOWING_X11
 #include <gdk/x11/gdkx.h>
+#ifdef Above
+#undef Above
+#endif
 #ifdef None
 #undef None
 #endif

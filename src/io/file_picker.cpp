@@ -855,17 +855,22 @@ OpenSeveralFiles(std::shared_ptr<FilePickerController> controller, FilePickerFil
   );
 }
 
-Task<bool> SaveLocalFile(std::shared_ptr<FilePickerController> controller, File source, SaveFileOptions options) {
+Task<SaveFileResult> SaveLocalFile(std::shared_ptr<FilePickerController> controller, File source,
+                                   SaveFileOptions options) {
   if (!controller->CanSaveFiles()) {
-    co_return false;
+    co_return SaveFileResult{};
   }
-  co_return co_await RunPickerRequest<bool>(
+  auto result = co_await RunPickerRequest<SaveFileResult>(
       std::move(controller),
       [source = std::move(source),
        options = std::move(options)](FilePickerTransport& transport, FilePickerSaveCompletion completion) mutable {
         return transport.SaveFile(std::move(source), std::move(options), std::move(completion));
       }
   );
+  if (result.destination && (!result.saved || result.destination->Type() != FileType::File)) {
+    result.destination.reset();
+  }
+  co_return result;
 }
 
 } // namespace
@@ -925,6 +930,10 @@ IoResult<OutputStream> FileReferenceBackend::OpenWriteSync() {
 
 IoResult<RandomAccessStream> FileReferenceBackend::OpenRandomAccessSync(FileAccessMode, FileOpenMode) {
   return IoResult<RandomAccessStream>(ReferenceError(IoErrorCode::Unsupported, "synchronous random-access file open"));
+}
+
+IoResult<BufferReference> FileReferenceBackend::MapReadOnlySync() {
+  return IoResult<BufferReference>(ReferenceError(IoErrorCode::Unsupported, "read-only file mapping"));
 }
 
 IoResult<Bytes> FileReferenceBackend::ReadBytesSync() {
@@ -1065,6 +1074,11 @@ IoResult<RandomAccessStream> FileReference::OpenRandomAccess(FileAccessMode acce
       [access, mode](detail::FileReferenceBackend& backend) { return backend.OpenRandomAccessSync(access, mode); });
 }
 
+IoResult<BufferReference> FileReference::MapReadOnly() const {
+  return detail::RunReferenceSync(
+      backend_, detail::ReferenceFileError(type_), &detail::FileReferenceBackend::MapReadOnlySync);
+}
+
 IoResult<Bytes> FileReference::ReadBytes() const {
   return detail::RunReferenceSync(
       backend_, detail::ReferenceFileError(type_), &detail::FileReferenceBackend::ReadBytesSync);
@@ -1193,7 +1207,7 @@ Task<std::vector<FileReference>> FilePicker::OpenFilesAsync(FilePickerFilter fil
   return detail::OpenSeveralFiles(controller_, std::move(filter));
 }
 
-Task<bool> FilePicker::SaveFileAsync(File source, SaveFileOptions options) const {
+Task<SaveFileResult> FilePicker::SaveFileAsync(File source, SaveFileOptions options) const {
   detail::ValidateSaveOptions(options);
   return detail::SaveLocalFile(controller_, std::move(source), std::move(options));
 }

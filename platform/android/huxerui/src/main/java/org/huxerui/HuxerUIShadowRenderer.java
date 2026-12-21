@@ -1,24 +1,24 @@
 package org.huxerui;
 
 import android.graphics.Bitmap;
+import android.graphics.BlurMaskFilter;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Path;
-import android.graphics.PorterDuff;
-import android.graphics.PorterDuffXfermode;
 import android.graphics.Rect;
 import android.graphics.RectF;
+import android.graphics.Region;
 import android.os.Build;
 import android.util.LruCache;
 
 final class HuxerUIShadowRenderer {
     private static final int MINIMUM_CACHE_BYTES = 2 * 1024 * 1024;
     private static final int MAXIMUM_CACHE_BYTES = 8 * 1024 * 1024;
+    private static final float MIN_ALIGNED_BLUR_PX = 32.0F;
 
     private final Paint shadowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint erasePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Path outline = new Path();
     private final Paint bitmapPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
-    private final PorterDuffXfermode eraseMode = new PorterDuffXfermode(PorterDuff.Mode.DST_OUT);
     private final Rect sourceSlice = new Rect();
     private final RectF destination = new RectF();
     private final RectF caster = new RectF();
@@ -45,49 +45,84 @@ final class HuxerUIShadowRenderer {
     }
 
     void draw(Canvas canvas, float x, float y, float width, float height, int color, float blurRadius,
-            float cornerRadius) {
+            float cornerRadius, float offsetX, float offsetY, float spread, float originalRadius) {
         if (width <= 0.0F || height <= 0.0F || (color >>> 24) == 0) {
             return;
         }
+        outline.rewind();
+        outline.addRoundRect(x - offsetX + spread, y - offsetY + spread,
+                x + width - offsetX - spread, y + height - offsetY - spread,
+                originalRadius, originalRadius, Path.Direction.CW);
         caster.set(x, y, x + width, y + height);
-        if (blurRadius <= 0.0F) {
-            drawCaster(canvas, color, cornerRadius);
-            return;
+        int saveCount = canvas.save();
+        excludeOutline(canvas, outline);
+        // A shifted or expanded caster can expose its center outside the original outline.
+        boolean aligned = offsetX == 0.0F && offsetY == 0.0F && spread == 0.0F;
+        boolean cached = blurRadius > 0.0F && (aligned || Build.VERSION.SDK_INT < Build.VERSION_CODES.P)
+                && drawCachedShadow(canvas, x, y, width, height, color, blurRadius, cornerRadius, aligned);
+        if (!cached && (blurRadius <= 0.0F || Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)) {
+            prepareShadow(canvas, caster, color, blurRadius);
+            canvas.drawRoundRect(caster, cornerRadius, cornerRadius, shadowPaint);
+            shadowPaint.clearShadowLayer();
         }
+        canvas.restoreToCount(saveCount);
+    }
 
-        // Prefer cached ALPHA_8 shadow masks (8-slice patch for large casters, exact mask for small casters)
-        // to avoid per-card saveLayer offscreen render-target switches on mobile tile GPUs.
-        if (drawCachedShadow(canvas, x, y, width, height, color, blurRadius, cornerRadius)) {
+    void drawPath(Canvas canvas, Path path, Path excludedPath, RectF bounds, int color, float offsetX, float offsetY,
+            float blurRadius, float pixelX, float pixelY) {
+        if (bounds.isEmpty() || (color >>> 24) == 0) {
             return;
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            drawHardwareShadow(canvas, color, blurRadius, cornerRadius);
+        int saveCount = canvas.save();
+        excludeOutline(canvas, excludedPath);
+        if (blurRadius > 0.0F && Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+            drawSoftwarePathShadow(canvas, path, bounds, color, offsetX, offsetY, blurRadius);
+        } else {
+            // HWUI can retain a separate blur mask for each fractional translation. Limit broad shadows to
+            // two phases per axis after clipping the original outline, leaving sharp edges at full precision.
+            if (blurRadius * density >= MIN_ALIGNED_BLUR_PX && canvas.isHardwareAccelerated()) {
+                offsetX = alignedOffset(pixelX, offsetX);
+                offsetY = alignedOffset(pixelY, offsetY);
+            }
+            canvas.translate(offsetX, offsetY);
+            prepareShadow(canvas, bounds, color, blurRadius);
+            canvas.drawPath(path, shadowPaint);
+            shadowPaint.clearShadowLayer();
+        }
+        canvas.restoreToCount(saveCount);
+    }
+
+    private float alignedOffset(float origin, float offset) {
+        float position = origin + offset * density;
+        if (!Float.isFinite(position)) return offset;
+        return offset + ((float) Math.rint(position * 2.0) * 0.5F - position) / density;
+    }
+
+    @SuppressWarnings("deprecation")
+    private static void excludeOutline(Canvas canvas, Path excludedPath) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            canvas.clipOutPath(excludedPath);
+        } else {
+            canvas.clipPath(excludedPath, Region.Op.DIFFERENCE);
         }
     }
 
-    void drawPath(Canvas canvas, Path path, RectF bounds, int color, float offsetX, float offsetY, float blurRadius) {
-        if (bounds.width() <= 0.0F || bounds.height() <= 0.0F || (color >>> 24) == 0) {
-            return;
-        }
+    private void prepareShadow(Canvas canvas, RectF bounds, int color, float blurRadius) {
         if (blurRadius <= 0.0F) {
-            int saveCount = canvas.save();
-            canvas.translate(offsetX, offsetY);
-            shadowPaint.setStyle(Paint.Style.FILL);
             shadowPaint.setColor(color);
-            canvas.drawPath(path, shadowPaint);
-            canvas.restoreToCount(saveCount);
             return;
         }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            drawHardwarePathShadow(canvas, path, bounds, color, offsetX, offsetY, blurRadius);
-        } else {
-            drawSoftwarePathShadow(canvas, path, bounds, color, offsetX, offsetY, blurRadius);
-        }
+        // Keep the opaque source outside the clip. Only the shadow is translated back into view.
+        float shift = bounds.width() + blurRadius + 1.0F;
+        canvas.clipRect(bounds.left - blurRadius, bounds.top - blurRadius,
+                bounds.right + blurRadius, bounds.bottom + blurRadius);
+        canvas.translate(shift, 0.0F);
+        shadowPaint.setColor(0xFF000000);
+        shadowPaint.setShadowLayer(blurRadius / 3.0F, -shift, 0.0F, color);
     }
 
     private boolean drawCachedShadow(Canvas canvas, float x, float y, float width, float height, int color,
-            float blurRadius, float cornerRadius) {
+            float blurRadius, float cornerRadius, boolean aligned) {
         int blurExtent = Math.max(1, (int) Math.ceil(blurRadius * density));
         int casterWidth = Math.max(1, (int) Math.ceil(width * density));
         int casterHeight = Math.max(1, (int) Math.ceil(height * density));
@@ -98,7 +133,7 @@ final class HuxerUIShadowRenderer {
         // bake one minimal square mask shared by all casters with the same (cornerRadius, blurRadius, density).
         long cornerSliceLong = (long) cornerRadiusPixels + (long) blurExtent * 2L;
         long patchCasterLong = ((long) cornerRadiusPixels + (long) blurExtent) * 2L + 2L;
-        if (patchCasterLong <= Integer.MAX_VALUE && cornerSliceLong <= Integer.MAX_VALUE
+        if (aligned && patchCasterLong <= Integer.MAX_VALUE && cornerSliceLong <= Integer.MAX_VALUE
                 && casterWidth >= patchCasterLong && casterHeight >= patchCasterLong) {
             int patchCaster = (int) patchCasterLong;
             int cornerSlice = (int) cornerSliceLong;
@@ -194,46 +229,6 @@ final class HuxerUIShadowRenderer {
         canvas.drawBitmap(bitmap, sourceSlice, destination, bitmapPaint);
     }
 
-    private void drawHardwareShadow(Canvas canvas, int color, float blurRadius, float cornerRadius) {
-        destination.set(caster.left - blurRadius, caster.top - blurRadius, caster.right + blurRadius,
-                caster.bottom + blurRadius);
-        int saveCount = canvas.saveLayer(destination, null);
-
-        shadowPaint.setStyle(Paint.Style.FILL);
-        shadowPaint.setColor(0xFFFFFFFF);
-        shadowPaint.setShadowLayer(blurRadius / 3.0F, 0.0F, 0.0F, color);
-        canvas.drawRoundRect(caster, cornerRadius, cornerRadius, shadowPaint);
-        shadowPaint.clearShadowLayer();
-
-        erasePaint.setStyle(Paint.Style.FILL);
-        erasePaint.setColor(0xFFFFFFFF);
-        erasePaint.setXfermode(eraseMode);
-        canvas.drawRoundRect(caster, cornerRadius, cornerRadius, erasePaint);
-        erasePaint.setXfermode(null);
-        canvas.restoreToCount(saveCount);
-    }
-
-    private void drawHardwarePathShadow(
-            Canvas canvas, Path path, RectF bounds, int color, float offsetX, float offsetY, float blurRadius) {
-        destination.set(bounds.left + offsetX - blurRadius, bounds.top + offsetY - blurRadius,
-                bounds.right + offsetX + blurRadius, bounds.bottom + offsetY + blurRadius);
-        int layerSaveCount = canvas.saveLayer(destination, null);
-        canvas.translate(offsetX, offsetY);
-
-        shadowPaint.setStyle(Paint.Style.FILL);
-        shadowPaint.setColor(0xFFFFFFFF);
-        shadowPaint.setShadowLayer(blurRadius / 3.0F, 0.0F, 0.0F, color);
-        canvas.drawPath(path, shadowPaint);
-        shadowPaint.clearShadowLayer();
-
-        erasePaint.setStyle(Paint.Style.FILL);
-        erasePaint.setColor(0xFFFFFFFF);
-        erasePaint.setXfermode(eraseMode);
-        canvas.drawPath(path, erasePaint);
-        erasePaint.setXfermode(null);
-        canvas.restoreToCount(layerSaveCount);
-    }
-
     private void drawSoftwarePathShadow(
             Canvas canvas, Path path, RectF bounds, int color, float offsetX, float offsetY, float blurRadius) {
         int blurExtent = Math.max(1, (int) Math.ceil(blurRadius * density));
@@ -262,12 +257,6 @@ final class HuxerUIShadowRenderer {
         canvas.drawBitmap(bitmap, null, destination, bitmapPaint);
     }
 
-    private void drawCaster(Canvas canvas, int color, float cornerRadius) {
-        shadowPaint.setStyle(Paint.Style.FILL);
-        shadowPaint.setColor(color);
-        canvas.drawRoundRect(caster, cornerRadius, cornerRadius, shadowPaint);
-    }
-
     private Bitmap createShadowBitmap(ShadowKey key) {
         int bitmapWidth = key.casterWidth + key.blurExtent * 2;
         int bitmapHeight = key.casterHeight + key.blurExtent * 2;
@@ -276,17 +265,10 @@ final class HuxerUIShadowRenderer {
         bitmapCaster.set(
                 key.blurExtent, key.blurExtent, key.blurExtent + key.casterWidth, key.blurExtent + key.casterHeight);
 
-        shadowPaint.setStyle(Paint.Style.FILL);
-        shadowPaint.setColor(0xFFFFFFFF);
-        shadowPaint.setShadowLayer(key.standardDeviation, 0.0F, 0.0F, 0xFFFFFFFF);
+        shadowPaint.setColor(0xFF000000);
+        shadowPaint.setMaskFilter(new BlurMaskFilter(key.standardDeviation, BlurMaskFilter.Blur.NORMAL));
         canvas.drawRoundRect(bitmapCaster, key.cornerRadius, key.cornerRadius, shadowPaint);
-        shadowPaint.clearShadowLayer();
-
-        erasePaint.setStyle(Paint.Style.FILL);
-        erasePaint.setColor(0xFFFFFFFF);
-        erasePaint.setXfermode(eraseMode);
-        canvas.drawRoundRect(bitmapCaster, key.cornerRadius, key.cornerRadius, erasePaint);
-        erasePaint.setXfermode(null);
+        shadowPaint.setMaskFilter(null);
         return bitmap;
     }
 
@@ -297,17 +279,10 @@ final class HuxerUIShadowRenderer {
         canvas.scale(density, density);
         canvas.translate(-bounds.left + blurRadius, -bounds.top + blurRadius);
 
-        shadowPaint.setStyle(Paint.Style.FILL);
-        shadowPaint.setColor(0xFFFFFFFF);
-        shadowPaint.setShadowLayer(blurRadius * density / 3.0F, 0.0F, 0.0F, 0xFFFFFFFF);
+        shadowPaint.setColor(0xFF000000);
+        shadowPaint.setMaskFilter(new BlurMaskFilter(blurRadius / 3.0F, BlurMaskFilter.Blur.NORMAL));
         canvas.drawPath(path, shadowPaint);
-        shadowPaint.clearShadowLayer();
-
-        erasePaint.setStyle(Paint.Style.FILL);
-        erasePaint.setColor(0xFFFFFFFF);
-        erasePaint.setXfermode(eraseMode);
-        canvas.drawPath(path, erasePaint);
-        erasePaint.setXfermode(null);
+        shadowPaint.setMaskFilter(null);
         return bitmap;
     }
 

@@ -6,10 +6,15 @@ import android.os.Bundle;
 import android.os.Build;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
+import android.graphics.Color;
 import android.graphics.HardwareRenderer;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.PixelFormat;
+import android.graphics.RectF;
+import android.graphics.RenderNode;
 import android.graphics.Typeface;
+import android.hardware.HardwareBuffer;
 import android.media.Image;
 import android.media.ImageReader;
 import android.text.Layout;
@@ -47,6 +52,9 @@ public final class HuxerUIRuntimeTest extends Instrumentation {
             verifyShadowRendererAndTranslate();
             verifyRenderNodeCache();
             verifyGradientBrushes();
+            verifyShadowAlignment();
+            verifyBackdropSlices();
+            verifyHardwareBackdrop();
             verifyGeometry();
             int notificationAssertions = HuxerUILocalNotificationTest.verify(getTargetContext());
             int systemTaskAssertions = HuxerUISystemTasksTest.verify(this);
@@ -105,13 +113,17 @@ public final class HuxerUIRuntimeTest extends Instrumentation {
             Bitmap target = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888);
             try {
                 HuxerUIView host = new HuxerUIView(getTargetContext());
-                Method draw = hostMethod("drawBrushRect", Canvas.class, float.class, float.class, float.class,
-                        float.class, int.class, int.class, float[].class, float[].class, int[].class, float.class);
+                Method draw = hostMethod("drawBrushRect", Canvas.class, float.class,
+                        float.class, float.class, float.class, int.class, int.class, float[].class, float[].class,
+                        int[].class, float.class, float.class, float.class, float.class);
                 Canvas canvas = new Canvas(target);
                 float[] geometry = {0.0F, 0.0F, 1.0F, 0.0F, 8.0F, 0.0F, 0.0F, 8.0F, 0.0F, 0.0F};
                 float[] stops = {0.0F, 1.0F};
                 draw.invoke(host, canvas, 0.0F, 0.0F, 8.0F, 8.0F, 2, 0, geometry, stops,
-                        new int[] {0xFFFF0000, 0xFF0000FF}, 0.0F);
+                        new int[] {0xFFFF0000, 0xFF0000FF}, 0.0F, 4.0F, 0.0F, 4.0F);
+                check(target.getPixel(0, 0) != 0 && target.getPixel(7, 0) == 0
+                                && target.getPixel(7, 7) != 0 && target.getPixel(0, 7) == 0,
+                        "Gradient preserves each corner in clockwise order");
                 check((target.getPixel(4, 4) >>> 24) == 255, "Gradient alpha comes from its stops");
                 check(((target.getPixel(0, 4) >>> 16) & 255) > (target.getPixel(0, 4) & 255),
                         "Linear gradient retains its starting color");
@@ -123,7 +135,7 @@ public final class HuxerUIRuntimeTest extends Instrumentation {
                 geometry[2] = 0.5F;
                 geometry[3] = 0.5F;
                 draw.invoke(host, canvas, 0.0F, 0.0F, 8.0F, 8.0F, 3, 0, geometry, stops,
-                        new int[] {0x40FF0000, 0x400000FF}, 0.0F);
+                        new int[] {0x40FF0000, 0x400000FF}, 0.0F, 0.0F, 0.0F, 0.0F);
                 check((target.getPixel(4, 4) >>> 24) == 64, "Radial gradient preserves translucent stop alpha");
             } catch (Throwable error) {
                 failure[0] = error;
@@ -143,7 +155,8 @@ public final class HuxerUIRuntimeTest extends Instrumentation {
             HuxerUIView host = new HuxerUIView(getTargetContext());
             host.layout(0, 0, 16, 16);
             try {
-                Method begin = hostMethod("beginBackdropCanvas", Canvas.class, int.class);
+                Method begin = hostMethod("beginBackdropCanvas", Canvas.class, int.class, int.class,
+                        int.class, int.class, int.class);
                 Method finish = hostMethod("finishBackdropCanvas", Canvas.class, Canvas.class, float.class);
                 Method capture = hostMethod(
                         "backdropCropPixels", Canvas.class, int.class, int.class, int.class, int.class);
@@ -151,7 +164,7 @@ public final class HuxerUIRuntimeTest extends Instrumentation {
                 Method drawBitmap = hostMethod("drawBackdropBitmap", Canvas.class, Bitmap.class, float.class, float.class);
 
                 Canvas parent = new Canvas(target);
-                Canvas root = (Canvas) begin.invoke(host, parent, 1);
+                Canvas root = (Canvas) begin.invoke(host, parent, 1, 0, 0, 0, 0);
                 java.nio.ByteBuffer full = (java.nio.ByteBuffer) capture.invoke(host, root, 0, 0, 16, 16);
                 check(full != null && full.remaining() >= 16 * 16 * 4,
                         "Full backdrop capture returns tightly packed RGBA bytes");
@@ -178,16 +191,19 @@ public final class HuxerUIRuntimeTest extends Instrumentation {
                 check(outside != null && (outside.get(0) & 0xFF) == 0xF7 && (outside.get(3) & 0xFF) == 0xFF,
                         "Writing a cropped backdrop leaves surrounding pixels intact");
 
-                // Nested opacity group starts transparent and reuses its pooled canvas across captures.
-                Canvas group = (Canvas) begin.invoke(host, root, 0);
+                // Only the sample region inherits the parent backdrop.
+                Canvas group = (Canvas) begin.invoke(host, root, 0, 4, 4, 4, 4);
                 java.nio.ByteBuffer groupPixels = (java.nio.ByteBuffer) capture.invoke(host, group, 0, 0, 4, 4);
                 check(groupPixels != null && groupPixels.get(3) == 0,
-                        "Opacity group backdrop capture starts transparent");
+                        "Opacity group stays transparent outside the sample");
+                ByteBuffer sample = (ByteBuffer) capture.invoke(host, group, 4, 4, 4, 4);
+                check(sample != null && (sample.get(0) & 255) == 255 && (sample.get(3) & 255) == 255,
+                        "Opacity group retains the parent backdrop inside the sample");
                 finish.invoke(host, root, group, 0.5F);
                 finish.invoke(host, parent, root, 1.0F);
 
                 // Reusing the pooled root canvas on the next frame clears previous frame output cleanly.
-                Canvas next = (Canvas) begin.invoke(host, parent, 1);
+                Canvas next = (Canvas) begin.invoke(host, parent, 1, 0, 0, 0, 0);
                 java.nio.ByteBuffer nextCrop = (java.nio.ByteBuffer) capture.invoke(host, next, 4, 4, 4, 4);
                 check(nextCrop != null && (nextCrop.get(0) & 0xFF) == 0xF7 && (nextCrop.get(1) & 0xFF) == 0xF8
                                 && (nextCrop.get(2) & 0xFF) == 0xFA,
@@ -218,7 +234,8 @@ public final class HuxerUIRuntimeTest extends Instrumentation {
                 Canvas canvas = new Canvas(target);
 
                 // Large caster uses the 8-slice minimal ALPHA_8 mask and excludes the caster interior.
-                shadows.draw(canvas, 30.0F, 30.0F, 200.0F, 80.0F, 0xFF000000, 12.0F, 12.0F);
+                shadows.draw(canvas, 30.0F, 30.0F, 200.0F, 80.0F, 0xFF000000, 12.0F, 12.0F,
+                        0.0F, 0.0F, 0.0F, 12.0F);
                 check((target.getPixel(130, 70) >>> 24) == 0,
                         "8-slice rect shadow must exclude the caster interior");
                 check((target.getPixel(26, 70) >>> 24) > 0,
@@ -234,7 +251,8 @@ public final class HuxerUIRuntimeTest extends Instrumentation {
 
                 // Small caster falls back to exact-size cached ALPHA_8 mask and also excludes its interior.
                 target.eraseColor(0);
-                shadows.draw(canvas, 40.0F, 40.0F, 24.0F, 24.0F, 0xFF000000, 8.0F, 6.0F);
+                shadows.draw(canvas, 40.0F, 40.0F, 24.0F, 24.0F, 0xFF000000, 8.0F, 6.0F,
+                        0.0F, 0.0F, 0.0F, 6.0F);
                 check((target.getPixel(52, 52) >>> 24) == 0,
                         "Small cached rect shadow must exclude the caster interior");
                 check((target.getPixel(37, 52) >>> 24) > 0,
@@ -341,7 +359,7 @@ public final class HuxerUIRuntimeTest extends Instrumentation {
                                 float.class, float.class, float.class, float.class, float.class, float.class,
                                 int.class);
                         Method pushClip = hostMethod("pushClip", Canvas.class, float.class, float.class, float.class,
-                                float.class, float.class);
+                                float.class, float.class, float.class, float.class, float.class);
                         Method popClip = hostMethod("popClip", Canvas.class);
                         Method pushOpacity = hostMethod("pushOpacity", Canvas.class, float.class);
                         Method popOpacity = hostMethod("popOpacity", Canvas.class);
@@ -349,7 +367,7 @@ public final class HuxerUIRuntimeTest extends Instrumentation {
                         Method popTransform = hostMethod("popTransform", Canvas.class);
                         Method drawBrushRect = hostMethod("drawBrushRect", Canvas.class, float.class, float.class,
                                 float.class, float.class, int.class, int.class, float[].class, float[].class,
-                                int[].class, float.class);
+                                int[].class, float.class, float.class, float.class, float.class);
 
                         HuxerUITextLayout textLayout =
                                 layout("8888", 110.0F, Layout.Alignment.ALIGN_NORMAL, false, 1);
@@ -364,7 +382,8 @@ public final class HuxerUIRuntimeTest extends Instrumentation {
                                     Canvas subtreeCanvas =
                                             (Canvas) beginNode.invoke(host, 200L, 16, 16, 150, 110);
                                     check(subtreeCanvas != null, "Subtree RenderNode opens with real DIP bounds");
-                                    pushClip.invoke(host, subtreeCanvas, 18.0F, 18.0F, 130.0F, 90.0F, 0.0F);
+                                    pushClip.invoke(host, subtreeCanvas, 18.0F, 18.0F, 130.0F, 90.0F,
+                                            0.0F, 0.0F, 0.0F, 0.0F);
 
                                     // Cached leaf Text at (x = 24, y = 24), well outside (0, 0, 1, 1).
                                     Canvas textLeaf = (Canvas) beginNode.invoke(host, 201L, 23, 23, 135, 55);
@@ -376,7 +395,7 @@ public final class HuxerUIRuntimeTest extends Instrumentation {
                                     // Opacity (saveLayerAlpha) child at (x = 30, y = 60) inside ClipChildren.
                                     pushOpacity.invoke(host, subtreeCanvas, 0.5F);
                                     drawBrushRect.invoke(host, subtreeCanvas, 30.0F, 60.0F, 60.0F, 24.0F, 1,
-                                            0xFFFF0000, null, null, null, 0.0F);
+                                            0xFFFF0000, null, null, null, 0.0F, 0.0F, 0.0F, 0.0F);
                                     popOpacity.invoke(host, subtreeCanvas);
 
                                     // Cached leaf with negative local coordinates translated into (120, 72).
@@ -384,7 +403,7 @@ public final class HuxerUIRuntimeTest extends Instrumentation {
                                     Canvas negLeaf = (Canvas) beginNode.invoke(host, 202L, -11, -11, 11, 11);
                                     check(negLeaf != null, "Negative-origin leaf RenderNode opens cleanly");
                                     drawBrushRect.invoke(host, negLeaf, -10.0F, -10.0F, 20.0F, 20.0F, 1,
-                                            0xFF00FF00, null, null, null, 0.0F);
+                                            0xFF00FF00, null, null, null, 0.0F, 0.0F, 0.0F, 0.0F);
                                     endNode.invoke(host, subtreeCanvas, 202L, true);
                                     popTransform.invoke(host, subtreeCanvas);
 
@@ -472,7 +491,7 @@ public final class HuxerUIRuntimeTest extends Instrumentation {
                                     Canvas childSubtree = (Canvas) beginNode.invoke(host, 301L, 10, 10, 74, 58);
                                     Canvas childLeaf = (Canvas) beginNode.invoke(host, 302L, 12, 12, 72, 56);
                                     drawBrushRect.invoke(host, childLeaf, 14.0F, 14.0F, 56.0F, 40.0F, 1,
-                                            0xFF00FFFF, null, null, null, 0.0F);
+                                            0xFF00FFFF, null, null, null, 0.0F, 0.0F, 0.0F, 0.0F);
                                     endNode.invoke(host, childSubtree, 302L, true);
                                     endNode.invoke(host, parentSubtree, 301L, true);
                                     endNode.invoke(host, rootCanvas, 300L, true);
@@ -480,7 +499,7 @@ public final class HuxerUIRuntimeTest extends Instrumentation {
                                     // Standalone early-frame yellow leaf (303) drawn directly to rootCanvas.
                                     Canvas earlyLeaf = (Canvas) beginNode.invoke(host, 303L, 86, 12, 152, 56);
                                     drawBrushRect.invoke(host, earlyLeaf, 88.0F, 14.0F, 60.0F, 40.0F, 1,
-                                            0xFFFFFF00, null, null, null, 0.0F);
+                                            0xFFFFFF00, null, null, null, 0.0F, 0.0F, 0.0F, 0.0F);
                                     endNode.invoke(host, rootCanvas, 303L, true);
 
                                     // Exceed the 2,048-node LRU capacity and evict child and early-frame handles
@@ -488,7 +507,7 @@ public final class HuxerUIRuntimeTest extends Instrumentation {
                                     for (long churnKey = 10000L; churnKey < 12150L; ++churnKey) {
                                         Canvas churnCanvas = (Canvas) beginNode.invoke(host, churnKey, 0, 116, 4, 120);
                                         drawBrushRect.invoke(host, churnCanvas, 0.0F, 116.0F, 2.0F, 2.0F, 1,
-                                                0xFF101010, null, null, null, 0.0F);
+                                                0xFF101010, null, null, null, 0.0F, 0.0F, 0.0F, 0.0F);
                                         endNode.invoke(host, rootCanvas, churnKey, true);
                                         evictNode.invoke(host, churnKey);
                                     }
@@ -512,12 +531,12 @@ public final class HuxerUIRuntimeTest extends Instrumentation {
                                     // in-flight frame DisplayLists.
                                     Canvas first304 = (Canvas) beginNode.invoke(host, 304L, 12, 68, 72, 112);
                                     drawBrushRect.invoke(host, first304, 14.0F, 70.0F, 56.0F, 40.0F, 1,
-                                            0xFFFF00FF, null, null, null, 0.0F);
+                                            0xFFFF00FF, null, null, null, 0.0F, 0.0F, 0.0F, 0.0F);
                                     endNode.invoke(host, rootCanvas, 304L, true);
 
                                     Canvas second304 = (Canvas) beginNode.invoke(host, 304L, 86, 68, 152, 112);
                                     drawBrushRect.invoke(host, second304, 88.0F, 70.0F, 60.0F, 40.0F, 1,
-                                            0xFF0000FF, null, null, null, 0.0F);
+                                            0xFF0000FF, null, null, null, 0.0F, 0.0F, 0.0F, 0.0F);
                                     endNode.invoke(host, rootCanvas, 304L, true);
 
                                     clearCache.invoke(host);
@@ -588,6 +607,174 @@ public final class HuxerUIRuntimeTest extends Instrumentation {
         });
         if (failure[0] != null) {
             throw new AssertionError("Android RenderNode cache checks failed", failure[0]);
+        }
+    }
+
+    private static void verifyShadowAlignment() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return;
+        HuxerUIShadowRenderer renderer = new HuxerUIShadowRenderer(2.0F);
+        RectF bounds = new RectF(0, 0, 80, 120);
+        Path path = new Path();
+        path.addRect(bounds, Path.Direction.CW);
+        class ShadowCanvas extends Canvas {
+            boolean hardware = true;
+            boolean excluded;
+            float dx;
+            float dy;
+
+            @Override
+            public boolean isHardwareAccelerated() {
+                return hardware;
+            }
+
+            @Override
+            public boolean clipOutPath(Path outline) {
+                excluded = outline == path;
+                return true;
+            }
+
+            @Override
+            public void translate(float x, float y) {
+                // Only the first translation after exclusion positions the shadow mask.
+                if (excluded) {
+                    dx = x;
+                    dy = y;
+                    excluded = false;
+                }
+            }
+
+            void verify(float blur, float origin, float x, float y) {
+                dx = dy = Float.NaN;
+                renderer.drawPath(this, path, path, bounds, 0x80000000, 1.125F, -0.5F, blur, origin, origin - 0.5F);
+                check(dx == x && dy == y, "Only broad hardware shadow masks may align to half pixels");
+                check(getSaveCount() == 1, "Shadow translation must not affect subsequent drawing");
+            }
+        }
+        ShadowCanvas canvas = new ShadowCanvas();
+        canvas.verify(16.0F, 0.125F, 1.1875F, -0.5625F);
+        canvas.verify(15.0F, 0.125F, 1.125F, -0.5F);
+        canvas.verify(0.0F, 0.125F, 1.125F, -0.5F);
+        canvas.verify(16.0F, Float.NaN, 1.125F, -0.5F);
+        canvas.hardware = false;
+        canvas.verify(16.0F, 0.125F, 1.125F, -0.5F);
+    }
+
+    private static void verifyBackdropSlices() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return;
+        HuxerUIBackdropFallback fallback = new HuxerUIBackdropFallback();
+        int[] colors = {0xFFFF0000, 0xFF00FF00, 0xFF0000FF};
+        Bitmap[] slices = new Bitmap[colors.length];
+        RenderNode node = new RenderNode("Backdrop slices");
+        Canvas parent = node.beginRecording(3, 1);
+        for (int i = 0; i < colors.length; ++i) {
+            Canvas slice = fallback.beginCanvas(parent, 3, 1, 1.0F, i == 0 ? 1 : 2, false, 0, 0, 0, 0);
+            slice.drawColor(colors[i]);
+            slices[i] = fallback.finishCanvas(parent, slice, 1.0F, 1.0F);
+        }
+        node.endRecording();
+        fallback.endDraw();
+
+        // Hardware playback reads these pixels only after all slices have been recorded.
+        for (int i = 0; i < colors.length; ++i) {
+            check(slices[i].getPixel(0, 0) == colors[i], "A later backdrop slice overwrote an earlier slice");
+        }
+        parent = node.beginRecording(3, 1);
+        Canvas overlay = fallback.beginCanvas(parent, 3, 1, 1.0F, 2, false, 0, 0, 0, 0);
+        Bitmap next = fallback.finishCanvas(parent, overlay, 1.0F, 1.0F);
+        node.endRecording();
+        fallback.endDraw();
+        check(next == slices[0] && next.getPixel(0, 0) == 0, "The next draw must reuse and clear the first slice");
+    }
+
+    private static void recordOpaqueBackdrop(HuxerUIBackdropRenderer backdrop, Canvas output) {
+        backdrop.beginSlice(true);
+        Canvas content = backdrop.beginPart(1, 0, 32, 60, 32);
+        Paint paint = new Paint();
+        paint.setColor(Color.BLACK);
+        content.drawRect(0, 32, 60, 64, paint);
+        paint.setColor(Color.WHITE);
+        content.drawRect(20, 32, 40, 64, paint);
+
+        // Both clips read the same batch. The right edge also samples the window background.
+        backdrop.prepareBlur(0, 32, 80, 32, 4.0F);
+        for (int x : new int[] {20, 60}) {
+            Canvas effect = backdrop.beginPart(0, x - 8, 32, 16, 32);
+            effect.clipRect(x - 8, 32, x + 8, 64);
+            backdrop.drawBlur(effect);
+        }
+        backdrop.finishSlice(output);
+    }
+
+    private static void verifyHardwareBackdrop() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return;
+        HuxerUIBackdropRenderer backdrop = new HuxerUIBackdropRenderer(1.0F);
+        RenderNode root = new RenderNode("Backdrop output");
+        root.setPosition(0, 0, 80, 64);
+        Canvas output = root.beginRecording(80, 64);
+        recordOpaqueBackdrop(backdrop, output);
+        backdrop.beginSlice(false);
+        Canvas content = backdrop.beginPart(2, 0, 0, 64, 32);
+        Paint paint = new Paint();
+        paint.setColor(0x80FF0000);
+        content.drawRect(0, 0, 32, 32, paint);
+        paint.setColor(0x800000FF);
+        content.drawRect(32, 0, 64, 32, paint);
+
+        backdrop.pushGroup(0, 0, 64, 32, 0.5F);
+        backdrop.pushGroup(0, 0, 64, 32, 0.5F);
+        backdrop.prepareBlur(0, 0, 64, 32, 4.0F);
+        Canvas effect = backdrop.beginPart(0, 16, 0, 32, 32);
+        effect.clipRect(16, 0, 48, 32);
+        backdrop.drawBlur(effect);
+        backdrop.popGroup();
+        backdrop.popGroup();
+        backdrop.finishSlice(output);
+        backdrop.beginSlice(false);
+        backdrop.beginPart(3, 64, 0, 16, 32).drawColor(0xFF00FF00);
+        backdrop.finishSlice(output);
+        root.endRecording();
+        backdrop.endDraw();
+
+        // Read the combined result only after HWUI has recorded every slice.
+        long usage = HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE | HardwareBuffer.USAGE_GPU_COLOR_OUTPUT;
+        try (ImageReader reader = ImageReader.newInstance(80, 64, PixelFormat.RGBA_8888, 2, usage)) {
+            HardwareRenderer renderer = new HardwareRenderer();
+            try {
+                renderer.setOpaque(false);
+                renderer.setSurface(reader.getSurface());
+                renderer.setContentRoot(root);
+                renderer.createRenderRequest().setWaitForPresent(true).syncAndDraw();
+                try (Image image = reader.acquireNextImage()) {
+                    check(image != null, "Missing hardware backdrop output");
+                    try (HardwareBuffer buffer = image.getHardwareBuffer()) {
+                        Bitmap hardware = Bitmap.wrapHardwareBuffer(buffer, null);
+                        Bitmap pixels = hardware.copy(Bitmap.Config.ARGB_8888, false);
+                        hardware.recycle();
+                        for (int x : new int[] {20, 60}) {
+                            int color = pixels.getPixel(x - 1, 48);
+                            check(Color.alpha(color) == 255 && Color.red(color) > 70 && Color.red(color) < 180,
+                                    "Incorrect opaque batch blur at " + x + ": " + Integer.toHexString(color));
+                        }
+                        check(pixels.getPixel(39, 48) == Color.WHITE && pixels.getPixel(40, 48) == Color.BLACK,
+                                "A shared blur changed the gap between clips");
+                        int edge = pixels.getPixel(31, 16);
+                        int blue = Color.blue(edge);
+                        check(blue > 8 && blue < 50, "Incorrect blur at quarter opacity " + Integer.toHexString(edge));
+                        check(Math.abs(Color.alpha(edge) - 128) <= 2, "Inherited alpha was counted twice");
+                        check(pixels.getPixel(0, 16) == 0x80FF0000, "Filtering changed pixels outside the clip");
+                        check(pixels.getPixel(72, 16) == 0xFF00FF00, "A second hardware slice lost its content");
+                    }
+                }
+
+                backdrop.beginSlice(true);
+                check(backdrop.beginPart(1, 0, 32, 60, 32) == null, "Stable content should reuse its display list");
+                backdrop.endDraw();
+                backdrop.beginSlice(true);
+                check(backdrop.beginPart(1, 1, 32, 60, 32) != null, "Moving the bounds requires a new display list");
+                backdrop.endDraw();
+            } finally {
+                renderer.destroy();
+            }
         }
     }
 

@@ -306,12 +306,8 @@ std::vector<RenderClip> ResolveChildClips(const MountedNode& node) {
     clips.push_back(InternalAccess::RenderClipShape(shape));
   }
   if (node.properties.clip_children) {
-    const CornerRadii corner_radii = NormalizeCornerRadii(node.bounds, node.resolved_corner_radii);
-    if (corner_radii.IsUniform()) {
-      clips.emplace_back(PushClipCommand{node.bounds, corner_radii.top_left});
-    } else {
-      clips.emplace_back(PushPathClipCommand{Path::RoundedRect(node.bounds, corner_radii)});
-    }
+    const CornerRadii corner_radii = NormalizeCornerRadii(node.bounds, node.resolved_surface.corner_radii);
+    clips.emplace_back(PushClipCommand{node.bounds, corner_radii});
   }
   if (IsScrollContainer(node)) {
     const Rect bounds = node.ContentBounds();
@@ -624,11 +620,11 @@ struct ForegroundContext {
 };
 
 ForegroundContext ResolveForeground(MountedNode& node, ForegroundContext inherited) {
-  const auto local = node.foreground_indication
-                         ? ResolveIndicationForeground(*node.foreground_indication, node.interaction)
-                         : std::nullopt;
+  const bool has_foreground = node.surface_indication && HasIndicationForeground(*node.surface_indication);
+  const auto* layer = has_foreground ? ActiveIndicationLayer(*node.surface_indication, node.interaction) : nullptr;
+  const auto local = layer ? layer->foreground : std::nullopt;
   // An independent activation target starts its own feedback while keeping the ordinary inherited color.
-  if (node.foreground_indication || (inherited.indication &&
+  if (has_foreground || (inherited.indication &&
       (!node.interaction.enabled || node.activation || HasEventBinding<ViewEvents::Click>(node.event_bindings)))) {
     inherited.indication = local;
   }
@@ -636,7 +632,7 @@ ForegroundContext ResolveForeground(MountedNode& node, ForegroundContext inherit
   if (node.properties.inherit_foreground && !color) {
     color = inherited.indication ? inherited.indication : inherited.normal;
   }
-  if (color && node.kind != NodeKind::Text && (node.kind != NodeKind::Image || !node.image_properties.IsVector())) {
+  if (color && node.text.PlainText().empty() && !node.image_properties.IsVector()) {
     color.reset();
   }
   if (node.resolved_foreground != color) {
@@ -725,7 +721,7 @@ void PaintFocusRing(const MountedNode& node, PaintContext& context) {
   const Rect frame = node.indication_bounds_override.value_or(node.bounds);
   const float width = std::max(0.0F, ring.width);
   const float outset = std::max(0.0F, ring.offset) + width;
-  CornerRadii radii = node.resolved_corner_radii;
+  CornerRadii radii = node.resolved_surface.corner_radii;
   radii.top_left += outset;
   radii.top_right += outset;
   radii.bottom_right += outset;
@@ -799,34 +795,33 @@ void RecordNodePaint(MountedNode& node) {
     );
     std::optional<VisualFill> background = node.properties.background;
     TextStyle text_style = node.properties.text_style;
-    if (node.applies_disabled_appearance) {
-      if (node.properties.disabled_background.has_value()) {
-        background = node.properties.disabled_background;
-      }
-      if (node.properties.disabled_foreground.has_value()) {
-        text_style.foreground = *node.properties.disabled_foreground;
-      }
+    const auto* disabled = node.DisabledSurface();
+    if (disabled && disabled->background) {
+      background = disabled->background;
+    }
+    if (disabled && disabled->foreground) {
+      text_style.foreground = *disabled->foreground;
     }
     if (node.resolved_foreground) {
       text_style.foreground = *node.resolved_foreground;
     }
-    if (node.properties.shadow.has_value() && node.properties.shadow->color.alpha > 0.0F) {
-      const Shadow& shadow = *node.properties.shadow;
-      content.DrawShadow(bounds, shadow.color, shadow.offset, shadow.blur_radius, shadow.spread,
-                         node.resolved_corner_radii);
+    const auto& [border, radii, shadow] = node.resolved_surface;
+    if (shadow && shadow->color.alpha > 0.0F) {
+      content.DrawShadow(bounds, shadow->color, shadow->offset, shadow->blur_radius, shadow->spread, radii);
     }
-    if (node.properties.backdrop.has_value()) {
-      content.DrawBackdrop(bounds, *node.properties.backdrop, node.resolved_corner_radii);
+    const auto* layer = node.surface_indication ? ActiveIndicationLayer(*node.surface_indication, node.interaction)
+                                                : nullptr;
+    const auto& backdrop = disabled && disabled->backdrop ? disabled->backdrop
+                           : layer && layer->backdrop ? layer->backdrop : node.properties.backdrop;
+    if (backdrop) {
+      content.DrawBackdrop(bounds, *backdrop, radii);
     }
     if (background.has_value()) {
-      PaintVisualFill(content, node.kind == NodeKind::Divider ? node.ContentBounds() : bounds, *background,
-                      node.resolved_corner_radii);
+      PaintVisualFill(content, node.kind == NodeKind::Divider ? node.ContentBounds() : bounds, *background, radii);
     }
     PaintNodeExtensionsBehindContent(node, content);
-    if (node.resolved_border.has_value() && node.resolved_border->color.alpha > 0.0F &&
-        node.resolved_border->width > 0.0F) {
-      content.DrawBorder(bounds, node.resolved_border->color, StrokeStyle{.width = node.resolved_border->width},
-                         node.resolved_corner_radii);
+    if (border && border->color.alpha > 0.0F && border->width > 0.0F) {
+      content.DrawBorder(bounds, border->color, StrokeStyle{.width = border->width}, radii);
     }
     if (node.kind == NodeKind::Text) {
       if (node.image_properties.HasValue() || node.layout_values.contains(typeid(LabelContentMetrics))) {
@@ -1116,7 +1111,7 @@ std::vector<BackdropBatch> PlanBackdropBatches(
     }
 
     static bool IsRectangular(const PushClipCommand& clip, Transform2D transform) {
-      return clip.corner_radius == 0.0F && IsAxisAligned(transform);
+      return clip.corner_radii == CornerRadii{} && IsAxisAligned(transform);
     }
 
     static bool IsRectangular(const PushPathClipCommand&, Transform2D) {
@@ -1124,8 +1119,8 @@ std::vector<BackdropBatch> PlanBackdropBatches(
     }
 
     bool TryAddRoundedClip(const PushClipCommand& clip, Transform2D transform, RoundedClipStack& rounded_clips) const {
-      if (clip.corner_radius <= 0.0F || !IsUniformPositiveAxisAligned(transform) ||
-          rounded_clips.count >= rounded_clips.items.size()) {
+      if (!clip.corner_radii.IsUniform() || clip.corner_radii.top_left <= 0.0F ||
+          !IsUniformPositiveAxisAligned(transform) || rounded_clips.count >= rounded_clips.items.size()) {
         return false;
       }
       const Rect world = TransformBounds(transform, clip.rect);
@@ -1134,7 +1129,8 @@ std::vector<BackdropBatch> PlanBackdropBatches(
         return true;
       }
       if (replay != nullptr) {
-        rounded_clips.items[rounded_clips.count] = {world, std::min(clip.corner_radius * transform.m11, max_radius)};
+        const float radius = std::min(clip.corner_radii.top_left * transform.m11, max_radius);
+        rounded_clips.items[rounded_clips.count] = {world, radius};
       }
       ++rounded_clips.count;
       return true;
@@ -1293,8 +1289,8 @@ std::vector<BackdropBatch> PlanBackdropBatches(
                 if constexpr (std::same_as<Command, DrawRectCommand>) {
                   const auto* color = std::get_if<Color>(&value.brush.Get());
                   leading = leading && replay->leading_fills.size() < 4 && !in_opacity_group && !complex_clip &&
-                            rounded_clips.count == 0 && value.corner_radius == 0.0F && IsAxisAligned(transform) &&
-                            color && color->alpha == 1.0F;
+                            rounded_clips.count == 0 && value.corner_radii == CornerRadii{} &&
+                            IsAxisAligned(transform) && color && color->alpha == 1.0F;
                   if (leading) {
                     replay->leading_fills.push_back({index, replay->ordinary[slot].bounds, *color});
                   }
@@ -1319,6 +1315,7 @@ std::vector<BackdropBatch> PlanBackdropBatches(
         return;
       }
       const float local_opacity = std::clamp(node.opacity, 0.0F, 1.0F);
+      const auto first_batch = batches.size();
       if (local_opacity < 1.0F) {
         Barrier();
         // A translucent subtree with multiple backdrops or nested fractional opacity requires an isolated group target.
@@ -1349,7 +1346,12 @@ std::vector<BackdropBatch> PlanBackdropBatches(
       }
       VisitDrawing(node.foreground, transform, clip, isolated, complex_clip, resolved_opacity, in_opacity_group,
                    rounded_clips);
-      if (local_opacity < 1.0F) Barrier();
+      if (local_opacity < 1.0F) {
+        for (auto index = first_batch; index < batches.size(); ++index) {
+          batches[index].front().opacity_groups.push_back(&node);
+        }
+        Barrier();
+      }
     }
   };
 
@@ -1468,6 +1470,22 @@ std::optional<Rect> PlanBackdropRepaint(
 std::optional<Rect> PlanBackdropRepaint(
     std::vector<BackdropBatch>& batches, Rect dirty_bounds, Rect viewport, float scale) {
   return PlanBackdropRepaint(std::span<std::vector<BackdropBatch>>{&batches, 1}, dirty_bounds, viewport, scale);
+}
+
+Rect BackdropGroupBounds(const RenderNode& group, std::span<const BackdropBatch> remaining, float scale) {
+  std::optional<Rect> bounds;
+  for (const auto& batch : remaining) {
+    // Group boundaries split batches, and a subtree's draws are contiguous even after damage pruning.
+    const auto& draw = batch.front();
+    if (std::ranges::find(draw.opacity_groups, &group) == draw.opacity_groups.end()) break;
+    const auto transform = ComposeTransform(Transform2D{scale, 0, 0, scale, 0, 0}, draw.transform);
+    bounds = UnionBounds(bounds, TransformBounds(transform, BackdropAccess::SampleBounds(*draw.command)));
+  }
+  if (!bounds) return {};
+  const float left = std::floor(bounds->x) - 1.0F;
+  const float top = std::floor(bounds->y) - 1.0F;
+  return {left, top, std::ceil(bounds->x + bounds->width) + 1.0F - left,
+          std::ceil(bounds->y + bounds->height) + 1.0F - top};
 }
 
 DamageRegion ComputeDamageRegion(

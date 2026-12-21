@@ -202,7 +202,10 @@ inline void PrepareAndroidSubtreePlans(const RenderNode& root, std::vector<Andro
             using Clip = std::decay_t<decltype(value)>;
             if constexpr (std::same_as<Clip, PushClipCommand>) {
               MixRect(value.rect);
-              MixFloat(value.corner_radius);
+              MixFloat(value.corner_radii.top_left);
+              MixFloat(value.corner_radii.top_right);
+              MixFloat(value.corner_radii.bottom_right);
+              MixFloat(value.corner_radii.bottom_left);
             } else {
               MixPath(value.path);
               Mix(static_cast<std::uint64_t>(value.fill_rule));

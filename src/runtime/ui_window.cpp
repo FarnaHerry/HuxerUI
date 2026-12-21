@@ -823,10 +823,9 @@ void ApplyViewDeclaration(MountedNode& mounted, ViewSpec& compiled, std::shared_
   mounted.kind = compiled.kind;
   mounted.key = std::move(compiled.key);
   mounted.text = std::move(compiled_text);
-  mounted.resolved_border = compiled.properties.border;
-  mounted.resolved_corner_radii = compiled.properties.corner_radii;
   mounted.properties = std::move(compiled.properties);
-  mounted.foreground_indication = std::move(compiled.foreground_indication);
+  mounted.resolved_surface = mounted.BaseSurface();
+  mounted.surface_indication = std::move(compiled.surface_indication);
   mounted.component_semantics = std::move(compiled.component_semantics);
   mounted.author_semantics = std::move(compiled.author_semantics);
   mounted.scope_factory = std::move(compiled.scope_factory);
@@ -1056,24 +1055,28 @@ void PrepareExtensionGeometry(MountedNode& node, TextMeasurer& text_measurer) {
   }
 }
 
-void ResolveEnabledTree(MountedNode& node, bool parent_enabled) {
+bool IsExitingLayer(const MountedNode& node) {
+  if (node.kind != NodeKind::Scope || node.layout_values.empty()) return false;
+  const auto* entry = node.LayoutValue<LayerEntrySnapshotValue>();
+  return entry && entry->exiting;
+}
+
+void ResolveEnabledTree(MountedNode& node, bool parent_enabled, bool exiting_layer = false) {
   // Publish targets after reconciliation so replacement and keyed movement cannot overlap previous bindings.
   if (node.view_handle) {
     node.PublishViewBinding();
   }
-  const bool enabled = parent_enabled && node.participates_in_layout && node.local_enabled &&
+  const bool subtree_enabled = parent_enabled && node.participates_in_layout && node.local_enabled &&
       !node.exclude_input;
+  const bool enabled = subtree_enabled && !exiting_layer;
   const bool applies_disabled_appearance = parent_enabled && node.participates_in_layout && !node.local_enabled;
   const bool disabled_appearance_changed = node.applies_disabled_appearance != applies_disabled_appearance;
   if (disabled_appearance_changed) {
     node.content_paint_dirty = true;
     node.foreground_paint_dirty = true;
-    node.resolved_border = applies_disabled_appearance && node.properties.disabled_border.has_value()
-                               ? node.properties.disabled_border
-                               : node.properties.border;
-    node.resolved_corner_radii = node.properties.corner_radii;
+    node.applies_disabled_appearance = applies_disabled_appearance;
+    node.resolved_surface = node.BaseSurface();
   }
-  node.applies_disabled_appearance = applies_disabled_appearance;
   if (node.interaction.enabled && !enabled && node.scroll_state) {
     StopScrollNodeMotion(node);
   }
@@ -1085,8 +1088,10 @@ void ResolveEnabledTree(MountedNode& node, bool parent_enabled) {
     interaction.hovered = false;
   }
   UpdateInteraction(node, interaction);
+  // Keep the modal barrier active. Only its content loses input, without changing the appearance of disabled controls.
+  const bool exiting = exiting_layer || IsExitingLayer(node);
   for (auto& child : node.children) {
-    ResolveEnabledTree(*child, node.interaction.enabled);
+    ResolveEnabledTree(*child, subtree_enabled, exiting);
   }
 }
 
@@ -1196,8 +1201,9 @@ std::optional<bool> DeclaredEnabled(const MountedNode& node, std::uint64_t ident
   if (node.identity == identity) {
     return enabled;
   }
+  const bool children_enabled = enabled && !IsExitingLayer(node);
   for (const auto& child : node.children) {
-    if (const std::optional<bool> child_enabled = DeclaredEnabled(*child, identity, enabled);
+    if (const std::optional<bool> child_enabled = DeclaredEnabled(*child, identity, children_enabled);
         child_enabled.has_value()) {
       return child_enabled;
     }
@@ -3991,7 +3997,6 @@ void UiWindow::ComposeLayers() {
         content = Scope([content = std::move(content)] { return content; });
         if (exiting) {
           content.spec_->pointer_events_enabled = false;
-          content.spec_->local_enabled = false;
         }
         if (barrier) {
           content = std::move(content).On<ViewEvents::Pointer>([](const PointerEvent&) {});
@@ -4133,6 +4138,12 @@ bool UiWindow::Reconcile(std::unique_ptr<detail::MountedNode>& mounted, const st
     environment_transaction.reset();
   }
 
+  // Preserve value equality for extension inputs when a control rebuilds the same disabled appearance.
+  auto& disabled = compiled.properties.disabled_surface;
+  const auto& previous = mounted->properties.disabled_surface;
+  if (disabled && previous && *disabled == *previous) {
+    disabled = previous;
+  }
   bool layout_changed = !LayoutInputsEqual(*mounted, compiled);
   if (!ContentPaintInputsEqual(*mounted, compiled)) {
     mounted->content_paint_dirty = true;

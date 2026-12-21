@@ -210,7 +210,7 @@ texture->PublishCurrent({
 
 ## Web
 
-The Web backend uses the Emscripten version pinned by the SDK, WebAssembly, Canvas 2D, browser input/IME via hidden text controls, Fetch, and browser-managed file storage. Always serve builds over HTTP (`huxerui run web`), never `file:` URLs. On desktop hosts, [environment setup](getting-started.md#diagnose-the-environment) installs the matching Emscripten tools; on Termux, put the pinned Emscripten tools, Python, and `termux-open` on `PATH` (`huxerui run web` serves locally via Python and opens the URL with `termux-open`).
+The Web backend uses Emscripten (matching the installed SDK's packaged archive version, or 4.0.19 or later when building from a HuxerUI source checkout), WebAssembly, Canvas 2D, browser input/IME via hidden text controls, Fetch, and browser-managed file storage. Always serve builds over HTTP (`huxerui run web`), never `file:` URLs. On desktop hosts, [environment setup](getting-started.md#diagnose-the-environment) installs the SDK's matching Emscripten version (or 6.0.13 for source checkouts when no compatible toolchain is present); on Termux, put a compatible Emscripten toolchain, Python, and `termux-open` on `PATH` (`huxerui run web` serves locally via Python and opens the URL with `termux-open`).
 
 Include `<huxerui/web/external_texture.h>` to publish WebCodecs `VideoFrame` objects through `web::VideoFrameTexture` on the browser main thread. `Publish()` clones the frame so you can close the original immediately, and `Finish()` freezes the last frame. Both Canvas2D and WebGL2 producers can create frames with `new VideoFrame(canvas, {timestamp})` (capture WebGL canvases inside the draw callback before the drawing buffer clears; raw `WebGLTexture`/`GPUTexture` objects must render to a canvas first). Browser import/conversion may still copy internally; see `example_external_texture`.
 
@@ -297,6 +297,19 @@ Generated Xcode shells declare `UIApplicationSceneManifest` in `App/Info.plist` 
 External files preserve security-scoped access, permissions require bundle usage descriptions, and User Notifications routes taps to `OnActivation()` even on cold launch. Embedded Notification Content Extensions declaring `UNNotificationExtensionCategory` values enable template presentation via matching `categoryIdentifier` values. The iOS XCFramework exposes UIKit `PlatformModule`, `PlatformView`, `PlatformPayload`, `FileReference` (`fileURL`), `BufferReference`, and `ExternalTexture` contracts through `HuxerUIPlatform`. Include `<huxerui/ios/external_texture.h>` for `huxerui::ios::PixelBufferTexture` and `MetalTexture` (`HUXPixelBufferTexture`/`PixelBufferTexture` and `HUXMetalTexture`/`MetalTexture` in ObjC/Swift), which follow the same contract as their macOS counterparts.
 
 ## Reading ExternalTexture frames
+
+`ExternalTexture::SubscribeFrameAvailable()` observes new publications even when no `Image` displays the texture. Keep the returned `FrameSubscription` alive. Subscribing leaves `IsActive()` unchanged and does not start the producer. On Android this also works for a `SurfaceStreamTexture` receiving frames offscreen.
+
+To include a frame that may already be available, register first and then check `Revision()`. Here `schedule` queues a read of the latest frame on the consumer's thread and coalesces duplicate requests.
+
+```cpp
+auto subscription = source->SubscribeFrameAvailable(schedule);
+if (source->Revision() != 0) {
+  schedule();
+}
+```
+
+The handler runs synchronously on the publishing thread and may run concurrently, recursively, or before registration returns. Keep it short and nonblocking. Use weak captures when a consumer can go away during delivery. Calling `Cancel()` or destroying the subscription skips future delivery and lets in-flight calls finish. A notification does not reserve a specific frame. When coalescing work, recheck the revision after clearing the pending flag so a final publication during processing is not missed.
 
 Call a concrete texture's `AcquireFrame()` to obtain the latest published frame (empty before first publication). Consumers acquire independently of `Image` and can hold an older frame across later publications, `Finish()`, or source destruction while the graphics device stays valid. Treat frame pixels as read-only and keep the frame or imported resource alive through GPU use:
 

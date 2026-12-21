@@ -276,7 +276,7 @@ TEST_CASE("LinuxRendererBlurredRectShadowExcludesTheCasterInterior") {
   renderer.Discard();
 }
 
-TEST_CASE("LinuxRendererBlurredPathShadowExcludesTheShiftedCasterInterior") {
+TEST_CASE("LinuxRendererBlurredPathShadowExcludesTheOriginalPath") {
   detail::LinuxRenderer renderer;
   renderer.Initialize();
 
@@ -297,7 +297,8 @@ TEST_CASE("LinuxRendererBlurredPathShadowExcludesTheShiftedCasterInterior") {
   RenderSnapshot(renderer, frame, surface);
 
   const auto* pixels = reinterpret_cast<const std::uint32_t*>(cairo_image_surface_get_data(surface));
-  REQUIRE((pixels[20 * 48 + 14] >> 24U) > 0U);
+  REQUIRE(pixels[20 * 48 + 14] == 0U);
+  REQUIRE((pixels[20 * 48 + 30] >> 24U) > 0U);
   REQUIRE(pixels[20 * 48 + 20] == 0U);
   REQUIRE(pixels[0] == 0U);
   cairo_surface_destroy(surface);
@@ -1877,7 +1878,10 @@ TEST_CASE("LinuxRendererSplitsFractionalYTranslationsAcrossPrimitivesCachesAndTr
     RenderNode container;
     container.id = 100;
     container.offset = {0.0F, 40.5F};
-    container.child_clips.push_back(PushClipCommand{.rect = {0.0F, 0.0F, 160.0F, 100.0F}, .corner_radius = 6.0F});
+    container.child_clips.push_back(PushClipCommand{
+        .rect = {0.0F, 0.0F, 160.0F, 100.0F},
+        .corner_radii = CornerRadii{6.0F},
+    });
     container.child_clips.push_back(PushPathClipCommand{
         .path = Path::RoundedRect({2.0F, 2.0F, 156.0F, 96.0F}, 4.0F),
         .fill_rule = PathFillRule::NonZero,
