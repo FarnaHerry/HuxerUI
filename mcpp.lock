@@ -5,9 +5,27 @@
 # file must not change depending on which command ran last.
 version = 2
 
-[package."marzer.tomlplusplus"]
-namespace = "marzer"
-version = "3.4.0"
-source  = "index+marzer@3.4.0"
-hash    = "fnv1a:1420a0be548b3b22"
+[package."mcpp.plugins"]
+namespace = "mcpp"
+version = "0.26.1"
+source  = "index+mcpp@0.26.1"
+hash    = "fnv1a:a63cc83cc8de541e"
+
+[package."openkal"]
+namespace = "mcpplibs"
+version = "0.26.4"
+source  = "index+mcpplibs@0.26.4"
+hash    = "fnv1a:5ff42307721513e5"
+
+[package."openkal-linux"]
+namespace = "mcpplibs"
+version = "0.27.6"
+source  = "index+mcpplibs@0.27.6"
+hash    = "fnv1a:4694763324a90219"
+
+[package."os"]
+namespace = "mcpplibs"
+version = "0.4.5"
+source  = "index+mcpplibs@0.4.5"
+hash    = "fnv1a:1f6e11a858876b78"
 

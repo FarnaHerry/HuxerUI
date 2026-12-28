@@ -24,6 +24,8 @@ TEST_CASE("HuxerUICliCreatesWindowsPlatformShell") {
     REQUIRE(std::filesystem::is_regular_file(installer_strings / catalog));
   }
   const std::string installer_app = Read(project / "platform/windows/package/src/app.cpp");
+  REQUIRE(installer_app.find("HuxerTheme") != std::string::npos);
+  REQUIRE(installer_app.find("MaterialTheme") == std::string::npos);
   REQUIRE(installer_app.find("status.default_destination") != std::string::npos);
   REQUIRE(installer_app.find("status.default_create_desktop_shortcut") != std::string::npos);
   REQUIRE(installer_app.find("UseTaskScope()") != std::string::npos);
@@ -42,7 +44,7 @@ TEST_CASE("HuxerUICliCreatesWindowsPlatformShell") {
   REQUIRE(installer_app.find("WindowDragRegion") != std::string::npos);
   REQUIRE(installer_app.find("ProgressBar()") != std::string::npos);
   REQUIRE(installer_app.find("ProgressBar(status.progress)") != std::string::npos);
-  REQUIRE(installer_app.find("stop_indicator_size = 0.0F") != std::string::npos);
+  REQUIRE(installer_app.find("ProgressBarStyle") == std::string::npos);
   REQUIRE(installer_app.find("installer_strings::launch") != std::string::npos);
   REQUIRE(installer_app.find("installer.Launch(\"sample_app.exe\")") != std::string::npos);
   const std::string default_installer_strings = Read(installer_strings / "default.properties");

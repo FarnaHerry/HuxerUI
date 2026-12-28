@@ -92,41 +92,11 @@ View CompletionMark(const ThemeSpec& theme) {
 }
 
 View SecondaryAction(View action, const ThemeSpec& theme) {
-  Color disabled_background = theme.colors.on_surface;
-  disabled_background.alpha = 0.08F;
-  Color disabled_label = theme.colors.on_surface;
-  disabled_label.alpha = 0.38F;
-  ThemeDefinition definition;
-  definition.Set(ButtonStyle{
-      .background = theme.colors.surface_container_highest,
-      .label_style =
-          TextStyle{Font::System(theme.typography.label_large).WithWeight(FontWeight::Medium), theme.colors.on_surface},
-      .disabled_background = disabled_background,
-      .disabled_label = disabled_label,
-      .padding = EdgeInsets::Symmetric(20.0F, 8.0F),
-      .minimum_width = 72.0F,
-      .minimum_height = 40.0F,
-      .corner_radii = CornerRadii{theme.shapes.full},
-      .indication = theme.interactions.indication,
+  return std::move(action).With(SurfaceStyle{
+      .background = theme.colors.secondary_container,
+      .foreground = theme.colors.on_secondary_container,
+      .shadow = Shadow{Color::Transparent()},
   });
-  return Theme {std::move(definition), std::move(action)};
-}
-
-View InstallerProgressBar(const ThemeSpec& theme, View progress_bar) {
-  ThemeDefinition definition;
-  definition.Set(ProgressBarStyle{
-      .width = 240.0F,
-      .height = 4.0F,
-      .track_color = theme.colors.secondary_container,
-      .indicator_color = theme.colors.primary,
-      .corner_radius = 2.0F,
-      .track_gap = 0.0F,
-      .stop_indicator_size = 0.0F,
-      .indeterminate_motion = ProgressBarIndeterminateMotion::Segmented,
-      .indeterminate_fraction = 0.35F,
-      .animation_duration = theme.motion.reduced_motion ? 0.0 : 1.75,
-  });
-  return Theme {std::move(definition), std::move(progress_bar)};
 }
 
 std::vector<View> PromptActions(const InstallerHandle& installer, const InstallerPrompt& prompt,
@@ -228,7 +198,7 @@ View InstallerContent() {
     details.push_back(
         Text(installer_strings::checking_installed_version).With(Foreground(theme.colors.on_surface_variant))
     );
-    details.push_back(InstallerProgressBar(theme, ProgressBar()));
+    details.push_back(ProgressBar());
   } else if (status.phase == InstallerPhase::Ready &&
              status.product == InstallerProductState::NewerVersion) {
     eyebrow = installer_strings::version_check;
@@ -292,16 +262,17 @@ View InstallerContent() {
           }),
           theme
       ),
-    }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Center)));
-    Color option_border = theme.colors.outline;
-    option_border.alpha = 0.18F;
+    }.With(
+        Spacing(12.0F),
+        CrossAlign(destination_path ? CrossAxisAlignment::End : CrossAxisAlignment::Center)
+    ));
     details.push_back(
         Checkbox(installer_strings::create_desktop_shortcut, create_desktop_shortcut)
             .OnChanged([desktop_shortcut](bool enabled) { desktop_shortcut = enabled; })
             .With(
                 Padding(EdgeInsets::Symmetric(14.0F, 10.0F)),
                 Background(theme.colors.surface_container_low),
-                Border{.color = option_border},
+                Border{.color = theme.colors.outline},
                 CornerRadius(theme.shapes.medium)
             )
     );
@@ -350,7 +321,7 @@ View InstallerContent() {
                                          : StringVariant(status.current_package);
     if (status.phase == InstallerPhase::Planning) {
       details.push_back(Text(std::move(progress_message)).With(Foreground(theme.colors.on_surface_variant)));
-      details.push_back(InstallerProgressBar(theme, ProgressBar()));
+      details.push_back(ProgressBar());
     } else {
       const float clamped_progress = std::isfinite(status.progress) ? std::clamp(status.progress, 0.0F, 1.0F) : 0.0F;
       const int percent = static_cast<int>(std::lround(clamped_progress * 100.0F));
@@ -360,7 +331,7 @@ View InstallerContent() {
             .Style(TextStyle{Font::System(theme.typography.label_large).WithWeight(FontWeight::Medium),
                              theme.colors.on_surface_variant}),
       }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Center)));
-      details.push_back(InstallerProgressBar(theme, ProgressBar(status.progress)));
+      details.push_back(ProgressBar(status.progress));
     }
     actions.push_back(
         SecondaryAction(Button(installer_strings::cancel).OnClick([installer] { installer.Cancel(); }), theme)
@@ -476,7 +447,9 @@ View InstallerContent() {
 }
 
 View InstallerPage() {
-  return MaterialTheme {InstallerContent()};
+  return HuxerTheme {
+    InstallerContent(),
+  };
 }
 
 const Application application{
