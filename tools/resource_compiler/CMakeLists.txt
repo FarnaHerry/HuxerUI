@@ -19,7 +19,9 @@ target_compile_options(huxerui_resource_compiler PRIVATE
         "$<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wno-missing-field-initializers>"
 )
 
-if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+# apitab local patch: static libstdc++ is unavailable on the dev host
+# (libstdc++-static not installed); tools run on this machine only, link dynamically.
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT APITAB_HOST_TOOLS_DYNAMIC)
     target_link_options(huxerui_resource_compiler PRIVATE -static-libstdc++ -static-libgcc)
 endif ()
 
