@@ -3138,7 +3138,9 @@ int RunPlatformApplication(const Application& application) {
   if (single_instance) {
     runtime.AttachSingleInstance(single_instance.get());
   }
-  UseApplication().OpenWindow(application.root_factory, application.options.window);
+  if (application.options.create_initial_window) {
+    UseApplication().OpenWindow(application.root_factory, application.options.window);
+  }
   while (!runtime.Stopped()) g_main_context_iteration(nullptr, TRUE);
   runtime.RethrowFailure();
   return 0;

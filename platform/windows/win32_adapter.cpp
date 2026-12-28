@@ -3610,7 +3610,9 @@ int RunWin32PlatformApplication(const Application& application, Win32WindowReady
   }
   try {
     ui_dispatcher.Start();
-    UseApplication().OpenWindow(application.root_factory, options);
+    if (application.options.create_initial_window) {
+      UseApplication().OpenWindow(application.root_factory, options);
+    }
     const int result = application_runtime.Run();
     notifications.SetActivationHandler({});
     return result;

@@ -382,6 +382,8 @@ private:
 struct AppOptions {
   /// Initial native-window configuration.
   WindowOptions window{};
+  /// Desktop hosts can defer the first window to an application hook.
+  bool create_initial_window = true;
   /// Width thresholds used by `UseViewportClass()`.
   ViewportBreakpoints viewport_breakpoints{};
 #if defined(NDEBUG)

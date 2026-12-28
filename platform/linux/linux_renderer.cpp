@@ -2718,6 +2718,31 @@ void ApplySnapshotTransform(GtkSnapshot* snapshot, const Transform2D& transform)
   if (transform.IsIdentity()) {
     return;
   }
+  // Keep 2D transforms in GSK's 2D categories instead of falling back to an opaque 3D matrix node.
+  if (transform.m12 == 0.0F && transform.m21 == 0.0F) {
+    if (transform.translate_x != 0.0F || transform.translate_y != 0.0F) {
+      graphene_point_t offset;
+      graphene_point_init(&offset, transform.translate_x, transform.translate_y);
+      gtk_snapshot_translate(snapshot, &offset);
+    }
+    if (transform.m11 != 1.0F || transform.m22 != 1.0F) {
+      gtk_snapshot_scale(snapshot, transform.m11, transform.m22);
+    }
+    return;
+  }
+#if GTK_CHECK_VERSION(4, 20, 0)
+  GskTransform* affine = gsk_transform_matrix_2d(
+      nullptr,
+      transform.m11,
+      transform.m12,
+      transform.m21,
+      transform.m22,
+      transform.translate_x,
+      transform.translate_y
+  );
+  gtk_snapshot_transform(snapshot, affine);
+  gsk_transform_unref(affine);
+#else
   graphene_matrix_t matrix;
   graphene_matrix_init_from_2d(
       &matrix,
@@ -2729,6 +2754,7 @@ void ApplySnapshotTransform(GtkSnapshot* snapshot, const Transform2D& transform)
       transform.translate_y
   );
   gtk_snapshot_transform_matrix(snapshot, &matrix);
+#endif
 }
 
 GskPath* CreateGskPath(const Path& path) {
@@ -3126,25 +3152,32 @@ private:
       return;
     }
     const graphene_rect_t cairo_bounds = GrapheneRect(batch.bounds);
-    cairo_t* context = gtk_snapshot_append_cairo(snapshot_, &cairo_bounds);
-    CairoCommandPainter painter(impl_, context);
-    for (const PaintCommand* command : batch.commands) {
-      std::visit(
-          [&painter, &batch, command](const auto& value) {
-            using Value = std::decay_t<decltype(value)>;
-            if constexpr (std::same_as<Value, DrawTextCommand>) {
-              const auto* prepared = InternalAccess::TextLayoutForPaint(batch.drawing, *command);
-              painter.Draw(value, prepared);
-            } else if constexpr (CairoPaintCommand<Value>) {
-              painter.Draw(value);
-            } else {
-              throw std::logic_error("HuxerUI GTK snapshot contains a non-Cairo command in a Cairo batch");
-            }
-          },
-          *command
-      );
+    // Record Cairo commands into a standalone node in local coordinates and attach it via append_node;
+    // gtk_snapshot_append_cairo can mis-scale active translate+scale transforms in GTK 4.22.
+    std::unique_ptr<GskRenderNode, decltype(&gsk_render_node_unref)> node(
+        gsk_cairo_node_new(&cairo_bounds), gsk_render_node_unref);
+    {
+      std::unique_ptr<cairo_t, decltype(&cairo_destroy)> context(
+          gsk_cairo_node_get_draw_context(node.get()), cairo_destroy);
+      CairoCommandPainter painter(impl_, context.get());
+      for (const PaintCommand* command : batch.commands) {
+        std::visit(
+            [&painter, &batch, command](const auto& value) {
+              using Value = std::decay_t<decltype(value)>;
+              if constexpr (std::same_as<Value, DrawTextCommand>) {
+                const auto* prepared = InternalAccess::TextLayoutForPaint(batch.drawing, *command);
+                painter.Draw(value, prepared);
+              } else if constexpr (CairoPaintCommand<Value>) {
+                painter.Draw(value);
+              } else {
+                throw std::logic_error("HuxerUI GTK snapshot contains a non-Cairo command in a Cairo batch");
+              }
+            },
+            *command
+        );
+      }
     }
-    cairo_destroy(context);
+    gtk_snapshot_append_node(snapshot_, node.get());
     batch.commands.clear();
     batch.bounds = {};
   }
