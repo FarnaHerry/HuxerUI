@@ -198,6 +198,12 @@ Later hooks can acquire services and open application-level platform modules ins
 Only after every hook succeeds do services and factories freeze and queued application work become eligible to run; window initialization follows application installation.
 Each `WindowHook` instead receives `WindowContext` and runs once for each UiWindow before its first composition, including replacement windows.
 Both lists may be empty, but an empty callback entry throws `std::invalid_argument` during initialization.
+
+On Windows and Linux, `UseApplication().OpenWindow(WindowOptions{...})` creates another native window on the application thread, and `AppOptions::extra_windows` declares additional startup windows.
+Set `WindowOptions::key` and read `UseEnvironment<WindowIdentity>()` in the root factory to select each window's content; `UseWindow()` always controls the calling window.
+Each window has independent local State and layers, while application services can share State across windows.
+Closing an additional window releases only its attachment; closing the initial window requests application shutdown unless its close handler consumes the request.
+Other hosts currently report `std::logic_error` for runtime creation; see the [multi-window contract](../design/multi-window.md).
 An application hook failure skips remaining application hooks, releases installed application services, and discards queued application work.
 A window hook failure skips remaining window hooks and releases services installed for that window.
 Do not retain either context after its callback returns.

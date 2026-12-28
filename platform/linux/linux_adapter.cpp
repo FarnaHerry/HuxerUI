@@ -403,6 +403,27 @@ public:
   /// @return True after OnRuntimeStopped marks the native loop ready to exit.
   bool Stopped() const noexcept { return stopped_; }
 
+  int Run(const Application& application) {
+    static_cast<void>(OpenWindow(application.options.window));
+    for (const WindowOptions& options : application.options.extra_windows) {
+      static_cast<void>(OpenWindow(options));
+    }
+    while (!stopped_) {
+      g_main_context_iteration(nullptr, TRUE);
+    }
+    if (failure_) {
+      std::rethrow_exception(failure_);
+    }
+    return 0;
+  }
+
+  void RecordWindowFailure(std::exception_ptr failure) {
+    if (!failure_) {
+      failure_ = std::move(failure);
+    }
+    RequestShutdown();
+  }
+
   /// Initializes services and begins observing GTK toplevel additions/removals.
   /// @param application Declaration that outlives this Runtime, accessed on the GTK application thread.
   void Start(const Application& application) {
@@ -580,6 +601,9 @@ public:
     return root;
   }
 
+protected:
+  std::unique_ptr<UiWindow> CreateNativeWindow(const WindowOptions& options, std::uint32_t window_ordinal) override;
+
 private:
   /// Rebuilds lifecycle observation when the GTK toplevel model changes.
   /// @param data Original LinuxRuntime supplied when registering the GTK signal.
@@ -643,6 +667,7 @@ private:
   std::vector<GObject*> observed_windows_;
   bool stopped_ = false;
   bool clipboard_read_active_ = false;
+  std::exception_ptr failure_;
 };
 
 /// Owns one GTK window and its rendering/input facilities while sharing its application Runtime.
@@ -658,45 +683,32 @@ public:
     return configuration;
   }
 
-  int Run(Runtime& application, const WindowOptions& options) {
-    try {
-      renderer_.Initialize();
-      const Size initial_size = ResolveInitialWindowSize(options);
-      CreateWindow(options, initial_size);
-      auto configuration = application.Resources()->Configuration();
-      configuration.display_scale = static_cast<float>(gtk_widget_get_scale_factor(drawing_area_));
-      InitializeWindow(application, options, 0, configuration);
-      text_input_.SetUiWindow(this);
-      platform_views_ = std::make_unique<LinuxPlatformViews>(drawing_area_, renderer_, PlatformRegistry(), *this);
-      platform_views_->SetFocusChangedHandler([this](bool focused) {
-        if (focused) {
-          text_input_.SetFocus(false);
-          key_tracker_.Reset();
-        } else if (drawing_area_ != nullptr && gtk_widget_has_focus(drawing_area_)) {
-          text_input_.SetFocus(true);
-        }
-      });
-      file_drop_ = std::make_unique<LinuxFileDrop>(GTK_WIDGET(drawing_area_), *this, ui_dispatcher_->Bind());
-      UiWindow::UpdateResourceConfiguration(Configuration());
-      UpdateRuntimeViewport(initial_size);
-      running_ = true;
-      gtk_window_present(window_);
-      gtk_widget_grab_focus(GTK_WIDGET(drawing_area_));
-      RequestFrameAt(Now());
-      while (running_ && !static_cast<LinuxRuntime&>(ApplicationRuntime()).Stopped()) {
-        g_main_context_iteration(nullptr, TRUE);
+  void Attach(LinuxRuntime& application, const WindowOptions& options, std::uint32_t window_ordinal) {
+    runtime_ = &application;
+    primary_ = window_ordinal == 0;
+    renderer_.Initialize();
+    const Size initial_size = ResolveInitialWindowSize(options);
+    CreateWindow(options, initial_size);
+    auto configuration = application.Resources()->Configuration();
+    configuration.display_scale = static_cast<float>(gtk_widget_get_scale_factor(drawing_area_));
+    InitializeWindow(application, options, window_ordinal, configuration);
+    text_input_.SetUiWindow(this);
+    platform_views_ = std::make_unique<LinuxPlatformViews>(drawing_area_, renderer_, PlatformRegistry(), *this);
+    platform_views_->SetFocusChangedHandler([this](bool focused) {
+      if (focused) {
+        text_input_.SetFocus(false);
+        key_tracker_.Reset();
+      } else if (drawing_area_ != nullptr && gtk_widget_has_focus(drawing_area_)) {
+        text_input_.SetFocus(true);
       }
-      Cleanup();
-
-      if (failure_) {
-        std::rethrow_exception(failure_);
-      }
-      return 0;
-    } catch (...) {
-      Cleanup();
-
-      throw;
-    }
+    });
+    file_drop_ = std::make_unique<LinuxFileDrop>(GTK_WIDGET(drawing_area_), *this, ui_dispatcher_->Bind());
+    UiWindow::UpdateResourceConfiguration(Configuration());
+    UpdateRuntimeViewport(initial_size);
+    running_ = true;
+    gtk_window_present(window_);
+    gtk_widget_grab_focus(GTK_WIDGET(drawing_area_));
+    RequestFrameAt(Now());
   }
 
   void RequestFrameAt(double deadline) override {
@@ -802,10 +814,8 @@ public:
     try {
       return IsInitialized() && UiWindow::HandleWindowRequest(command);
     } catch (...) {
-      if (!failure_) {
-        failure_ = std::current_exception();
-      }
       running_ = false;
+      runtime_->RecordWindowFailure(std::current_exception());
       return true;
     }
   }
@@ -839,6 +849,7 @@ private:
 
     g_signal_connect(window_, "close-request", G_CALLBACK(CloseRequested), this);
     g_signal_connect(window_, "destroy", G_CALLBACK(Destroyed), this);
+    g_signal_connect(window_, "unrealize", G_CALLBACK(WindowUnrealized), this);
     g_signal_connect(window_, "map", G_CALLBACK(WindowMapped), this);
     g_signal_connect(window_, "unmap", G_CALLBACK(WindowUnmapped), this);
     g_signal_connect(window_, "notify::is-active", G_CALLBACK(WindowActiveChanged), this);
@@ -923,11 +934,8 @@ private:
         RequestFrameAt(*commit.next_frame_deadline);
       }
     } catch (...) {
-      if (!failure_) {
-        failure_ = std::current_exception();
-      }
       running_ = false;
-      ApplicationRuntime().RequestShutdown();
+      runtime_->RecordWindowFailure(std::current_exception());
     }
     FlushDeferredFrame();
   }
@@ -950,10 +958,8 @@ private:
         renderer_.Snapshot(snapshot, *committed_frame_);
       }
     } catch (...) {
-      if (!failure_) {
-        failure_ = std::current_exception();
-      }
       running_ = false;
+      runtime_->RecordWindowFailure(std::current_exception());
     }
     if (const std::optional<double> deadline = frame_state_.EndPaint(drawing_area_ != nullptr && running_)) {
       ScheduleFrame(*deadline);
@@ -1137,6 +1143,7 @@ private:
   }
 
   void Cleanup() noexcept {
+    running_ = false;
     Retire();
     if (platform_views_) {
       platform_views_->Shutdown();
@@ -1153,11 +1160,19 @@ private:
     key_tracker_.Reset();
     committed_frame_ = nullptr;
     renderer_.Discard();
+    if (drawing_area_ != nullptr) {
+      g_signal_handlers_disconnect_by_data(drawing_area_, this);
+      auto* canvas = reinterpret_cast<HuxerUICanvas*>(drawing_area_);
+      canvas->snapshot = nullptr;
+      canvas->allocate = nullptr;
+      canvas->data = nullptr;
+    }
     if (window_ != nullptr) {
+      g_signal_handlers_disconnect_by_data(window_, this);
       gtk_window_destroy(window_);
       window_ = nullptr;
-      drawing_area_ = nullptr;
     }
+    drawing_area_ = nullptr;
   }
 
   static gboolean FrameReady(gpointer data) {
@@ -1184,7 +1199,11 @@ private:
       return TRUE;
     }
     self.performing_close_ = false;
-    self.ApplicationRuntime().RequestShutdown();
+    if (self.primary_) {
+      self.runtime_->RequestShutdown();
+    } else {
+      self.Cleanup();
+    }
     return TRUE;
   }
 
@@ -1198,15 +1217,31 @@ private:
 
   static void Destroyed(GtkWidget*, gpointer data) {
     auto& self = *static_cast<LinuxUiWindow*>(data);
-    self.CancelPointer();
-    self.key_tracker_.Reset();
-    if (!static_cast<LinuxRuntime&>(self.ApplicationRuntime()).Stopped()) {
-      self.ApplicationRuntime().RequestShutdown();
-    }
+    const bool shutdown_application = self.primary_ && self.IsInitialized();
     self.toplevel_ = nullptr;
     self.toplevel_state_handler_ = 0;
     self.window_ = nullptr;
     self.drawing_area_ = nullptr;
+    self.Cleanup();
+    if (shutdown_application) {
+      self.runtime_->RequestShutdown();
+    }
+  }
+
+  static void WindowUnrealized(GtkWidget* widget, gpointer data) {
+    GListModel* windows = gtk_window_get_toplevels();
+    for (guint index = 0; index < g_list_model_get_n_items(windows); ++index) {
+      GObject* window = G_OBJECT(g_list_model_get_item(windows, index));
+      const bool still_registered = window == G_OBJECT(widget);
+      g_object_unref(window);
+      if (still_registered) return;
+    }
+    // gtk_window_destroy removes the toplevel before unrealizing it. Retire before GTK disposes the client widget
+    // so IME, hosted views and surface observers release their native bindings while those objects are still valid.
+    auto& self = *static_cast<LinuxUiWindow*>(data);
+    const bool shutdown_application = self.primary_ && self.IsInitialized();
+    self.Cleanup();
+    if (shutdown_application) self.runtime_->RequestShutdown();
   }
 
   static void WindowMapped(GtkWidget*, gpointer data) {
@@ -1468,14 +1503,22 @@ private:
   PointerCursorKind requested_pointer_cursor_ = PointerCursorKind::Default;
   std::optional<LinuxResizeEdge> hovered_resize_edge_;
   LinuxKeyTracker key_tracker_;
-  std::exception_ptr failure_;
+  LinuxRuntime* runtime_ = nullptr;
+  bool primary_ = false;
 };
+
+std::unique_ptr<UiWindow> LinuxRuntime::CreateNativeWindow(
+    const WindowOptions& options, std::uint32_t window_ordinal
+) {
+  auto window = std::make_unique<LinuxUiWindow>(Dispatcher());
+  window->Attach(*this, options, window_ordinal);
+  return window;
+}
 
 int RunPlatformApplication(const Application& application) {
   LinuxRuntime runtime(InitializeGtk());
   runtime.Start(application);
-  LinuxUiWindow window(runtime.Dispatcher());
-  return window.Run(runtime, application.options.window);
+  return runtime.Run(application);
 }
 
 } // namespace huxerui::detail

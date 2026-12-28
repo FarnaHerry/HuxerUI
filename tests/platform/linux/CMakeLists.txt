@@ -11,6 +11,7 @@ target_sources(huxerui_linux_tests PRIVATE
         file.cpp
         file_picker.cpp
         http.cpp
+        multi_window_native.cpp
         platform_module.cpp
         renderer.cpp
         text_input.cpp
@@ -29,3 +30,4 @@ target_include_directories(huxerui_linux_tests PRIVATE "${HUXERUI_PROJECT_DIR}/p
 target_compile_definitions(huxerui_linux_tests PRIVATE
         HUXERUI_TEST_BUILTIN_RESOURCE_PACKAGE="${HUXERUI_TEST_BUILTIN_RESOURCE_PACKAGE}"
 )
+_huxerui_append_resource_package_input(huxerui_linux_tests "${HUXERUI_TEST_BUILTIN_RESOURCE_PACKAGE}")

@@ -71,12 +71,14 @@ The root factory selects content by reading `UseEnvironment<WindowIdentity>()` d
 ## Platform mapping
 
 - Windows creates one top-level HWND per `WindowsUiWindow` through one shared message loop owned by `WindowsRuntime`; the window procedure routes by per-window instance data. The initial window requests application shutdown when closed, matching historical single-window behavior; windows opened later retire independently.
-- Linux, macOS, Web, Android, and iOS do not override `CreateNativeWindow` in this revision, so `OpenWindow` reports that the host does not support runtime window creation; their platform-driven attachments are unchanged.
-- Desktop follow-up ports move the Linux `GMainContext` iteration and the macOS application-delegate routing to their Runtime owners and override `CreateNativeWindow` there, using the same ownership contract as Windows.
+- Linux creates one GTK toplevel per `LinuxUiWindow` through one `GMainContext` loop owned by `LinuxRuntime`; native callbacks retain their originating window context. Initial-window close requests application shutdown, while later windows retire and release their GTK, input, platform-view and renderer resources independently.
+- macOS, Web, Android, and iOS do not override `CreateNativeWindow` in this revision, so `OpenWindow` reports that the host does not support runtime window creation; their platform-driven attachments are unchanged.
+- The macOS follow-up port moves application-delegate routing to its Runtime owner and overrides `CreateNativeWindow` there, using the same ownership contract as Windows and Linux.
 - Android and iOS keep platform-driven attachments permanently; their multi-window surface remains scene- and activity-based.
 
 ## Shutdown and failure
 
-Closing the last visible window does not terminate the application; `WindowHandle::Close()` retires one window, and `Runtime::RequestShutdown()` remains the only whole-application stop.
+Closing the initial desktop window requests whole-application shutdown through `Runtime::RequestShutdown()`, preserving historical behavior.
+Closing a later window retires only that window, even when it is the last visible window; hiding all windows does not terminate the application.
 `Runtime::Retire()` retires every attached window through the existing registry before closing tasks, HTTP operations, and services, so an application that never closes its extra windows still shuts down cleanly.
 A window that fails native creation after registration is retired immediately and its creation throws.

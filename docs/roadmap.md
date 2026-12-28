@@ -19,6 +19,10 @@ Current behavior is documented in the user guides, while detailed constraints li
 - Add ordinary View lifecycle transitions without introducing per-component Runtime branches.
 - Expand paint primitives only when a production component or application requires them.
 
+## Rendering
+
+- TODO: Add opt-in dynamic switching between Precise and Fast glass materials during motion, with hysteresis and a stable return to Precise after motion settles; validate visual continuity, retained filter resources, and complete-frame cost before enabling it.
+
 ## Navigation and restoration
 
 - Define saveable application and navigation state without making factory-only routes serializable by implication.
