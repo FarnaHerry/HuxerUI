@@ -31,6 +31,7 @@
 #include <huxerui/app.h>
 #include <huxerui/clipboard.h>
 #include <huxerui/file.h>
+#include <huxerui/linux/window.h>
 #include <huxerui/resource.h>
 #include <huxerui/window.h>
 
@@ -1173,21 +1174,19 @@ private:
     }
   }
 
+public:
   void DrawFrame(GtkSnapshot* snapshot) {
     if (committed_frame_ == nullptr) {
       return;
     }
     frame_state_.BeginPaint();
     try {
-      renderer_.SetDeviceScale(static_cast<float>(gtk_widget_get_scale_factor(drawing_area_)));
-      renderer_.SetDisplay(gtk_widget_get_display(drawing_area_));
-      renderer_.SetViewport({static_cast<float>(gtk_widget_get_width(drawing_area_)),
-                             static_cast<float>(gtk_widget_get_height(drawing_area_))});
-      if (platform_views_) {
-        platform_views_->Snapshot(snapshot, *committed_frame_);
+      if (aperture_.has_value()) {
+        DrawFrameWithAperture(snapshot);
       } else {
-        renderer_.Snapshot(snapshot, *committed_frame_);
+        PaintScene(snapshot);
       }
+      PaintMarker(snapshot);
     } catch (...) {
       RecordFailure();
     }
@@ -1195,6 +1194,151 @@ private:
       ScheduleFrame(*deadline);
     }
   }
+
+  /// Sets or clears the transparent viewfinder aperture in window-local DIPs.
+  /// Returns false only when this window cannot host one.
+  bool SetAperture(std::optional<Rect> region) {
+    if (aperture_ == region) {
+      return true;
+    }
+    const bool was_active = aperture_.has_value();
+    aperture_ = std::move(region);
+    if (aperture_.has_value() && !was_active) {
+      EnableTransparentBackground();
+    } else if (!aperture_.has_value() && was_active) {
+      DisableTransparentBackground();
+    }
+    if (drawing_area_ != nullptr) {
+      gtk_widget_queue_draw(drawing_area_);
+    }
+    UpdateOpaqueRegion();
+    return true;
+  }
+
+  /// Reads the native surface and the drawing-content placement inside it.
+  linux::WindowGeometry NativeGeometry() const {
+    linux::WindowGeometry geometry;
+    if (window_ != nullptr) {
+      geometry.surface = gtk_native_get_surface(GTK_NATIVE(window_));
+    }
+    if (drawing_area_ != nullptr && window_ != nullptr) {
+      double x = 0.0;
+      double y = 0.0;
+      if (gtk_widget_translate_coordinates(drawing_area_, GTK_WIDGET(window_), 0.0, 0.0, &x, &y)) {
+        geometry.content_x = x;
+        geometry.content_y = y;
+      }
+      geometry.scale = gtk_widget_get_scale_factor(drawing_area_);
+    }
+    return geometry;
+  }
+
+  /// Sets or clears the screen-read locator strip in window-local DIPs.
+  bool SetMarker(std::optional<Rect> region) {
+    if (marker_ == region) {
+      return true;
+    }
+    marker_ = std::move(region);
+    if (drawing_area_ != nullptr) {
+      gtk_widget_queue_draw(drawing_area_);
+    }
+    return true;
+  }
+
+  /// While an aperture is active the compositor must look at buffer alpha: the window CSS
+  /// background is dropped and the toplevel opaque-region hint is cleared. GTK manages that hint
+  /// itself, so it is not restored when the aperture closes; the CSS provider is.
+  void UpdateOpaqueRegion() {
+    if (!aperture_.has_value() || window_ == nullptr) {
+      return;
+    }
+    GdkSurface* surface = gtk_native_get_surface(GTK_NATIVE(window_));
+    if (surface != nullptr) {
+      gdk_surface_set_opaque_region(surface, nullptr);
+    }
+  }
+
+private:
+  void EnableTransparentBackground() {
+    if (window_ == nullptr || aperture_css_ != nullptr) {
+      return;
+    }
+    aperture_css_ = gtk_css_provider_new();
+    gtk_css_provider_load_from_string(aperture_css_, "window { background-color: transparent; }");
+    gtk_style_context_add_provider(gtk_widget_get_style_context(GTK_WIDGET(window_)),
+                                   GTK_STYLE_PROVIDER(aperture_css_), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+  }
+
+  void DisableTransparentBackground() {
+    if (window_ == nullptr || aperture_css_ == nullptr) {
+      return;
+    }
+    gtk_style_context_remove_provider(gtk_widget_get_style_context(GTK_WIDGET(window_)),
+                                      GTK_STYLE_PROVIDER(aperture_css_));
+    g_object_unref(aperture_css_);
+    aperture_css_ = nullptr;
+  }
+
+  /// The locator strip paints above the scene so a compositor screenshot always contains it,
+  /// including inside an aperture where the desktop would otherwise show through.
+  void PaintMarker(GtkSnapshot* snapshot) {
+    if (!marker_.has_value() || drawing_area_ == nullptr) {
+      return;
+    }
+    constexpr linux::MarkerColor color;
+    const GdkRGBA strip{color.red / 255.0F, color.green / 255.0F, color.blue / 255.0F, 1.0F};
+    const graphene_rect_t bounds{marker_->x, marker_->y, marker_->width, marker_->height};
+    gtk_snapshot_append_color(snapshot, &strip, &bounds);
+  }
+
+private:
+  void PaintScene(GtkSnapshot* snapshot) {
+    renderer_.SetDeviceScale(static_cast<float>(gtk_widget_get_scale_factor(drawing_area_)));
+    renderer_.SetDisplay(gtk_widget_get_display(drawing_area_));
+    renderer_.SetViewport({static_cast<float>(gtk_widget_get_width(drawing_area_)),
+                           static_cast<float>(gtk_widget_get_height(drawing_area_))});
+    if (platform_views_) {
+      platform_views_->Snapshot(snapshot, *committed_frame_);
+    } else {
+      renderer_.Snapshot(snapshot, *committed_frame_);
+    }
+  }
+
+  /// Replays the painted scene clipped to the four bands around the aperture, leaving the hole
+  /// transparent so the compositor shows the desktop behind the window.
+  void DrawFrameWithAperture(GtkSnapshot* snapshot) {
+    GtkSnapshot* scene = gtk_snapshot_new();
+    PaintScene(scene);
+    GskRenderNode* node = gtk_snapshot_free_to_node(scene);
+    if (node == nullptr) {
+      return;
+    }
+    // The snapshot tree is laid out in window-local DIPs, matching the aperture geometry.
+    const double width = gtk_widget_get_width(drawing_area_);
+    const double height = gtk_widget_get_height(drawing_area_);
+    const double left = std::clamp(static_cast<double>(aperture_->x), 0.0, width);
+    const double top = std::clamp(static_cast<double>(aperture_->y), 0.0, height);
+    const double right = std::clamp(static_cast<double>(aperture_->x) + aperture_->width, left, width);
+    const double bottom = std::clamp(static_cast<double>(aperture_->y) + aperture_->height, top, height);
+    const graphene_rect_t bands[] = {
+        {0.0F, 0.0F, static_cast<float>(width), static_cast<float>(top)},
+        {0.0F, static_cast<float>(bottom), static_cast<float>(width), static_cast<float>(height - bottom)},
+        {0.0F, static_cast<float>(top), static_cast<float>(left), static_cast<float>(bottom - top)},
+        {static_cast<float>(right), static_cast<float>(top), static_cast<float>(width - right),
+         static_cast<float>(bottom - top)},
+    };
+    for (const graphene_rect_t& band : bands) {
+      if (band.size.width <= 0.0F || band.size.height <= 0.0F) {
+        continue;
+      }
+      gtk_snapshot_push_clip(snapshot, &band);
+      gtk_snapshot_append_node(snapshot, node);
+      gtk_snapshot_pop(snapshot);
+    }
+    gsk_render_node_unref(node);
+  }
+
+public:
 
   void UpdateRuntimeViewport(Size viewport) {
     if (!IsInitialized() || viewport.width <= 0.0F || viewport.height <= 0.0F) {
@@ -1234,6 +1378,7 @@ private:
       minimized_ = (gdk_toplevel_get_state(toplevel_) & GDK_TOPLEVEL_STATE_MINIMIZED) != 0;
       toplevel_state_handler_ =
           g_signal_connect(toplevel_, "notify::state", G_CALLBACK(ToplevelStateChanged), this);
+      UpdateOpaqueRegion();
     }
   }
 
@@ -1378,6 +1523,10 @@ private:
     // Native facilities must release while the widget tree is still alive: the IM client and platform
     // views detach through live widgets, so a post-destroy release would touch finalized objects.
     ReleaseNativeFacilities();
+    if (aperture_css_ != nullptr) {
+      g_object_unref(aperture_css_);
+      aperture_css_ = nullptr;
+    }
     if (window_ != nullptr) {
       GtkWindow* window = window_;
       window_ = nullptr;
@@ -1429,6 +1578,7 @@ private:
     if (self.platform_views_) {
       self.platform_views_->Allocate(width, height);
     }
+    self.UpdateOpaqueRegion();
   }
 
   /// Stashes the preferred initial position on X11; GTK4 has no placement API, so the request moves the
@@ -1788,6 +1938,9 @@ private:
 
   GtkWindow* window_ = nullptr;
   GtkWidget* drawing_area_ = nullptr;
+  std::optional<Rect> aperture_;
+  std::optional<Rect> marker_;
+  GtkCssProvider* aperture_css_ = nullptr;
   bool touchpad_scroll_active_ = false;
   GdkToplevel* toplevel_ = nullptr;
   gulong toplevel_state_handler_ = 0;
@@ -1835,3 +1988,25 @@ int RunPlatformApplication(const Application& application) {
 }
 
 } // namespace huxerui::detail
+
+namespace huxerui::linux {
+
+WindowGeometry NativeGeometry(UiWindow& window) {
+  auto* linux_window = dynamic_cast<detail::LinuxUiWindow*>(&window);
+  if (linux_window == nullptr) {
+    return {};
+  }
+  return linux_window->NativeGeometry();
+}
+
+bool SetWindowAperture(UiWindow& window, std::optional<Rect> region) {
+  auto* linux_window = dynamic_cast<detail::LinuxUiWindow*>(&window);
+  return linux_window != nullptr && linux_window->SetAperture(std::move(region));
+}
+
+bool SetWindowMarker(UiWindow& window, std::optional<Rect> region) {
+  auto* linux_window = dynamic_cast<detail::LinuxUiWindow*>(&window);
+  return linux_window != nullptr && linux_window->SetMarker(std::move(region));
+}
+
+} // namespace huxerui::linux
