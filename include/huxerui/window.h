@@ -329,7 +329,10 @@ class WindowTitleBar final : public Layout<WindowTitleBar> {
 public:
   /// Constructs a title bar from an existing child collection.
   explicit WindowTitleBar(std::vector<View> children) : Layout(std::move(children)) {
-    this->ApplyModifiers(WindowDragRegion{}, CrossAlign(CrossAxisAlignment::Center));
+    // NOTE(llm-switch CI patch): functional-style cast to the CrossAlign
+    // aggregate relies on P0960, which clang does not implement in Objective-C++
+    // mode. Brace initialization is supported by all configured compilers.
+    this->ApplyModifiers(WindowDragRegion{}, CrossAlign{CrossAxisAlignment::Center});
   }
 
   /// Constructs a title bar from ordinary View children.
