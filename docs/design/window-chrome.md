@@ -434,10 +434,21 @@ Passive display does not activate on mouse input; an explicit Activate or an ord
 Programmatic moves do not replace native user dragging: BeginMove queues the native move operation after the current pointer callback.
 
 The Linux GTK adapter maps the same contract onto the active GDK backend, and NativeWindowCapabilities reports that backend truthfully at runtime.
+X11/XWayland is the primary implementation and qualification path for advanced floating-window features; desktop-pet launch instructions select it with GDK_BACKEND=x11 without changing GTK backend selection for other applications.
+Native Wayland floating-window extensions remain optional previews or explicitly unavailable operations until a mature solution is implemented and qualified, prioritizing KDE.
 Both backends provide Utility presentation (undecorated, non-resizable), transparency through a window-scoped CSS provider that makes the GtkWindow background per-pixel alpha, client sizing through the GTK logical default size, and BeginMove through gdk_toplevel_begin_move with the press's seat, serial, and surface-relative origin.
 X11 WorkArea uses GDK's current-desktop work-area query in logical coordinates, excluding reserved panels; Wayland returns std::nullopt because monitor geometry does not describe usable bounds.
 X11 additionally provides passive display (XWMHints input hint plus a no-present show path), topmost and taskbar or pager exclusion through EWMH client messages after map, programmatic positioning through _NET_MOVERESIZE_WINDOW with StaticGravity, converting logical coordinates to root pixels and accounting for the canvas origin within GTK decorations, and whole-window input passthrough through the X11 shape extension's input region, which requires the xext link and is otherwise not advertised.
-Wayland owns activation, stacking, and placement by protocol: those operations report Unavailable there, Position and initial placement report nothing, and creation-time passive display or topmost throws std::logic_error instead of silently downgrading the window.
+Ordinary Wayland attachments report Unavailable for activation policy, stacking, and placement; Position and initial placement report nothing, and unsupported creation-time policies throw std::logic_error instead of silently downgrading the window.
+On KDE Plasma, HUXERUI_KWIN_WINDOW_POLICY=1 explicitly enables a per-window KWin scripting integration for topmost only, while GTK retains its ordinary toplevel role and native movement.
+The Linux window owns the policy; independently retained asynchronous operations use a weak window reference, a revision, and the original KWin D-Bus owner.
+A script matches exactly one window by PID and caption, then claims the still-mapped original GTK attachment before changing its captured KWin window; ambiguous titles are rejected and retired attachments cannot target replacements.
+Caption data uses UTF-16 escapes in script literals, and incoming claims are restricted to the original KWin bus owner.
+One operation per window coalesces newer requests; D-Bus calls time out after two seconds and a complete operation after six seconds.
+Every completion or cancellation unloads the temporary script and removes its file; no desktop configuration or permanent scripting package is installed.
+Service loss cancels the active operation immediately, and callbacks from finished operations cannot change the availability or preference of a remapped attachment.
+KWin service replacement, scripting denial, or operation timeout removes availability rather than silently rebinding a retained attachment.
+The KWin integration remains a preview: version 6.7.5 has passed native isolated-session tests, other versions are unverified previews, and unimplemented Wayland compositor integrations remain unavailable.
 GTK rewrites EWMH state and X11 window-manager hints during mapping, so creation-time protocol state is applied at realize and reasserted at map; transparency needs no renderer path change because the GSK scene composites over the window background the provider cleared.
 Changing input passthrough cancels the shared pointer sequence exactly as on Windows, and the provider, CSS class, and shape state retire with their window.
 The Linux native floating-window tests run per backend against the live session and probe the X11 protocol state and physical pointer through dlopened Xlib, Xext, and XTest; Wayland runs assert the unavailable operations rather than skipping.

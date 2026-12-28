@@ -51,6 +51,7 @@
 #include "linux_file_internal.h"
 #include "linux_file_picker_internal.h"
 #include "linux_http_internal.h"
+#include "linux_kwin_window_policy.h"
 #include "linux_platform_view.h"
 #include "linux_renderer.h"
 #include "linux_system_tray.h"
@@ -61,7 +62,6 @@
 #include "resources/resource_internal.h"
 #include "text/text_internal.h"
 #include "runtime/window_drag_internal.h"
-#include "application/window_internal.h"
 
 namespace huxerui::detail {
 namespace {
@@ -958,15 +958,14 @@ public:
   }
 
   WindowCapabilities NativeWindowCapabilities() const override {
-    // Wayland owns focus-on-map, stacking, and placement by protocol, so those operations stay
-    // unavailable there; transparency, utility presentation, sizing, and interactive moves work
-    // through GDK on both backends.
+    // Wayland focus and placement remain compositor-owned. KWin stacking is an explicit opt-in;
+    // transparency, utility presentation, sizing, and interactive moves use GDK on both backends.
     const bool x11 = UsingX11SurfaceBackend();
     WindowCapabilities capabilities;
     capabilities.transparent_surface = true;
     capabilities.utility_presentation = true;
     capabilities.passive_display = x11;
-    capabilities.topmost = x11;
+    capabilities.topmost = x11 || (kwin_policy_ && kwin_policy_->IsAvailable());
     capabilities.geometry = x11;
     capabilities.native_move = true;
 #if defined(HUXERUI_LINUX_X11) && defined(HUXERUI_LINUX_X11_SHAPE)
@@ -976,6 +975,11 @@ public:
   }
 
   WindowRequestResult RequestWindowTopmost(bool topmost) override {
+    if (kwin_policy_ && kwin_policy_->IsAvailable()) {
+      const auto result = kwin_policy_->SetTopmost(topmost);
+      if (result == WindowRequestResult::Submitted) topmost_ = topmost;
+      return result;
+    }
 #if defined(GDK_WINDOWING_X11) && defined(HUXERUI_LINUX_X11)
     if (!UsingX11SurfaceBackend()) {
       return WindowRequestResult::Unavailable;
@@ -1333,6 +1337,7 @@ private:
     minimum_size_ = options.minimum_size;
     window_ = GTK_WINDOW(gtk_window_new());
     gtk_window_set_title(window_, options.title.c_str());
+    kwin_policy_ = std::make_unique<LinuxKWinWindowPolicy>(window_);
     gtk_window_set_default_size(
         window_,
         std::max(1, static_cast<int>(std::lround(initial_size.width))),
@@ -1779,6 +1784,7 @@ private:
     }
     native_facilities_released_ = true;
     running_ = false;
+    kwin_policy_.reset();
     EndNativeDrag(true, false);
     g_clear_object(&pointer_device_);
     if (platform_views_) {
@@ -1899,6 +1905,7 @@ private:
     self.AttachToplevelState();
     self.ApplyPendingInitialPosition();
     self.ApplyFloatingWindowMapState();
+    if (self.kwin_policy_) self.kwin_policy_->Mapped(self.topmost_);
     self.UpdateLifecycleState();
   }
 
@@ -1916,6 +1923,7 @@ private:
 
   static void WindowUnmapped(GtkWidget*, gpointer data) {
     auto& self = *static_cast<LinuxUiWindow*>(data);
+    if (self.kwin_policy_) self.kwin_policy_->Unmapped();
     self.CancelPointer();
     self.key_tracker_.Reset();
     self.UpdateLifecycleState();
@@ -2211,6 +2219,7 @@ private:
   bool transparent_surface_ = false;
   bool passive_display_ = false;
   bool topmost_ = false;
+  std::unique_ptr<LinuxKWinWindowPolicy> kwin_policy_;
   bool input_passthrough_ = false;
   std::optional<Size> minimum_size_;
   guint32 pointer_press_time_ = 0;

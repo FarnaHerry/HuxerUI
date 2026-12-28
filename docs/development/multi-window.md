@@ -39,6 +39,21 @@ Linux maintainers validate the GTK adapter on supported Linux hosts; WSL is not 
 The X11 placement origin, DPI conversion, and close-from-input lifecycle need Linux follow-up; the native placement test and its failure cleanup also need review.
 The Linux changes in the macOS preview PR address CMake/mcpp X11 build dependencies, without claiming those native runtime issues are resolved.
 
+### Floating-window backend priority
+
+Use `GDK_BACKEND=x11` for the primary Linux desktop-pet path, including XWayland compatibility inside a Wayland session.
+Implement and qualify advanced floating-window behavior on X11/XWayland first; this does not force a backend for ordinary framework applications.
+Native Wayland floating-window additions remain deferred until a mature integration can be validated, with KDE prioritized and other unverified configurations marked as previews.
+The [platform guide](../guide/platforms.md#floating-utility-windows) tracks implemented, preview, and unavailable behavior per feature.
+
+### KDE Wayland stacking preview
+
+The optional `HUXERUI_KWIN_WINDOW_POLICY=1` path retains ordinary GTK Wayland windows and uses KWin's scripting service for above-normal stacking.
+Native KWin 6.7.5 validation runs in an isolated session and covers initial stacking, runtime toggles, settings focus, native movability, hide/show, retirement and replacement, rapid changes, duplicate titles, and quoted Unicode captions.
+Separate scenarios cover opt-out, an absent service, scripting denial, canceled load/run replies after remapping, and pending-script cleanup when the service disappears; X11 stacking retains its EWMH implementation even when the flag is set.
+The integration remains an optional preview despite the focused KWin 6.7.5 checks; other KWin versions are unverified, and other Wayland compositors do not gain a capability from this flag.
+See [KDE Plasma Wayland window policy](../guide/platforms.md#kde-plasma-wayland-window-policy) for the request and lifetime contract.
+
 ## macOS preview validation
 
 macOS multi-window and floating-window support remain previews accepted through CI; no physical macOS device is available for interactive validation.

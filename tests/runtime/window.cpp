@@ -716,16 +716,18 @@ View PetModelApp() {
 
 class PetModelWindow final : public TestPlatform {
 public:
-  PetModelWindow(const WindowOptions& options, int& destroyed, bool passive_display_available)
+  PetModelWindow(const WindowOptions& options, int& destroyed, bool passive_display_available, bool topmost_available)
       : position_(options.initial_position.value_or(Point{})), destroyed_(destroyed),
-        passive_display_available_(passive_display_available) {}
+        passive_display_available_(passive_display_available), topmost_available_(topmost_available) {}
   ~PetModelWindow() override { ++destroyed_; }
 
   WindowCapabilities NativeWindowCapabilities() const override {
     return {.transparent_surface = true, .utility_presentation = true,
-            .passive_display = passive_display_available_, .topmost = true, .geometry = true};
+            .passive_display = passive_display_available_, .topmost = topmost_available_, .geometry = true};
   }
-  WindowRequestResult RequestWindowTopmost(bool) override { return WindowRequestResult::Submitted; }
+  WindowRequestResult RequestWindowTopmost(bool) override {
+    return topmost_available_ ? WindowRequestResult::Submitted : WindowRequestResult::Unavailable;
+  }
   WindowRequestResult RequestWindowPosition(Point position) override {
     position_ = position;
     return WindowRequestResult::Submitted;
@@ -749,6 +751,7 @@ private:
   Point position_;
   int& destroyed_;
   bool passive_display_available_;
+  bool topmost_available_;
 };
 
 class PetModelRuntime final : public TestPlatform {
@@ -756,13 +759,14 @@ public:
   ~PetModelRuntime() override { huxerui::Runtime::Retire(); }
   int destroyed = 0;
   bool passive_display_available = true;
+  bool topmost_available = true;
   std::vector<WindowOptions> attempted_options;
   std::vector<WindowOptions> opened_options;
 
   std::unique_ptr<huxerui::UiWindow> CreateNativeWindow(const WindowOptions& options,
       std::uint32_t ordinal) override {
     attempted_options.push_back(options);
-    auto window = std::make_unique<PetModelWindow>(options, destroyed, passive_display_available);
+    auto window = std::make_unique<PetModelWindow>(options, destroyed, passive_display_available, topmost_available);
     detail::InternalAccess::InitializeWindow(*window, *this, options, ordinal);
     window->SetWindowMetrics({.viewport = options.initial_size});
     window->BuildFrame();
@@ -776,8 +780,12 @@ public:
 TEST_CASE("DesktopPetStartupPreservesPassiveDisplayAndFallsBackWhenUnavailable") {
   PetModelRuntime owner;
   SECTION("A backend with passive display retains its creation policy") {}
-  SECTION("A backend without passive display falls back during creation") {
+  SECTION("KDE can retain topmost without passive display") {
     owner.passive_display_available = false;
+  }
+  SECTION("A backend without either policy uses compositor stacking") {
+    owner.passive_display_available = false;
+    owner.topmost_available = false;
   }
   std::shared_ptr<desktop_pet::PetModel> model;
   Application application{
@@ -803,8 +811,9 @@ TEST_CASE("DesktopPetStartupPreservesPassiveDisplayAndFallsBackWhenUnavailable")
   REQUIRE(owner.attempted_options.front().show_without_activation);
   REQUIRE(owner.attempted_options.front().topmost);
   REQUIRE(owner.opened_options.back().show_without_activation == owner.passive_display_available);
-  REQUIRE(owner.opened_options.back().topmost == owner.passive_display_available);
-  REQUIRE(owner.attempted_options.size() == (owner.passive_display_available ? 1 : 2));
+  REQUIRE(owner.opened_options.back().topmost == owner.topmost_available);
+  const std::size_t attempts = owner.passive_display_available ? 1 : (owner.topmost_available ? 2 : 3);
+  REQUIRE(owner.attempted_options.size() == attempts);
 }
 
 TEST_CASE("DesktopPetLightweightHideReleasesWindowsAndRestoresApplicationPreferences") {

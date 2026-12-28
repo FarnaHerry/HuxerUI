@@ -86,11 +86,56 @@ Passive display orders the panel front without taking key status, and its non-ac
 Open an ordinary settings window and explicitly activate it for keyboard/IME editing.
 
 Linux transparent utility windows draw through the regular GTK scene graph: the window background becomes a per-pixel alpha surface, and no CPU readback budget applies.
+For desktop pets and other floating applications that require the advanced window operations below, X11/XWayland is the primary Linux feature path.
+Launch with `GDK_BACKEND=x11 ./application`; in a Wayland desktop session, XWayland supplies the X11 display without changing the desktop session.
+This requires a GTK build with its X11 backend, a reachable X11 display, and the framework's optional X11 dependencies.
+Set the backend before application startup; HuxerUI otherwise preserves GTK's normal backend selection.
 Both GDK backends support Utility presentation, transparency, client sizing, and interactive `BeginMove()`.
 On X11, `WorkArea()` returns the current monitor's logical usable bounds, excluding window-manager-reserved panels; Wayland returns `std::nullopt` because GDK exposes no usable-work-area query there.
-On X11 they additionally support passive display, topmost, programmatic positioning, and whole-window input passthrough through the shape extension; Wayland owns activation, stacking, and placement by protocol, so those operations report Unavailable there and `Position()` returns `std::nullopt`.
+On X11 they additionally support passive display, topmost, programmatic positioning, and whole-window input passthrough through the shape extension.
+On ordinary Wayland attachments those operations report Unavailable and `Position()` returns `std::nullopt`; KDE's opt-in stacking integration is described below.
 Treat backend availability as a runtime property of each attachment: a Wayland session and an X11 or XWayland session on the same machine report different capabilities.
 See the [desktop pet example](../../examples/desktop_pet/README.md) and [floating-window design](../design/window-chrome.md#floating-utility-windows) for scope and native validation requirements.
+
+The following status applies to floating-window features; native Wayland preview status does not change the support status of ordinary Linux application windows.
+
+| Floating-window feature | X11 / XWayland | Native Wayland |
+| --- | --- | --- |
+| Transparent utility surface, client sizing, native movement | Implemented | Implemented; desktop-pet preview |
+| Topmost | EWMH | KDE opt-in preview; unavailable on other compositors |
+| Passive display without activation | Implemented | Unavailable; deferred |
+| Global position and programmatic placement | Implemented | Unavailable; deferred |
+| Monitor work area and position recovery | Implemented | Unavailable; deferred |
+| Whole-window input passthrough | Requires X11 shape support | Unavailable; deferred |
+
+New advanced floating-window work targets X11/XWayland first.
+Native Wayland additions are deferred until a mature integration can be validated, with KDE as the first qualification target; unavailable operations retain explicit capability results.
+XWayland requests remain subject to compositor policy, and support does not imply qualification on every compositor or display configuration.
+
+### KDE Plasma Wayland window policy
+
+This optional floating-window preview is retained for experimentation alongside the primary X11/XWayland path.
+Set `HUXERUI_KWIN_WINDOW_POLICY=1` for an application to enable native Wayland stacking through KWin's scripting service:
+
+```sh
+HUXERUI_KWIN_WINDOW_POLICY=1 GDK_BACKEND=wayland ./example_desktop_pet
+```
+
+The integration reuses GIO/D-Bus and requires no Qt client dependency or persistent KWin installation.
+It reports `Capabilities().topmost` when the original KWin service is available, and submits creation-time `topmost` and `SetTopmost()` requests asynchronously through temporary scripts.
+Each request matches the application's PID and an exact, unique window title; SetTopmost rejects duplicate live GTK titles instead of changing an ambiguous window.
+Captions are encoded as data, and a request must be claimed by its original live window before KWin applies it.
+Retirement and hiding cancel pending requests; remapping reapplies the stored preference, and rapid changes coalesce to the latest request.
+Late load or run replies from canceled requests do not revoke the remapped window's capability or change its current preference.
+The adapter unloads its scripts and removes their temporary files without editing desktop configuration.
+A lost KWin service cancels pending requests and removes their temporary files immediately; denied scripting also removes the capability, and retained windows never reconnect to a replacement KWin service.
+Submitted retains its ordinary meaning: desktop rules or an unsuccessful asynchronous native match can prevent application.
+
+GTK retains its ordinary Wayland toplevel, native movement, and settings-window focus behavior.
+Passive display, global positioning, work-area queries, and whole-window input passthrough remain unavailable on this path.
+KWin 6.7.5 has passed isolated native Wayland tests for stacking, focus preservation, remapping, retirement, ambiguous titles, and quoted captions; the integration remains a preview.
+Other KWin versions are unverified previews; other Wayland compositors retain unavailable stacking until a separate integration is implemented and qualified.
+The flag does not change the existing X11/EWMH path.
 
 ## Android host focus
 

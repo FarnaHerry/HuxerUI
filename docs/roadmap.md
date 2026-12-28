@@ -16,6 +16,7 @@ Current behavior is documented in the user guides, while detailed constraints li
 
 ## Desktop windows
 
+- Prioritize X11/XWayland for advanced Linux floating-window features; keep native Wayland extensions explicitly preview or unavailable until mature solutions can be implemented and validated, starting with KDE.
 - Extend native transparency, utility presentation, activation, stacking, geometry, and work-area support to additional desktop backends through the existing window contract and explicit capability results.
 - Add display-change observation and qualify mixed-DPI placement recovery for floating UI.
 - Add arbitrary native pointer-input regions independently of visual alpha, preserving shared pointer cancellation and capture behavior when the input policy changes.

@@ -41,11 +41,15 @@ struct PetModel {
       try {
         pet = application.OpenWindow(options);
       } catch (const std::logic_error&) {
-        // Wayland rejects passive display and keep-above at creation; fall back to the base policy.
+        // KDE's optional window policy can provide keep-above without passive display.
         options.show_without_activation = false;
-        options.topmost = false;
-        pet = application.OpenWindow(options);
-        topmost = false;
+        try {
+          pet = application.OpenWindow(options);
+        } catch (const std::logic_error&) {
+          options.topmost = false;
+          pet = application.OpenWindow(options);
+          topmost = false;
+        }
       }
     }
     pet->Show();

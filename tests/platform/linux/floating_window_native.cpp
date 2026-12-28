@@ -1,6 +1,9 @@
 #include "linux_internal.h"
 
 #include <gtk/gtk.h>
+#include <gio/gio.h>
+#include <glib/gstdio.h>
+#include <unistd.h>
 #include <catch2/catch_amalgamated.hpp>
 #ifdef GDK_WINDOWING_X11
 #include <gdk/x11/gdkx.h>
@@ -19,6 +22,7 @@
 #include <exception>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -392,13 +396,14 @@ TEST_CASE("LinuxNativeFloatingWindowHonorsBackendCapabilitiesAndRequests", "[.][
         return false;
       }
       capabilities = self.primary->Capabilities();
-      // Wayland owns activation, stacking, and placement by protocol; both backends share the
-      // transparent utility surface, sizing, and interactive moves through GDK.
+      // GDK provides the portable utility core; opt-in KWin stacking is independent of X11 focus and geometry.
       self.Check(capabilities.transparent_surface, "transparent surfaces were unavailable");
       self.Check(capabilities.utility_presentation, "utility presentation was unavailable");
       self.Check(capabilities.native_move, "native moves were unavailable");
       self.Check(capabilities.passive_display == x11, "passive display capability mismatched the backend");
-      self.Check(capabilities.topmost == x11, "topmost capability mismatched the backend");
+      const bool kwin_opt_in = g_strcmp0(g_getenv("HUXERUI_KWIN_WINDOW_POLICY"), "1") == 0;
+      self.Check(capabilities.topmost == x11 || (!x11 && kwin_opt_in),
+                 "topmost capability mismatched the backend policy");
       self.Check(capabilities.geometry == x11, "geometry capability mismatched the backend");
       self.Check(!capabilities.input_passthrough || x11, "input passthrough was offered without X11");
       if (shape) {
@@ -428,9 +433,9 @@ TEST_CASE("LinuxNativeFloatingWindowHonorsBackendCapabilitiesAndRequests", "[.][
       }
       self.Check(invalid_argument_rejected, "transparent standard windows were accepted");
       if (!x11) {
-        // Wayland compositors own activation and stacking, so requesting them must fail creation
-        // instead of silently creating an ordinary window.
+        // Unsupported creation policies must fail even when a separate KWin policy provides stacking.
         for (int option = 0; option < 2; ++option) {
+          if (option == 1 && capabilities.topmost) continue;
           try {
             WindowOptions options{
                 .title = "HuxerUI floating unavailable",
@@ -447,7 +452,8 @@ TEST_CASE("LinuxNativeFloatingWindowHonorsBackendCapabilitiesAndRequests", "[.][
             ++logic_error_rejections;
           }
         }
-        self.Check(logic_error_rejections == 2, "unavailable Wayland policies were accepted");
+        self.Check(logic_error_rejections == (capabilities.topmost ? 1 : 2),
+                   "unavailable Wayland policies were accepted");
       }
       ++stage;
     } else if (stage == 2) {
@@ -531,7 +537,7 @@ TEST_CASE("LinuxNativeFloatingWindowHonorsBackendCapabilitiesAndRequests", "[.][
                    "passthrough was offered without the X11 shape extension");
       }
       self.Check(floating->SetTopmost(false) ==
-                     (x11 ? WindowRequestResult::Submitted : WindowRequestResult::Unavailable),
+                     (capabilities.topmost ? WindowRequestResult::Submitted : WindowRequestResult::Unavailable),
                  "topmost request mismatched the backend");
       press_baseline = self.presses;
       ++stage;
@@ -790,6 +796,451 @@ TEST_CASE("LinuxNativeFloatingGeometryUsesLogicalClientCoordinates", "[.][linux-
     scenario.Check(rejected, "unrepresentable native placement was not rejected");
 #endif
     return true;
+  };
+  RunFloatingScenario(scenario);
+}
+
+namespace {
+
+struct KWinObservedWindow {
+  std::string title;
+  bool topmost;
+  bool movable;
+  bool active;
+};
+
+// Observes compositor state independently of the adapter's request implementation.
+class KWinObserver {
+public:
+  KWinObserver() {
+    connection_ = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, nullptr);
+    REQUIRE(connection_ != nullptr);
+    gchar* id = g_uuid_string_random();
+    path_ = std::string("/org/huxerui/TestObserver/") + id;
+    plugin_prefix_ = std::string("huxerui-observer-") + id;
+    for (char& value : path_) if (value == '-') value = '_';
+    g_free(id);
+    static const GDBusInterfaceVTable table{
+        [](GDBusConnection*, const gchar*, const gchar*, const gchar*, const gchar* method, GVariant* parameters,
+            GDBusMethodInvocation* invocation, gpointer data) {
+          auto& self = *static_cast<KWinObserver*>(data);
+          if (g_str_equal(method, "Report")) {
+            const char* title = nullptr;
+            gboolean topmost = FALSE;
+            gboolean movable = FALSE;
+            gboolean active = FALSE;
+            g_variant_get(parameters, "(&sbbb)", &title, &topmost, &movable, &active);
+            self.windows.push_back({title, topmost != FALSE, movable != FALSE, active != FALSE});
+          } else {
+            self.complete_ = true;
+          }
+          g_dbus_method_invocation_return_value(invocation, nullptr);
+        }, nullptr, nullptr, {nullptr},
+    };
+    GDBusNodeInfo* info = g_dbus_node_info_new_for_xml(
+        "<node><interface name='org.huxerui.TestObserver1'>"
+        "<method name='Report'><arg type='s' direction='in'/><arg type='b' direction='in'/>"
+        "<arg type='b' direction='in'/><arg type='b' direction='in'/></method>"
+        "<method name='Done'/></interface></node>", nullptr);
+    registration_ = g_dbus_connection_register_object(connection_, path_.c_str(), info->interfaces[0], &table,
+        this, nullptr, nullptr);
+    g_dbus_node_info_unref(info);
+    REQUIRE(registration_ != 0);
+  }
+
+  ~KWinObserver() {
+    g_dbus_connection_unregister_object(connection_, registration_);
+    g_object_unref(connection_);
+  }
+
+  const KWinObservedWindow* Find(const std::string& title) const {
+    for (const auto& window : windows) if (window.title == title) return &window;
+    return nullptr;
+  }
+
+  bool Poll(bool activate_settings = false) {
+    if (pending_) {
+      if (!complete_) return false;
+      pending_ = false;
+      return true;
+    }
+    windows.clear();
+    complete_ = false;
+    gchar* filename = nullptr;
+    const int descriptor = g_file_open_tmp("huxerui-kwin-observer-XXXXXX", &filename, nullptr);
+    REQUIRE(descriptor >= 0);
+    close(descriptor);
+    const std::string plugin = plugin_prefix_ + "-" + std::to_string(++serial_);
+    std::string source = "const own = workspace.windowList().filter(function(w) { return !w.deleted && w.pid === " +
+        std::to_string(getpid()) + "; });\n";
+    if (activate_settings) {
+      source += "own.forEach(function(w) { if (w.caption === 'HuxerUI KWin settings') workspace.activeWindow = w; });\n";
+    }
+    const std::string endpoint = std::string("'") + g_dbus_connection_get_unique_name(connection_) + "','" + path_ +
+        "','org.huxerui.TestObserver1'";
+    source += "own.forEach(function(w) { callDBus(" + endpoint +
+        ",'Report',w.caption,w.keepAbove,w.moveable,w.active); });\ncallDBus(" + endpoint + ",'Done');\n";
+    REQUIRE(g_file_set_contents(filename, source.c_str(), static_cast<gssize>(source.size()), nullptr));
+    GVariant* loaded = Call("/Scripting", "org.kde.kwin.Scripting", "loadScript",
+        g_variant_new("(ss)", filename, plugin.c_str()), G_VARIANT_TYPE("(i)"));
+    REQUIRE(loaded != nullptr);
+    gint id = -1;
+    g_variant_get(loaded, "(i)", &id);
+    g_variant_unref(loaded);
+    REQUIRE(id >= 0);
+    const std::string object = "/Scripting/Script" + std::to_string(id);
+    GVariant* ran = Call(object.c_str(), "org.kde.kwin.Script", "run", nullptr, G_VARIANT_TYPE("()"));
+    g_remove(filename);
+    g_free(filename);
+    REQUIRE(ran != nullptr);
+    g_variant_unref(ran);
+    GVariant* unloaded = Call("/Scripting", "org.kde.kwin.Scripting", "unloadScript",
+        g_variant_new("(s)", plugin.c_str()), G_VARIANT_TYPE("(b)"));
+    REQUIRE(unloaded != nullptr);
+    g_variant_unref(unloaded);
+    pending_ = true;
+    return false;
+  }
+
+  std::vector<KWinObservedWindow> windows;
+
+private:
+  GVariant* Call(const char* path, const char* interface, const char* method, GVariant* parameters,
+      const GVariantType* reply_type) {
+    return g_dbus_connection_call_sync(connection_, "org.kde.KWin", path, interface, method, parameters, reply_type,
+        G_DBUS_CALL_FLAGS_NO_AUTO_START, 2000, nullptr, nullptr);
+  }
+
+  GDBusConnection* connection_ = nullptr;
+  guint registration_ = 0;
+  std::string path_;
+  std::string plugin_prefix_;
+  unsigned int serial_ = 0;
+  bool pending_ = false;
+  bool complete_ = false;
+};
+
+} // namespace
+
+TEST_CASE("LinuxNativeKWinTopmostKeepsWindowIdentityAndFocus", "[.][linux-native-kwin]") {
+  REQUIRE(g_strcmp0(g_getenv("HUXERUI_KWIN_WINDOW_POLICY"), "1") == 0);
+  KWinObserver observer;
+  FloatingScenario scenario;
+  std::optional<WindowHandle> pet;
+  std::optional<WindowHandle> settings;
+  std::optional<WindowHandle> retired;
+  std::optional<WindowHandle> duplicate;
+  std::optional<WindowHandle> quoted;
+  const std::string quoted_title = "HuxerUI KWin '\"\\ unicode \xF0\x9F\x90\xB1";
+  auto& stage = scenario.stage;
+  scenario.advance = [&]() {
+    if (!scenario.application || !scenario.primary) return false;
+    if (stage == 0) {
+      const auto capabilities = scenario.primary->Capabilities();
+      scenario.Check(capabilities.topmost && capabilities.native_move && !capabilities.passive_display,
+                     "KWin did not preserve its truthful per-operation capabilities");
+      pet = scenario.application->OpenWindow({
+          .title = "HuxerUI KWin pet", .initial_size = {160.0F, 160.0F},
+          .presentation = WindowPresentation::Utility, .transparent_surface = true, .topmost = true,
+      });
+      settings = scenario.application->OpenWindow({
+          .title = "HuxerUI KWin settings", .initial_size = {240.0F, 180.0F},
+      });
+      ++stage;
+      return false;
+    }
+    if (!observer.Poll(stage == 1)) return false;
+    const auto* observed_pet = observer.Find("HuxerUI KWin pet");
+    const auto* observed_settings = observer.Find("HuxerUI KWin settings");
+    if (stage == 1) {
+      if (!observed_pet || !observed_pet->topmost || !observed_settings || !observed_settings->active) return false;
+      scenario.Check(observed_pet->movable && !observed_settings->topmost,
+                     "KWin changed native dragging or another window's stacking");
+      scenario.Check(pet->SetTopmost(false) == WindowRequestResult::Submitted, "KWin refused disabling topmost");
+      ++stage;
+    } else if (stage == 2) {
+      if (!observed_pet || observed_pet->topmost) return false;
+      scenario.Check(observed_settings && observed_settings->active, "topmost cancellation stole settings focus");
+      scenario.Check(pet->SetTopmost(true) == WindowRequestResult::Submitted, "KWin refused enabling topmost");
+      ++stage;
+    } else if (stage == 3) {
+      if (!observed_pet || !observed_pet->topmost) return false;
+      scenario.Check(observed_settings && observed_settings->active, "topmost activation stole settings focus");
+      static_cast<void>(pet->SetTopmost(false));
+      static_cast<void>(pet->SetTopmost(true));
+      static_cast<void>(pet->SetTopmost(false));
+      ++stage;
+    } else if (stage == 4) {
+      if (!observed_pet || observed_pet->topmost) return false;
+      pet->Hide();
+      scenario.Check(pet->SetTopmost(true) == WindowRequestResult::Submitted, "hidden preference was refused");
+      ++stage;
+    } else if (stage == 5) {
+      if (observed_pet) return false;
+      pet->Show();
+      ++stage;
+    } else if (stage == 6) {
+      if (!observed_pet || !observed_pet->topmost) return false;
+      pet->Hide();
+      scenario.Check(pet->SetTopmost(false) == WindowRequestResult::Submitted,
+                     "hidden cancellation preference was refused");
+      ++stage;
+    } else if (stage == 7) {
+      if (observed_pet) return false;
+      pet->Show();
+      ++stage;
+    } else if (stage == 8) {
+      if (!observed_pet || observed_pet->topmost) return false;
+      retired = pet;
+      pet->Retire();
+      pet = scenario.application->OpenWindow({
+          .title = "HuxerUI KWin pet", .initial_size = {160.0F, 160.0F},
+          .presentation = WindowPresentation::Utility, .transparent_surface = true,
+      });
+      ++stage;
+    } else if (stage == 9) {
+      if (!observed_pet || observed_pet->topmost || retired->Capabilities().topmost) return false;
+      scenario.Check(retired->SetTopmost(true) == WindowRequestResult::Disconnected,
+                     "retired KWin handle targeted its replacement");
+      duplicate = scenario.application->OpenWindow({
+          .title = "HuxerUI KWin pet", .initial_size = {120.0F, 100.0F},
+      });
+      scenario.Check(pet->SetTopmost(true) == WindowRequestResult::Rejected,
+                     "ambiguous native titles did not reject the request");
+      duplicate->Retire();
+      quoted = scenario.application->OpenWindow({
+          .title = quoted_title, .initial_size = {120.0F, 100.0F}, .topmost = true,
+      });
+      ++stage;
+    } else if (stage == 10) {
+      const auto* observed_quoted = observer.Find(quoted_title);
+      if (!observed_quoted || !observed_quoted->topmost) return false;
+      scenario.Check(observed_pet && !observed_pet->topmost && observed_settings && !observed_settings->topmost,
+                     "quoted caption request affected another native window");
+      static_cast<void>(pet->SetTopmost(true));
+      pet->Retire();
+      quoted->Retire();
+      ++stage;
+    } else if (stage == 11) {
+      if (observed_pet || observer.Find(quoted_title)) return false;
+      scenario.Check(!pet->Capabilities().topmost, "retired KWin capability stayed live");
+      return true;
+    }
+    return false;
+  };
+  RunFloatingScenario(scenario);
+}
+
+TEST_CASE("LinuxNativeKWinPolicyIsUnavailableWithoutOptInOrService", "[.][linux-native-kwin-unavailable]") {
+  FloatingScenario scenario;
+  scenario.advance = [&]() {
+    if (!scenario.primary || !scenario.application) return false;
+    scenario.Check(!scenario.primary->Capabilities().topmost, "unavailable KWin policy advertised topmost");
+    scenario.Check(scenario.primary->SetTopmost(true) == WindowRequestResult::Unavailable,
+                   "unavailable KWin policy accepted a request");
+    bool rejected = false;
+    try {
+      static_cast<void>(scenario.application->OpenWindow({.title = "HuxerUI unavailable KWin", .topmost = true}));
+    } catch (const std::logic_error&) {
+      rejected = true;
+    }
+    scenario.Check(rejected, "unavailable KWin policy accepted creation-time topmost");
+    return true;
+  };
+  RunFloatingScenario(scenario);
+}
+
+TEST_CASE("LinuxNativeKWinPolicyDisconnectsOnScriptingFailure", "[.][linux-native-kwin-denied]") {
+  struct ScriptServer {
+    int loaded = 0;
+    int ran = 0;
+    bool silent = false;
+    bool delay_load = false;
+    bool delay_run = false;
+    GDBusMethodInvocation* delayed = nullptr;
+    std::vector<std::string> files;
+
+    ~ScriptServer() {
+      if (delayed != nullptr) {
+        g_dbus_method_invocation_return_dbus_error(delayed, "org.huxerui.TestError", "HuxerUI test ended");
+        g_object_unref(delayed);
+      }
+    }
+  };
+  const auto server = std::make_shared<ScriptServer>();
+  bool replace_service = false;
+  bool stale_failure = false;
+  SECTION("Denied script loading") {}
+  SECTION("A script never completes") { server->silent = true; }
+  SECTION("A canceled load returns an error after remapping") {
+    server->silent = true;
+    server->delay_load = true;
+    stale_failure = true;
+  }
+  SECTION("A canceled run returns an error after remapping") {
+    server->silent = true;
+    server->delay_run = true;
+    stale_failure = true;
+  }
+  SECTION("The original service disappears and returns") {
+    server->silent = true;
+    replace_service = true;
+  }
+  REQUIRE(g_strcmp0(g_getenv("HUXERUI_KWIN_WINDOW_POLICY"), "1") == 0);
+  GDBusConnection* connection = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, nullptr);
+  REQUIRE(connection != nullptr);
+  GVariant* name = g_dbus_connection_call_sync(connection, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+      "org.freedesktop.DBus", "RequestName", g_variant_new("(su)", "org.kde.KWin", 4U), G_VARIANT_TYPE("(u)"),
+      G_DBUS_CALL_FLAGS_NO_AUTO_START, 2000, nullptr, nullptr);
+  REQUIRE(name != nullptr);
+  guint result = 0;
+  g_variant_get(name, "(u)", &result);
+  g_variant_unref(name);
+  REQUIRE(result == 1);
+  static const GDBusInterfaceVTable table{
+      [](GDBusConnection*, const gchar*, const gchar*, const gchar*, const gchar* method, GVariant* parameters,
+          GDBusMethodInvocation* invocation, gpointer data) {
+        auto& server = **static_cast<std::shared_ptr<ScriptServer>*>(data);
+        if (g_str_equal(method, "loadScript")) {
+          ++server.loaded;
+          const char* filename = nullptr;
+          const char* plugin = nullptr;
+          g_variant_get(parameters, "(&s&s)", &filename, &plugin);
+          server.files.emplace_back(filename);
+          if (server.delay_load && server.loaded == 1) {
+            server.delayed = G_DBUS_METHOD_INVOCATION(g_object_ref(invocation));
+            return;
+          }
+          g_dbus_method_invocation_return_value(invocation, g_variant_new("(i)", server.silent ? 0 : -1));
+        } else if (g_str_equal(method, "run")) {
+          ++server.ran;
+          if (server.delay_run && server.ran == 1) {
+            server.delayed = G_DBUS_METHOD_INVOCATION(g_object_ref(invocation));
+            return;
+          }
+          g_dbus_method_invocation_return_value(invocation, nullptr);
+        } else {
+          g_dbus_method_invocation_return_value(invocation, g_variant_new("(b)", FALSE));
+        }
+      }, nullptr, nullptr, {nullptr},
+  };
+  GDBusNodeInfo* info = g_dbus_node_info_new_for_xml(
+      "<node><interface name='org.kde.kwin.Scripting'>"
+      "<method name='loadScript'><arg type='s' direction='in'/><arg type='s' direction='in'/>"
+      "<arg type='i' direction='out'/></method>"
+      "<method name='unloadScript'><arg type='s' direction='in'/><arg type='b' direction='out'/></method>"
+      "</interface><interface name='org.kde.kwin.Script'><method name='run'/></interface></node>", nullptr);
+  const guint registration = g_dbus_connection_register_object(connection, "/Scripting", info->interfaces[0],
+      &table, new std::shared_ptr<ScriptServer>(server),
+      [](gpointer data) { delete static_cast<std::shared_ptr<ScriptServer>*>(data); }, nullptr);
+  const guint run_registration = g_dbus_connection_register_object(connection, "/Scripting/Script0", info->interfaces[1],
+      &table, new std::shared_ptr<ScriptServer>(server),
+      [](gpointer data) { delete static_cast<std::shared_ptr<ScriptServer>*>(data); }, nullptr);
+  g_dbus_node_info_unref(info);
+  const auto release_connection = [registration, run_registration](GDBusConnection* connection) {
+    if (registration != 0) g_dbus_connection_unregister_object(connection, registration);
+    if (run_registration != 0) g_dbus_connection_unregister_object(connection, run_registration);
+    GVariant* released = g_dbus_connection_call_sync(connection, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+        "org.freedesktop.DBus", "ReleaseName", g_variant_new("(s)", "org.kde.KWin"), nullptr,
+        G_DBUS_CALL_FLAGS_NO_AUTO_START, 2000, nullptr, nullptr);
+    if (released != nullptr) g_variant_unref(released);
+    g_object_unref(connection);
+  };
+  const std::unique_ptr<GDBusConnection, decltype(release_connection)> cleanup(connection, release_connection);
+  REQUIRE(registration != 0);
+  REQUIRE(run_registration != 0);
+  FloatingScenario scenario;
+  scenario.advance = [&]() {
+    if (!scenario.primary) return false;
+    if (scenario.stage == 0) {
+      scenario.Check(scenario.primary->Capabilities().topmost, "KWin service was not detected");
+      scenario.Check(scenario.primary->SetTopmost(true) == WindowRequestResult::Submitted,
+                     "initial KWin request was not submitted");
+      ++scenario.stage;
+      return false;
+    }
+    if (stale_failure) {
+      if (scenario.stage == 1) {
+        if (server->delayed == nullptr) return false;
+        scenario.primary->Hide();
+        scenario.Check(!g_file_test(server->files.front().c_str(), G_FILE_TEST_EXISTS),
+                       "unmapping retained a canceled script file");
+        scenario.primary->Show();
+        ++scenario.stage;
+        return false;
+      }
+      if (scenario.stage == 2) {
+        if (server->loaded < 2 || server->ran < (server->delay_load ? 1 : 2)) return false;
+        g_dbus_method_invocation_return_dbus_error(server->delayed, "org.huxerui.TestError",
+                                                  "HuxerUI canceled script failed");
+        g_clear_object(&server->delayed);
+        ++scenario.stage;
+        return false;
+      }
+      if (++scenario.settle < 20) return false;
+      scenario.Check(scenario.primary->Capabilities().topmost, "a canceled script error revoked remapped capability");
+      scenario.Check(scenario.primary->SetTopmost(false) == WindowRequestResult::Submitted,
+                     "a canceled script error prevented a new request");
+      return true;
+    }
+    if (replace_service && scenario.stage == 1) {
+      if (server->ran == 0) return false;
+      GVariant* released = g_dbus_connection_call_sync(connection, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+          "org.freedesktop.DBus", "ReleaseName", g_variant_new("(s)", "org.kde.KWin"), nullptr,
+          G_DBUS_CALL_FLAGS_NO_AUTO_START, 2000, nullptr, nullptr);
+      REQUIRE(released != nullptr);
+      g_variant_unref(released);
+      GVariant* returned = g_dbus_connection_call_sync(connection, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+          "org.freedesktop.DBus", "RequestName", g_variant_new("(su)", "org.kde.KWin", 4U), nullptr,
+          G_DBUS_CALL_FLAGS_NO_AUTO_START, 2000, nullptr, nullptr);
+      REQUIRE(returned != nullptr);
+      g_variant_unref(returned);
+      ++scenario.stage;
+      return false;
+    }
+    if (scenario.primary->Capabilities().topmost) return false;
+    scenario.Check(scenario.primary->SetTopmost(false) == WindowRequestResult::Unavailable,
+                   "failed scripting retained its capability");
+    if (replace_service) {
+      scenario.Check(!g_file_test(server->files.front().c_str(), G_FILE_TEST_EXISTS),
+                     "service loss retained a pending script file");
+    }
+    return true;
+  };
+  RunFloatingScenario(scenario);
+  REQUIRE(server->loaded == (stale_failure ? 2 : 1));
+  for (const auto& filename : server->files) {
+    CHECK_FALSE(g_file_test(filename.c_str(), G_FILE_TEST_EXISTS));
+  }
+}
+
+TEST_CASE("LinuxNativeX11TopmostIsUnchangedByKWinOptIn", "[.][linux-native-x11-topmost]") {
+  X11Probe probe;
+  REQUIRE(probe.OnX11());
+  KWinObserver observer;
+  FloatingScenario scenario;
+  std::optional<WindowHandle> pet;
+  scenario.advance = [&]() {
+    if (!scenario.application || !scenario.primary) return false;
+    if (scenario.stage == 0) {
+      scenario.Check(scenario.primary->Capabilities().passive_display, "X11 lost its passive display capability");
+      pet = scenario.application->OpenWindow({
+          .title = "HuxerUI X11 pet", .initial_size = {160.0F, 160.0F},
+          .presentation = WindowPresentation::Utility, .topmost = true,
+      });
+      ++scenario.stage;
+      return false;
+    }
+    if (!observer.Poll()) return false;
+    const auto* observed = observer.Find("HuxerUI X11 pet");
+    if (!observed) return false;
+    if (scenario.stage == 1) {
+      if (!observed->topmost) return false;
+      scenario.Check(pet->SetTopmost(false) == WindowRequestResult::Submitted, "X11 refused clearing topmost");
+      ++scenario.stage;
+      return false;
+    }
+    return !observed->topmost;
   };
   RunFloatingScenario(scenario);
 }
