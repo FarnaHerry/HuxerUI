@@ -3,9 +3,11 @@
 #include <functional>
 #include <memory>
 
-#include <huxerui/file_drop.h>
+#include <huxerui/external_drop.h>
 
 #ifdef __OBJC__
+#import <Foundation/Foundation.h>
+@class NSDraggingItem;
 @class NSWindow;
 @class NSURL;
 @class NSPasteboard;
@@ -27,6 +29,10 @@ std::shared_ptr<FileAccessStore> CreateMacFileAccessStore(const AppDirectories& 
 #ifdef __OBJC__
 std::shared_ptr<FilePickerTransport>
 CreateMacFilePickerTransport(std::function<NSWindow*()> window_provider);
+
+struct DragOffer;
+
+NSArray<NSDraggingItem*>* MacDragItems(const DragOffer* offer, NSPoint point);
 
 FileDropPreparation CaptureMacFileDrop(NSPasteboard* pasteboard);
 

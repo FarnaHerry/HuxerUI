@@ -45,7 +45,7 @@ For Web ([web/navigation.h](../../include/huxerui/web/navigation.h)), `web::Brow
 
 ## Page transition customization
 
-Page motion uses `TransitionSpec` from [Animation](animation.md#extensible-transitions). `NavigationStyle::motion` supplies defaults (Huxer Design: full-width slide; Material: parallax slide; both with reversed `Pop`). Attaching `PageTransition` to the page root (lookup crosses transparent `Scope` and `Environment` boundaries and rejects arbitrary descendants) replaces the themed policy; `PageTransition{}` or an absent theme policy selects immediate switches.
+Page motion uses `Transition` from [Animation](animation.md#extensible-transitions). `NavigationStyle::motion` supplies defaults (Huxer Design: full-width slide; Material: parallax slide; both with reversed `Pop`). Attaching `PageTransition` to the page root (lookup crosses transparent `Scope` and `Environment` boundaries and rejects arbitrary descendants) replaces the themed policy; `PageTransition{}` or an absent theme policy selects immediate switches.
 
 | Operation | Selected effect |
 | --- | --- |
@@ -57,7 +57,7 @@ One retained controller drives both pages and shared elements. Predictive Back s
 
 ## Shared-element transitions
 
-`SharedElement` and `SharedBounds` follow the matcher, retention, and fallback rules in [Shared transitions](animation.md#shared-transitions). Navigation scopes matching strictly to its outgoing and incoming pages (excluding nested `NavigationStack`s) and skips capture on immediate, initial, and reduced-motion transitions. `Push` and `Replace` prefer destination configuration; `Pop` prefers departing configuration and samples in reverse. Matched pairs suppress real source/destination painting before page-fragment capture and render above pages and below `TransitionSpec::Paint` decoration and window layers inside the stack clip. Later invalidation ends only the affected pair while page motion continues.
+`SharedElement` and `SharedBounds` follow the matcher, retention, and fallback rules in [Shared transitions](animation.md#shared-transitions). Navigation scopes matching strictly to its outgoing and incoming pages (excluding nested `NavigationStack`s) and skips capture on immediate, initial, and reduced-motion transitions. `Push` and `Replace` prefer destination configuration; `Pop` prefers departing configuration and samples in reverse. Matched pairs suppress real source/destination painting before page-fragment capture and render above pages and below `Transition::Paint` decoration and window layers inside the stack clip. Later invalidation ends only the affected pair while page motion continues.
 
 ## Back event model
 
@@ -99,7 +99,7 @@ Desktop and Web hosts dispatch `Escape` as Commit-only Back (Web never drives br
 
 `Pager` mounts as a `ScrollView`-kind node with a private layout and retained paging extension storing displayed index, drag/release phase, retained transition peer, settle progress, and local transition slots. At rest it measures and places only the selected page (publishing private content extent for scroll recognition); drags and programmatic jumps measure and place only source and target peers (non-adjacent jumps skip intermediate pages; unplaced pages follow layout participation and defer pending virtual measurement). Local slot coordinates remap displacement across accepted/rejected drags, retargeting, reversal, and viewport resizes without discontinuities.
 
-`Pager` configures `ScrollView`'s allowed-source policy to accept direct drag only (ignoring wheel, trackpad, scrollbar, controller, focus reveal, drag-drop auto-scroll, generic momentum, and overscroll) while letting orthogonal movement reach ancestor scrollables. On direct release, the extension consumes release velocity and emits at most one adjacent `PagerEvents::Changed`; committing settles to the new page and rejecting rebounds to the committed page using Theme motion (immediate under reduced motion). Programmatic index updates animate without emitting `Changed`. Changing axis, direction, or page count cancels incompatible transient geometry; disabling drag mid-gesture settles back to the committed page without cancelling programmatic animations.
+`Pager` accepts `ScrollSource::Drag` and `ScrollSource::Gesture` on its paging axis while letting orthogonal movement reach ancestor scrollables. Standalone wheel updates and subsequent momentum cannot turn another page. On direct release, the extension consumes release velocity and emits at most one adjacent `PagerEvents::Changed`; committing settles to the new page and rejecting rebounds to the committed page using Theme motion (immediate under reduced motion). Programmatic index updates animate without emitting `Changed`. Changing axis, direction, or page count cancels incompatible transient geometry; disabling drag mid-gesture settles back to the committed page without cancelling programmatic animations.
 
 `Pager` publishes `ScrollView` semantics with page count and attaches collection-item metadata and selected state to pages (author semantics take precedence). Only the committed page is interactive and semantically active during tentative drags or transitions; the inactive peer uses local interaction disablement. The extension maps semantic `Scroll` actions to adjacent `Changed` proposals.
 

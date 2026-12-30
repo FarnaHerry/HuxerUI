@@ -1,12 +1,17 @@
 #include <catch2/catch_amalgamated.hpp>
 
+#include <windows.h>
+#include <shlobj.h>
+
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -49,6 +54,37 @@ private:
 
 } // namespace
 
+TEST_CASE("Windows content offers encode one selection without publishing file paths") {
+  detail::Win32TransferFormats formats;
+  REQUIRE(detail::EncodeWin32Transfer(
+      {.text = "title", .html = "<b>title</b>", .uri = Uri("https://example.org/link")}, formats));
+  REQUIRE(formats.size() == 3);
+  const auto url = RegisterClipboardFormatW(L"UniformResourceLocatorW");
+  const auto html = RegisterClipboardFormatW(L"HTML Format");
+  for (const auto& [type, block] : formats) {
+    REQUIRE(type != CF_HDROP);
+    REQUIRE(block);
+    if (type == html) continue;
+    REQUIRE((type == CF_UNICODETEXT || type == url));
+    const auto* text = static_cast<const wchar_t*>(GlobalLock(block.get()));
+    REQUIRE(text);
+    const std::wstring value(text);
+    GlobalUnlock(block.get());
+    CHECK(value == (type == url ? L"https://example.org/link" : L"title"));
+  }
+}
+
+TEST_CASE("Win32 file offers encode ordered paths in a double-terminated Unicode drop list") {
+  const auto bytes = detail::Win32FileList({File("C:/folder"), File("C:/folder/文档.txt")});
+  constexpr wchar_t paths[] = L"C:\\folder\0C:\\folder\\文档.txt\0";
+  REQUIRE(bytes.size() == sizeof(DROPFILES) + sizeof(paths));
+  DROPFILES header{};
+  std::memcpy(&header, bytes.data(), sizeof(header));
+  REQUIRE(header.fWide);
+  REQUIRE(header.pFiles == sizeof(DROPFILES));
+  REQUIRE(std::memcmp(bytes.data() + header.pFiles, paths, sizeof(paths)) == 0);
+}
+
 TEST_CASE("Win32AppDirectoriesResolveFromTheExecutableIdentity") {
   const fs::path executable = LR"(C:\Program Files\示例\sample.exe)";
   const fs::path local_app_data = LR"(C:\Users\测试\AppData\Local)";
@@ -85,6 +121,23 @@ TEST_CASE("Win32AppDirectoriesAreCreatedAndProtected") {
   REQUIRE_FALSE(directories.temporary_directory.DeleteRecursively());
   REQUIRE_FALSE(File(Utf8Path(local_app_data / L"sample")).DeleteRecursively());
   REQUIRE_FALSE(File(Utf8Path(local_app_data / L"SAMPLE")).DeleteRecursively());
+}
+
+TEST_CASE("Win32DropRetainsReadOnlyDirectoriesWithoutRelaxingFileSelection") {
+  TemporaryDirectory temporary;
+  const auto& folder = temporary.Path();
+  REQUIRE(File(Utf8Path(folder / L"note.txt")).WriteString("note"));
+  REQUIRE_FALSE(detail::MakeWin32FileReference(folder.native()));
+  auto dropped = detail::MakeWin32FileReference(folder.native(), std::nullopt, false);
+  REQUIRE(dropped);
+  REQUIRE(dropped->Type() == FileType::Directory);
+  REQUIRE_FALSE(dropped->CanWrite());
+  auto children = dropped->ListChildren();
+  dropped.reset();
+  REQUIRE(children.Succeeded());
+  REQUIRE(children->size() == 1);
+  REQUIRE_FALSE(children->front().CanWrite());
+  REQUIRE(children->front().ReadString().Value() == "note");
 }
 
 TEST_CASE("Win32FilePickerTransportPublishesPlatformCapabilities") {

@@ -2,18 +2,22 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <vector>
 
 #include <huxerui/huxerui.h>
 
 #include "win32_application_runner.h"
+#include "win32_internal.h"
 #include "win32_vsync_pacer.h"
 
 namespace huxerui::test {
@@ -24,6 +28,20 @@ using SteadyClock = std::chrono::steady_clock;
 
 double SteadyNowSeconds() noexcept {
   return std::chrono::duration<double>(SteadyClock::now().time_since_epoch()).count();
+}
+
+// Observe at least minimum_window to catch unpaced PostMessage spins, while tolerating transient headless DwmFlush
+// stalls on CI VMs before stopping the message loop.
+template <typename Predicate>
+double WaitForContinuousPacingSample(std::chrono::milliseconds minimum_window, Predicate&& minimums_satisfied) {
+  const SteadyClock::time_point start = SteadyClock::now();
+  std::this_thread::sleep_for(minimum_window);
+  constexpr auto maximum_window = std::chrono::milliseconds(2500);
+  constexpr auto poll_step = std::chrono::milliseconds(25);
+  while (!minimums_satisfied() && (SteadyClock::now() - start) < maximum_window) {
+    std::this_thread::sleep_for(poll_step);
+  }
+  return std::chrono::duration<double>(SteadyClock::now() - start).count();
 }
 
 std::atomic<int>* g_canary_timer_hits = nullptr;
@@ -125,6 +143,27 @@ std::atomic<int>* g_one_shot_frame_count = nullptr;
 double g_one_shot_delay_seconds = 0.05;
 
 } // namespace
+
+#if !defined(HUXERUI_WINDOWS_7_COMPAT)
+TEST_CASE("Direct Manipulation only suppresses duplicate touchpad wheels during an active gesture", "[scroll-input]") {
+  detail::Win32ManipulationFrames frames;
+  REQUIRE_FALSE(frames.NeedsFrame(1.0));
+  frames.Contact(1.0);
+  REQUIRE(frames.NeedsFrame(1.01));
+  REQUIRE_FALSE(frames.SuppressWheel(IMDT_TOUCHPAD, false));
+  REQUIRE_FALSE(frames.NeedsFrame(1.3));
+
+  frames.Activate();
+  REQUIRE(frames.NeedsFrame(3.0));
+  REQUIRE(frames.SuppressWheel(IMDT_TOUCHPAD, false));
+  REQUIRE_FALSE(frames.SuppressWheel(IMDT_TOUCHPAD, true));
+  REQUIRE_FALSE(frames.SuppressWheel(IMDT_MOUSE, false));
+  REQUIRE_FALSE(frames.SuppressWheel(IMDT_UNAVAILABLE, false));
+  frames.Stop();
+  REQUIRE_FALSE(frames.NeedsFrame(3.0));
+  REQUIRE_FALSE(frames.SuppressWheel(IMDT_TOUCHPAD, false));
+}
+#endif
 
 TEST_CASE("Win32VsyncPacerClampsRefreshIntervalsSafely") {
   using detail::Win32VsyncPacer;
@@ -235,6 +274,121 @@ TEST_CASE("Win32VsyncPacerAvoidsFalseFallbackAfterLongFrameAndRespectsCancel") {
   pacer.Shutdown();
 }
 
+TEST_CASE("Win32VsyncPacerRetriesOnlyFailedDeliveriesAndRespectsCancellation") {
+  const HWND first = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(1));
+  const HWND second = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(2));
+  std::mutex mutex;
+  std::condition_variable cv;
+  std::vector<WPARAM> attempts;
+  detail::Win32VsyncPacer pacer(WM_APP + 42, {
+      .flush_vsync = [] { return E_FAIL; },
+      .query_refresh_interval_seconds = [] { return 1.0 / 60.0; },
+      .post_vsync_message = [&](HWND, UINT, WPARAM token) {
+        std::lock_guard lock(mutex);
+        attempts.push_back(token);
+        cv.notify_one();
+        if (token == 1) return std::ranges::count(attempts, token) > 1;
+        return token != 3;
+      },
+  });
+  const auto wait_for = [&](WPARAM token, int count) {
+    std::unique_lock lock(mutex);
+    return cv.wait_for(lock, std::chrono::seconds(2), [&] { return std::ranges::count(attempts, token) >= count; });
+  };
+
+  pacer.Request(first, 1);
+  pacer.Request(second, 2);
+  REQUIRE(wait_for(1, 2));
+  REQUIRE(wait_for(2, 1));
+  pacer.Request(first, 3);
+  REQUIRE(wait_for(3, 1));
+  pacer.Cancel(first);
+  {
+    std::lock_guard lock(mutex);
+    CHECK(std::ranges::count(attempts, 1) == 2);
+    CHECK(std::ranges::count(attempts, 2) == 1);
+    attempts.clear();
+  }
+  pacer.Request(second, 4);
+  REQUIRE(wait_for(4, 1));
+  pacer.Shutdown();
+  CHECK(attempts == std::vector<WPARAM>{4});
+}
+
+TEST_CASE("Win32WindowResumesPendingFramesAfterDisplayAndVisibilityChanges") {
+  static std::optional<WindowHandle> handle;
+  ContinuousFrameModifier::Counters counters;
+  g_continuous_counters = &counters;
+  const Application application(
+      +[]() -> View {
+        handle = UseWindow();
+        return Spacer().With(
+            Frame{.width = 120.0F, .height = 80.0F},
+            ContinuousFrameModifier{.counters = g_continuous_counters, .invalidate_paint = true}
+        );
+      },
+      AppOptions{.window = {.title = "Win32 Frame Recovery", .initial_size = {180.0F, 120.0F}},
+                 .show_debug_overlay = false});
+
+  const int exit_code = detail::RunWin32PlatformApplication(application, [&](UiThreadDispatcher post, HWND window) {
+    post([&, window] {
+      const auto next_tick = [window] {
+        constexpr UINT vsync_message = WM_APP + 6;
+        const auto deadline = SteadyClock::now() + std::chrono::seconds(2);
+        MSG message{};
+        while (SteadyClock::now() < deadline) {
+          if (!PeekMessageW(&message, window, 0, 0, PM_REMOVE)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            continue;
+          }
+          if (message.message == vsync_message) return message;
+          DispatchMessageW(&message);
+        }
+        return MSG{};
+      };
+
+      // Hold one real VSync message across the display change, then deliver it late.
+      const MSG tick = next_tick();
+      CHECK(tick.hwnd == window);
+      CHECK(handle.has_value());
+      if (tick.hwnd && handle) {
+        const int before = counters.on_frame.load();
+        const LPARAM size = MAKELPARAM(GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+        SendMessageW(window, WM_DISPLAYCHANGE, 32, size);
+        CHECK(GetUpdateRect(window, nullptr, FALSE));
+        DispatchMessageW(&tick);
+        CHECK(counters.on_frame.load() == before);
+        UpdateWindow(window);
+        CHECK(counters.on_frame.load() > before);
+
+        ShowWindow(window, SW_HIDE);
+        CHECK(handle->LifecycleState() == WindowLifecycleState::Background);
+        ShowWindow(window, SW_SHOWNA);
+        CHECK(handle->LifecycleState() != WindowLifecycleState::Background);
+        ShowWindow(window, SW_MINIMIZE);
+        CHECK(handle->LifecycleState() == WindowLifecycleState::Background);
+        ShowWindow(window, SW_RESTORE);
+        CHECK(handle->LifecycleState() != WindowLifecycleState::Background);
+        const int restored = counters.on_frame.load();
+        const MSG resumed = next_tick();
+        CHECK(resumed.hwnd == window);
+        DispatchMessageW(&resumed);
+        CHECK(counters.on_frame.load() > restored);
+
+        // Simulate a pending paint whose update region disappeared while the window was inactive.
+        ValidateRect(window, nullptr);
+        SendMessageW(window, WM_ACTIVATE, WA_ACTIVE, 0);
+        CHECK(GetUpdateRect(window, nullptr, FALSE));
+        CHECK(next_tick().hwnd == window);
+      }
+      UseApplication().Quit();
+    });
+  });
+  handle.reset();
+  g_continuous_counters = nullptr;
+  REQUIRE(exit_code == 0);
+}
+
 TEST_CASE("Win32ContinuousEmptyNeedsFramePacesToDisplayAndPreservesWmTimer") {
   ContinuousFrameModifier::Counters counters{};
   std::atomic<int> canary_hits{0};
@@ -257,12 +411,18 @@ TEST_CASE("Win32ContinuousEmptyNeedsFramePacesToDisplayAndPreservesWmTimer") {
           .show_debug_overlay = false,
       });
 
+  std::atomic<double> elapsed_seconds{0.35};
+
   const int exit_code = detail::RunWin32PlatformApplication(
       application, [&](UiThreadDispatcher dispatcher, HWND) {
         canary_timer = SetTimer(nullptr, 0, 16, CanaryTimerProc);
         REQUIRE(canary_timer != 0);
         stopper = std::thread([&, dispatcher = std::move(dispatcher)] {
-          std::this_thread::sleep_for(std::chrono::milliseconds(350));
+          const double elapsed = WaitForContinuousPacingSample(std::chrono::milliseconds(350), [&] {
+            return counters.on_frame.load(std::memory_order_relaxed) >= 5 &&
+                   canary_hits.load(std::memory_order_relaxed) >= 5;
+          });
+          elapsed_seconds.store(elapsed, std::memory_order_relaxed);
           dispatcher([&] {
             if (canary_timer != 0) {
               KillTimer(nullptr, canary_timer);
@@ -282,9 +442,10 @@ TEST_CASE("Win32ContinuousEmptyNeedsFramePacesToDisplayAndPreservesWmTimer") {
   g_canary_timer_hits = nullptr;
   g_continuous_counters = nullptr;
 
+  const int max_expected_frames = std::max(200, static_cast<int>(std::ceil(elapsed_seconds.load() * 570.0)));
   REQUIRE(exit_code == 0);
   REQUIRE(counters.on_frame.load() >= 5);
-  REQUIRE(counters.on_frame.load() <= 200);
+  REQUIRE(counters.on_frame.load() <= max_expected_frames);
   REQUIRE(canary_hits.load() >= 5);
 }
 
@@ -296,6 +457,7 @@ TEST_CASE("Win32ContinuousPaintedAnimationPreservesWmTimer") {
   g_continuous_invalidate_paint = true;
   UINT_PTR canary_timer = 0;
   std::thread stopper;
+  std::atomic<double> elapsed_seconds{0.35};
 
   const Application application(
       +[]() -> View {
@@ -315,7 +477,12 @@ TEST_CASE("Win32ContinuousPaintedAnimationPreservesWmTimer") {
         canary_timer = SetTimer(nullptr, 0, 16, CanaryTimerProc);
         REQUIRE(canary_timer != 0);
         stopper = std::thread([&, dispatcher = std::move(dispatcher)] {
-          std::this_thread::sleep_for(std::chrono::milliseconds(350));
+          const double elapsed = WaitForContinuousPacingSample(std::chrono::milliseconds(350), [&] {
+            return counters.on_frame.load(std::memory_order_relaxed) >= 5 &&
+                   counters.paint.load(std::memory_order_relaxed) >= 3 &&
+                   canary_hits.load(std::memory_order_relaxed) >= 5;
+          });
+          elapsed_seconds.store(elapsed, std::memory_order_relaxed);
           dispatcher([&] {
             if (canary_timer != 0) {
               KillTimer(nullptr, canary_timer);
@@ -335,9 +502,10 @@ TEST_CASE("Win32ContinuousPaintedAnimationPreservesWmTimer") {
   g_canary_timer_hits = nullptr;
   g_continuous_counters = nullptr;
 
+  const int max_expected_frames = std::max(200, static_cast<int>(std::ceil(elapsed_seconds.load() * 570.0)));
   REQUIRE(exit_code == 0);
   REQUIRE(counters.on_frame.load() >= 5);
-  REQUIRE(counters.on_frame.load() <= 200);
+  REQUIRE(counters.on_frame.load() <= max_expected_frames);
   REQUIRE(counters.paint.load() >= 3);
   REQUIRE(canary_hits.load() >= 5);
 }
@@ -350,6 +518,7 @@ TEST_CASE("Win32MinimizedContinuousNeedsFrameDoesNotSpin") {
   g_continuous_invalidate_paint = true;
   UINT_PTR canary_timer = 0;
   std::thread stopper;
+  std::atomic<double> elapsed_seconds{0.30};
 
   const Application application(
       +[]() -> View {
@@ -370,7 +539,11 @@ TEST_CASE("Win32MinimizedContinuousNeedsFrameDoesNotSpin") {
         canary_timer = SetTimer(nullptr, 0, 16, CanaryTimerProc);
         REQUIRE(canary_timer != 0);
         stopper = std::thread([&, dispatcher = std::move(dispatcher)] {
-          std::this_thread::sleep_for(std::chrono::milliseconds(300));
+          const double elapsed = WaitForContinuousPacingSample(std::chrono::milliseconds(300), [&] {
+            return counters.on_frame.load(std::memory_order_relaxed) >= 3 &&
+                   canary_hits.load(std::memory_order_relaxed) >= 4;
+          });
+          elapsed_seconds.store(elapsed, std::memory_order_relaxed);
           dispatcher([&] {
             if (canary_timer != 0) {
               KillTimer(nullptr, canary_timer);
@@ -390,9 +563,10 @@ TEST_CASE("Win32MinimizedContinuousNeedsFrameDoesNotSpin") {
   g_canary_timer_hits = nullptr;
   g_continuous_counters = nullptr;
 
+  const int max_expected_frames = std::max(180, static_cast<int>(std::ceil(elapsed_seconds.load() * 600.0)));
   REQUIRE(exit_code == 0);
   REQUIRE(counters.on_frame.load() >= 3);
-  REQUIRE(counters.on_frame.load() <= 180);
+  REQUIRE(counters.on_frame.load() <= max_expected_frames);
   REQUIRE(canary_hits.load() >= 4);
 }
 

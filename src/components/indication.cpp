@@ -188,6 +188,16 @@ const IndicationLayer* ActiveIndicationLayer(const Indication& indication, const
   return LayerFor(indication, ActiveIndicationState(indication, state));
 }
 
+Rect SelectionIndicatorBounds(Rect bounds, const MotionController& position, const AnimationSpec& motion) {
+  if (std::holds_alternative<SpringSpec>(motion)) {
+    // Trail the leading edge by a short time, bounded for jumps across many items.
+    const float distance = std::min(std::abs(position.Velocity()) * 0.018F, bounds.width * 0.24F);
+    if (position.Velocity() > 0.0F) bounds.x -= distance;
+    bounds.width += distance;
+  }
+  return bounds;
+}
+
 void IndicationController::Update(Indication spec) {
   spec_ = std::move(spec);
   if (IsEmpty(spec_)) {
@@ -382,7 +392,12 @@ InterpolateBorder(const std::optional<Border>& from, const std::optional<Border>
   }
   return Border{
       detail::InterpolateColor(start.color, end.color, progress),
-      start.width + (end.width - start.width) * progress,
+      EdgeInsets{
+          start.widths.top + (end.widths.top - start.widths.top) * progress,
+          start.widths.right + (end.widths.right - start.widths.right) * progress,
+          start.widths.bottom + (end.widths.bottom - start.widths.bottom) * progress,
+          start.widths.left + (end.widths.left - start.widths.left) * progress,
+      },
   };
 }
 

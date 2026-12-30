@@ -2,15 +2,16 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <locale>
+#include <sstream>
+#include <string>
 #include <string_view>
 
 #include <huxerui/text.h>
 
-namespace huxerui::detail {
+#include "text/text_internal.h"
 
-inline bool IsWebHardLineBreak(std::string_view text) noexcept {
-  return text == "\n" || text == "\r" || text == "\r\n";
-}
+namespace huxerui::detail {
 
 inline bool DecodeWebCodePoint(std::string_view text, std::size_t& index, std::uint32_t& result) noexcept {
   if (index >= text.size()) {
@@ -61,6 +62,19 @@ inline bool DecodeWebCodePoint(std::string_view text, std::size_t& index, std::u
   return true;
 }
 
+// A cluster is one hard break when it is exactly one mandatory break; the scalar fallback can split a CRLF pair.
+inline bool IsWebHardLineBreak(std::string_view text) noexcept {
+  std::size_t index = 0;
+  std::uint32_t value = 0;
+  if (!DecodeWebCodePoint(text, index, value) || !IsMandatoryLineBreak(value)) {
+    return false;
+  }
+  if (value == '\r' && index < text.size() && text[index] == '\n') {
+    ++index;
+  }
+  return index == text.size();
+}
+
 inline bool IsWebTextNeutral(std::uint32_t value) noexcept {
   return value <= 0x20 || (value >= '0' && value <= '9') || (value >= 0x21 && value <= 0x40) ||
          (value >= 0x5B && value <= 0x60) || (value >= 0x7B && value <= 0xA0) || (value >= 0x300 && value <= 0x36F) ||
@@ -92,6 +106,56 @@ inline TextDirection ResolveWebTextDirection(std::string_view text, TextDirectio
     return IsWebTextRightToLeft(value) ? TextDirection::RightToLeft : TextDirection::LeftToRight;
   }
   return TextDirection::LeftToRight;
+}
+
+inline constexpr std::string_view web_system_font_family = "system-ui, sans-serif";
+// Explicit Apple, Windows, and Linux monospace families precede generic `monospace` because Chromium and Firefox
+// ignore `ui-monospace` and bind `monospace` to CJK serif faces such as NSimSun on Chinese Windows.
+inline constexpr std::string_view web_monospace_font_family =
+    "ui-monospace, \"SFMono-Regular\", Menlo, \"Cascadia Mono\", Consolas, \"Liberation Mono\", monospace";
+
+inline void AppendQuotedWebFontFamily(std::string& output, std::string_view family) {
+  output.reserve(output.size() + family.size() + 2);
+  output.push_back('"');
+  for (const char value : family) {
+    if (value == '"' || value == '\\') {
+      output.push_back('\\');
+    }
+    output.push_back(value);
+  }
+  output.push_back('"');
+}
+
+inline std::string FormatWebCssFont(const Font& font, std::string_view custom_family = {}) {
+  std::ostringstream result;
+  result.imbue(std::locale::classic());
+  if (!custom_family.empty()) {
+    // Each alias already selects one face; neutral CSS descriptors avoid synthetic weight or slant.
+    std::string quoted;
+    AppendQuotedWebFontFamily(quoted, custom_family);
+    result << "normal 400 " << font.Size() << "px " << quoted;
+    return result.str();
+  }
+
+  std::string family;
+  switch (font.FamilyKind()) {
+  case FontFamilyKind::Custom:
+  case FontFamilyKind::System:
+    family = web_system_font_family;
+    break;
+  case FontFamilyKind::Monospace:
+    family = web_monospace_font_family;
+    break;
+  case FontFamilyKind::Named:
+    AppendQuotedWebFontFamily(family, font.FamilyName());
+    break;
+  }
+
+  if (font.Slant() == FontSlant::Italic) {
+    result << "italic ";
+  }
+  result << static_cast<unsigned int>(font.Weight()) << ' ' << font.Size() << "px " << family;
+  return result.str();
 }
 
 } // namespace huxerui::detail

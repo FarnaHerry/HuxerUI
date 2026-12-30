@@ -14,6 +14,7 @@
 #include <emscripten.h>
 #include <emscripten/val.h>
 
+#include "application/application_internal.h"
 #include "io/file_internal.h"
 #include "io/stream_internal.h"
 #include "web_file_internal.h"
@@ -230,6 +231,19 @@ EM_JS(void, StartWebReferenceOperation,
     if (operation.canceled) { fail(3); }
     if (request.kind === "rememberAccess" || request.kind === "restoreAccess" || request.kind === "forgetAccess") {
       return await fileAccess();
+    }
+    if (request.kind === "drop") {
+      const entries = await source;
+      if (!entries.length) { fail(6); }
+      return Promise.all(entries.map(async (entry) => {
+        if (entry.status === "rejected") { throw entry.reason; }
+        const item = entry.value;
+        if (item instanceof File) { return helper.describe(null, item, false); }
+        if (item && item.kind === "file") { return helper.describe(null, await item.getFile(), false); }
+        if (!item || item.kind !== "directory" || typeof item.values !== "function") { fail(6); }
+        if (item.queryPermission && await item.queryPermission({mode: "read"}) !== "granted") { fail(1); }
+        return helper.describe(item, null, false);
+      }));
     }
     if (request.kind === "read") {
       if (source.handle && source.handle.kind !== "file") { fail(5); }
@@ -538,28 +552,15 @@ EM_JS(void, CancelWebPickerOperation, (emscripten::EM_VAL operation_handle), {
 
 EM_JS(emscripten::EM_VAL, CaptureWebDroppedFiles, (emscripten::EM_VAL transfer_handle), {
   const transfer = Emval.toValue(transfer_handle);
-  const files = [];
-  try {
-    const items = Array.from(transfer.items || []).filter((item) => item.kind === "file");
-    if (!items.length) {
-      return Emval.toHandle({files, error: true});
-    }
-    for (const item of items) {
-      // A browser File alone cannot distinguish an unsupported directory-shaped drop from an ordinary file.
-      const entry = typeof item.webkitGetAsEntry === "function" ? item.webkitGetAsEntry() : null;
-      if (!entry || !entry.isFile) {
-        return Emval.toHandle({files: [], error: true});
-      }
-      const file = item.getAsFile();
-      if (!(file instanceof File)) {
-        return Emval.toHandle({files: [], error: true});
-      }
-      files.push(file);
-    }
-    return Emval.toHandle({files, error: false});
-  } catch (_) {
-    return Emval.toHandle({files: [], error: true});
-  }
+  const items = Array.from(transfer.items || []).filter((item) => item.kind === "file");
+  // Request every handle while the drop event can still read the data store. A target may
+  // disappear before preparation starts, so observe rejections even for abandoned captures.
+  return Emval.toHandle(Promise.allSettled(items.map(async (item) => {
+    const entry = typeof item.webkitGetAsEntry === "function" ? item.webkitGetAsEntry() : null;
+    if (entry && entry.isFile) { return item.getAsFile(); }
+    // A File snapshot alone cannot distinguish a directory from an empty ordinary file.
+    return typeof item.getAsFileSystemHandle === "function" ? item.getAsFileSystemHandle() : null;
+  })));
 });
 // clang-format on
 
@@ -728,6 +729,16 @@ val ReferenceRequest(std::string kind) {
 
 FileReference MakeWebFileReference(const val& reference);
 
+std::vector<FileReference> MakeWebFileReferences(const val& entries) {
+  std::vector<FileReference> result;
+  const auto count = entries["length"].as<std::size_t>();
+  result.reserve(count);
+  for (std::size_t index = 0; index < count; ++index) {
+    result.push_back(MakeWebFileReference(entries[index]));
+  }
+  return result;
+}
+
 class WebInputStreamBackend final : public AsyncInputStreamBackend {
 public:
   explicit WebInputStreamBackend(val file) : file_(std::move(file)) {}
@@ -883,15 +894,7 @@ public:
 
   std::function<void()> ListChildren(FileReferenceCompletion<std::vector<FileReference>> completion) override {
     return RunWebReference<std::vector<FileReference>>(source_, ReferenceRequest("list"), std::move(completion),
-                                                       [](const val& entries) {
-                                                         std::vector<FileReference> result;
-                                                         const auto count = entries["length"].as<std::size_t>();
-                                                         result.reserve(count);
-                                                         for (std::size_t index = 0; index < count; ++index) {
-                                                           result.push_back(MakeWebFileReference(entries[index]));
-                                                         }
-                                                         return result;
-                                                       });
+                                                       MakeWebFileReferences);
   }
 
   std::function<void()> FindChild(std::string name,
@@ -1037,22 +1040,6 @@ private:
   std::string database_;
 };
 
-FileReference MakeWebFileReferenceFromFile(const val& file) {
-  val source = val::object();
-  source.set("handle", val::null());
-  source.set("file", file);
-  source.set("writable", false);
-  source.set("entryKey", std::string{});
-  val reference = val::object();
-  reference.set("source", source);
-  reference.set("name", file["name"]);
-  reference.set("type", 0);
-  reference.set("size", file["size"]);
-  reference.set("contentType", file["type"].as<std::string>().empty() ? val::null() : file["type"]);
-  reference.set("canWrite", false);
-  return MakeWebFileReference(reference);
-}
-
 class WebPickerOperation final : public std::enable_shared_from_this<WebPickerOperation> {
 public:
   static std::function<void()> Open(FilePickerFilter filter, bool multiple, FilePickerOpenCompletion completion) {
@@ -1104,12 +1091,7 @@ public:
           save.destination = MakeWebFileReference(destination);
         }
       } else if (open_completion && kind == web_picker_result_open) {
-        const val values = result["references"];
-        const std::size_t count = values["length"].as<std::size_t>();
-        references.reserve(count);
-        for (std::size_t index = 0; index < count; ++index) {
-          references.push_back(MakeWebFileReference(values[index]));
-        }
+        references = MakeWebFileReferences(result["references"]);
       }
     } catch (...) {
       references.clear();
@@ -1220,47 +1202,45 @@ std::shared_ptr<FileAccessStore> CreateWebFileAccessStore(const AppDirectories& 
   return std::make_shared<WebFileAccessStore>(directories.data_directory);
 }
 
-FileDropOffer ReadWebFileDropOffer(const val& transfer) {
-  FileDropOffer offer;
+ExternalDropOffer ReadWebExternalDropOffer(const val& transfer, DropFormats& formats) {
+  ExternalDropOffer offer;
+  formats.files = false;
   const auto items = transfer["items"];
-  if (items.isNull() || items.isUndefined()) {
-    return offer;
-  }
+  if (items.isNull() || items.isUndefined()) return offer;
   const auto length = items["length"].as<unsigned>();
   std::size_t count = 0;
+  bool all_images = true;
+  std::vector<std::string> strings;
   for (unsigned index = 0; index < length; ++index) {
-    if (items[index]["kind"].as<std::string>() != "file") {
-      continue;
+    const auto item = items[index];
+    const auto mime = item["type"].as<std::string>();
+    if (item["kind"].as<std::string>() == "file") {
+      ++count;
+      all_images &= mime == "image/png" || mime == "image/jpeg";
+    } else if (mime != "image/png" && mime != "image/jpeg" && mime != "image/tiff") {
+      strings.push_back(mime);
     }
-    ++count;
-    const auto mime = items[index]["type"].as<std::string>();
     if (!mime.empty() && std::ranges::find(offer.content_types, mime) == offer.content_types.end()) {
       offer.content_types.push_back(mime);
     }
   }
-  if (count != 0) {
-    offer.item_count = count;
-  }
+  if (count) offer.item_count = count;
+  formats.files = count != 0;
+  // A text file is not a string. A selection-wide string cannot stand in for each file in a batch.
+  formats.content = [count, all_images, strings = std::move(strings)](const TransferFormats& requested) {
+    if (count && all_images && requested.image) return true;
+    return count <= 1 && std::ranges::any_of(strings, [&](const auto& mime) {
+      return MatchesTransferFormat(requested, mime);
+    });
+  };
   return offer;
 }
 
 FileDropPreparation CaptureWebFileDrop(const val& transfer) {
   const auto captured = val::take_ownership(CaptureWebDroppedFiles(transfer.as_handle()));
   return [captured](FileDropCompletion completion) {
-    if (captured["error"].as<bool>()) {
-      completion(IoResult<std::vector<FileReference>>(
-          IoError{IoErrorCode::Unsupported, "HuxerUI browser drop requires identifiable ordinary files"}));
-    } else {
-      std::vector<FileReference> files;
-      const auto values = captured["files"];
-      const auto length = values["length"].as<unsigned>();
-      files.reserve(length);
-      for (unsigned index = 0; index < length; ++index) {
-        files.push_back(MakeWebFileReferenceFromFile(values[index]));
-      }
-      completion(IoResult<std::vector<FileReference>>(std::move(files)));
-    }
-    return std::function<void()>{};
+    return RunWebReference<std::vector<FileReference>>(captured, ReferenceRequest("drop"), std::move(completion),
+                                                       MakeWebFileReferences);
   };
 }
 

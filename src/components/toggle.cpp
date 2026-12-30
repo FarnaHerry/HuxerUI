@@ -203,12 +203,7 @@ private:
     }
     const Border& border =
         disabled ? checkbox_style_.disabled_unchecked_border : checkbox_style_.unchecked_border;
-    context.DrawBorder(
-        frame,
-        border.color,
-        StrokeStyle{.width = std::max(0.0F, border.width)},
-        checkbox_style_.corner_radii
-    );
+    detail::PaintSurfaceBorder(context, frame, border, checkbox_style_.corner_radii);
   }
 
   void PaintRadioButton(const ViewNode& node, PaintContext& context) const {
@@ -286,10 +281,12 @@ private:
             ? detail::InterpolateColor(
                   switch_style_.disabled_unchecked_thumb, switch_style_.disabled_checked_thumb, progress)
             : detail::InterpolateColor(switch_style_.unchecked_thumb, switch_style_.checked_thumb, progress);
-    const float stretch = std::clamp(press_stretch_.Value(), 0.0F, travel);
+    // The thumb reaches its full extension at mid-travel and returns to its resting width at either end.
+    const float moving_stretch = switch_style_.pressed_thumb_extension * 4.0F * progress * (1.0F - progress);
+    const float stretch = std::clamp(std::max(press_stretch_.Value(), moving_stretch), 0.0F, travel);
     const float diameter = radius * 2.0F;
     const float thumb_width = diameter + stretch;
-    const float offset = std::clamp(travel * progress - (checked_ ? stretch : 0.0F), 0.0F, travel - stretch);
+    const float offset = (travel - stretch) * progress;
     const float thumb_x = start_x - radius + offset;
     const Rect thumb_rect{
         thumb_x,
@@ -303,10 +300,8 @@ private:
       context.DrawShadow(thumb_rect, s.color, s.offset, s.blur_radius, s.spread, thumb_radii);
     }
     context.DrawRect(thumb_rect, thumb, thumb_radii);
-    if (switch_style_.thumb_border.has_value() && switch_style_.thumb_border->width > 0.0F &&
-        switch_style_.thumb_border->color.alpha > 0.0F) {
-      context.DrawBorder(thumb_rect, switch_style_.thumb_border->color,
-                         StrokeStyle{.width = switch_style_.thumb_border->width}, thumb_radii);
+    if (switch_style_.thumb_border.has_value()) {
+      detail::PaintSurfaceBorder(context, thumb_rect, *switch_style_.thumb_border, thumb_radii);
     }
   }
 

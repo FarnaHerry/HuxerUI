@@ -15,6 +15,7 @@
 #include <huxerui/animation.h>
 #include <huxerui/theme.h>
 
+#include "indication_internal.h"
 #include "internal_access.h"
 #include "graphics/paint_internal.h"
 #include "runtime/mounted_node_internal.h"
@@ -313,22 +314,16 @@ public:
     if (width <= 0.0F || height <= 0.0F || !detail::BrushIsVisible(indicator_fill)) {
       return;
     }
-    const Rect pill{
-        frame.x + indicator_x_.Value(),
-        frame.y + pad.top,
-        width,
-        height,
-    };
+    const Rect pill = detail::SelectionIndicatorBounds(
+        {frame.x + indicator_x_.Value(), frame.y + pad.top, width, height}, indicator_x_, style_.indicator_motion);
     const CornerRadii radii{std::max(0.0F, style_.indicator_corner_radius)};
     if (style_.indicator_shadow.has_value() && style_.indicator_shadow->color.alpha > 0.0F) {
       const Shadow& s = *style_.indicator_shadow;
       context.DrawShadow(pill, s.color, s.offset, s.blur_radius, s.spread, radii);
     }
     context.DrawRect(pill, indicator_fill, radii);
-    if (style_.indicator_border.has_value() && style_.indicator_border->width > 0.0F &&
-        style_.indicator_border->color.alpha > 0.0F) {
-      context.DrawBorder(pill, style_.indicator_border->color, StrokeStyle{.width = style_.indicator_border->width},
-                         radii);
+    if (style_.indicator_border.has_value()) {
+      detail::PaintSurfaceBorder(context, pill, *style_.indicator_border, radii);
     }
   }
 
@@ -353,16 +348,10 @@ public:
         !detail::BrushIsVisible(indicator_fill)) {
       return;
     }
-    context.DrawRect(
-        {
-            frame.x + indicator_x_.Value(),
-            frame.y + frame.height - height,
-            width,
-            height,
-        },
-        indicator_fill,
-        std::max(0.0F, style_.indicator_corner_radius)
-    );
+    const Rect underline = detail::SelectionIndicatorBounds(
+        {frame.x + indicator_x_.Value(), frame.y + frame.height - height, width, height},
+        indicator_x_, style_.indicator_motion);
+    context.DrawRect(underline, indicator_fill, std::max(0.0F, style_.indicator_corner_radius));
   }
 
 private:

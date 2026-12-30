@@ -9,7 +9,9 @@
 
 #include <huxerui/app.h>
 
+typedef struct _GdkDrop GdkDrop;
 typedef struct _GtkWidget GtkWidget;
+typedef struct _GdkContentProvider GdkContentProvider;
 
 namespace huxerui {
 
@@ -17,12 +19,23 @@ class UiWindow;
 
 namespace detail {
 
-class LinuxFileDrop final {
+struct DragOffer;
+inline constexpr char application_drag_data[] = "huxerui-window-drag";
+
+GdkContentProvider* LinuxTransferProvider(const TransferItem& item);
+
+GdkContentProvider* LinuxDragProvider(const DragOffer& offer);
+
+Task<IoResult<std::vector<TransferItem>>> CaptureLinuxContent(GdkDrop* drop, TransferFormats formats);
+
+Task<DropResult> ResolveLinuxUris(GdkDrop* drop, bool allow_files);
+
+class LinuxExternalDrop final {
 public:
-  LinuxFileDrop(GtkWidget* widget, UiWindow& ui_window, UiThreadDispatcher dispatcher);
-  ~LinuxFileDrop();
-  LinuxFileDrop(const LinuxFileDrop&) = delete;
-  LinuxFileDrop& operator=(const LinuxFileDrop&) = delete;
+  LinuxExternalDrop(GtkWidget* widget, UiWindow& ui_window, UiThreadDispatcher dispatcher);
+  ~LinuxExternalDrop();
+  LinuxExternalDrop(const LinuxExternalDrop&) = delete;
+  LinuxExternalDrop& operator=(const LinuxExternalDrop&) = delete;
 
 private:
   struct Impl;

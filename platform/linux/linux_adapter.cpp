@@ -25,6 +25,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -47,10 +48,10 @@
 #include <vector>
 
 #include <huxerui/app.h>
-#include <huxerui/clipboard.h>
 #include <huxerui/file.h>
 #include <huxerui/linux/platform_registry.h>
 #include <huxerui/resource.h>
+#include <huxerui/transfer.h>
 #include <huxerui/window.h>
 #include <huxerui/linux/window.h>
 
@@ -82,7 +83,6 @@ namespace huxerui::detail {
 namespace {
 
 constexpr char application_drag_format[] = "application/x-huxerui-window-drag";
-constexpr char application_drag_data[] = "huxerui-window-drag";
 
 std::shared_ptr<WindowDrag> LocalApplicationDrag(GdkDrop* drop) {
   GdkDrag* source = gdk_drop_get_drag(drop);
@@ -642,31 +642,35 @@ GtkWidget* CreateHuxerUIInput(bool (*contains)(Point, gpointer), gpointer data) 
   return GTK_WIDGET(input);
 }
 
-const char* linux_clipboard_text[] = {"text/plain;charset=utf-8", "text/plain", nullptr};
-const char* linux_clipboard_html[] = {"text/html", "text/html;charset=utf-8", nullptr};
-const char* linux_clipboard_image[] = {"image/png", "image/jpeg", nullptr};
+const char* linux_transfer_text[] = {"text/plain;charset=utf-8", "text/plain", nullptr};
+const char* linux_transfer_html[] = {"text/html", "text/html;charset=utf-8", nullptr};
+const char* linux_transfer_image[] = {"image/png", "image/jpeg", nullptr};
 const char* linux_clipboard_files[] = {"text/uri-list", "x-special/gnome-copied-files", nullptr};
 
-bool LinuxClipboardMayHave(GdkContentFormats* formats, const char* const* types) {
+bool LinuxTransferMayHave(GdkContentFormats* formats, const char* const* types) {
   for (; *types; ++types) {
     if (gdk_content_formats_contain_mime_type(formats, *types)) return true;
   }
   return false;
 }
 
-class LinuxClipboardCapture {
+class LinuxTransferCapture {
 public:
-  explicit LinuxClipboardCapture(GdkClipboard* clipboard)
-      : clipboard_(GDK_CLIPBOARD(g_object_ref(clipboard)), g_object_unref),
-        formats_(gdk_content_formats_ref(gdk_clipboard_get_formats(clipboard)), gdk_content_formats_unref),
+  explicit LinuxTransferCapture(GdkClipboard* clipboard, GdkDrop* drop = nullptr)
+      : clipboard_(clipboard ? GDK_CLIPBOARD(g_object_ref(clipboard)) : nullptr, g_object_unref),
+        drop_(drop ? GDK_DROP(g_object_ref(drop)) : nullptr, g_object_unref),
+        formats_(gdk_content_formats_ref(drop ? gdk_drop_get_formats(drop) : gdk_clipboard_get_formats(clipboard)),
+                 gdk_content_formats_unref),
         cancellable_(g_cancellable_new(), g_object_unref) {
-    changed_handler_ = g_signal_connect(clipboard, "changed", G_CALLBACK(+[](GdkClipboard*, gpointer data) {
-      auto& capture = *static_cast<LinuxClipboardCapture*>(data);
-      capture.changed = true;
-      g_cancellable_cancel(capture.Cancellable());
-    }), this);
+    if (clipboard) {
+      changed_handler_ = g_signal_connect(clipboard, "changed", G_CALLBACK(+[](GdkClipboard*, gpointer data) {
+        auto& capture = *static_cast<LinuxTransferCapture*>(data);
+        capture.changed = true;
+        g_cancellable_cancel(capture.Cancellable());
+      }), this);
+    }
     timeout_ = g_timeout_add_seconds(10, [](gpointer data) -> gboolean {
-      auto& capture = *static_cast<LinuxClipboardCapture*>(data);
+      auto& capture = *static_cast<LinuxTransferCapture*>(data);
       capture.timeout_ = 0;
       capture.timed_out = true;
       g_cancellable_cancel(capture.Cancellable());
@@ -674,8 +678,9 @@ public:
     }, this);
   }
 
-  ~LinuxClipboardCapture() {
-    g_signal_handler_disconnect(clipboard_.get(), changed_handler_);
+  ~LinuxTransferCapture() {
+    if (clipboard_) g_signal_handler_disconnect(clipboard_.get(), changed_handler_);
+    if (drop_) gdk_drop_finish(drop_.get(), accepted ? GDK_ACTION_COPY : static_cast<GdkDragAction>(0));
     if (timeout_) g_source_remove(timeout_);
   }
 
@@ -685,44 +690,52 @@ public:
 
   GCancellable* Cancellable() const noexcept { return cancellable_.get(); }
 
+  GdkDrop* Drop() const noexcept { return drop_.get(); }
+
+  bool accepted = false;
   bool changed = false;
   bool timed_out = false;
 
 private:
   std::unique_ptr<GdkClipboard, decltype(&g_object_unref)> clipboard_;
+  std::unique_ptr<GdkDrop, decltype(&g_object_unref)> drop_;
   std::unique_ptr<GdkContentFormats, decltype(&gdk_content_formats_unref)> formats_;
   std::unique_ptr<GCancellable, decltype(&g_object_unref)> cancellable_;
   gulong changed_handler_ = 0;
   guint timeout_ = 0;
 };
 
-struct LinuxClipboardData {
+struct LinuxTransferData {
   std::string mime;
   Bytes bytes;
 };
 
-class LinuxClipboardRead final : public std::enable_shared_from_this<LinuxClipboardRead> {
+class LinuxTransferRead final : public std::enable_shared_from_this<LinuxTransferRead> {
 public:
-  LinuxClipboardRead(CallbackCompletion<IoResult<LinuxClipboardData>> completion, std::size_t limit,
-                     GCancellable* cancellable)
+  LinuxTransferRead(CallbackCompletion<IoResult<LinuxTransferData>> completion, std::size_t limit,
+                    GCancellable* cancellable)
       : completion_(completion), limit_(limit), cancellable_(G_CANCELLABLE(g_object_ref(cancellable))) {}
-  ~LinuxClipboardRead() {
+  ~LinuxTransferRead() {
     if (stream_) g_object_unref(stream_);
     g_object_unref(cancellable_);
   }
 
-  void Start(GdkClipboard* clipboard, const char** types) {
-    gdk_clipboard_read_async(clipboard, types, G_PRIORITY_DEFAULT, cancellable_, Opened, Retain());
+  void Start(LinuxTransferCapture& capture, const char** types) {
+    if (auto* drop = capture.Drop()) {
+      gdk_drop_read_async(drop, types, G_PRIORITY_DEFAULT, cancellable_, Opened, Retain());
+    } else {
+      gdk_clipboard_read_async(capture.Clipboard(), types, G_PRIORITY_DEFAULT, cancellable_, Opened, Retain());
+    }
   }
 
   void Cancel() { g_cancellable_cancel(cancellable_); }
 
 private:
-  using Owner = std::shared_ptr<LinuxClipboardRead>;
+  using Owner = std::shared_ptr<LinuxTransferRead>;
   Owner* Retain() { return new Owner(shared_from_this()); }
 
   void Finish(IoErrorCode code) {
-    completion_.Complete(IoResult<LinuxClipboardData>::Failure({code, "HuxerUI GTK clipboard read failed"}));
+    completion_.Complete(IoResult<LinuxTransferData>::Failure({code, "HuxerUI GTK transfer read failed"}));
   }
 
   void Finish(const GError* error) {
@@ -742,7 +755,8 @@ private:
     auto& read = **owner;
     GError* error = nullptr;
     const char* mime = nullptr;
-    read.stream_ = gdk_clipboard_read_finish(GDK_CLIPBOARD(source), result, &mime, &error);
+    read.stream_ = GDK_IS_DROP(source) ? gdk_drop_read_finish(GDK_DROP(source), result, &mime, &error)
+                                      : gdk_clipboard_read_finish(GDK_CLIPBOARD(source), result, &mime, &error);
     const std::unique_ptr<GError, decltype(&g_error_free)> owned_error(error, g_error_free);
     try {
       if (!read.stream_ || !mime) {
@@ -771,7 +785,7 @@ private:
       gsize size = 0;
       const auto* data = static_cast<const std::byte*>(g_bytes_get_data(bytes, &size));
       if (size == 0) {
-        read.completion_.Complete(IoResult<LinuxClipboardData>(std::move(read.data_)));
+        read.completion_.Complete(IoResult<LinuxTransferData>(std::move(read.data_)));
       } else if (size > read.limit_ - read.data_.bytes.size()) {
         read.Finish(IoErrorCode::TooLarge);
       } else {
@@ -783,96 +797,101 @@ private:
     }
   }
 
-  CallbackCompletion<IoResult<LinuxClipboardData>> completion_;
-  LinuxClipboardData data_;
+  CallbackCompletion<IoResult<LinuxTransferData>> completion_;
+  LinuxTransferData data_;
   std::size_t limit_;
   GCancellable* cancellable_;
   GInputStream* stream_ = nullptr;
 };
 
-using LinuxClipboardFiles = std::vector<FileReference>;
+using LinuxTransferFiles = std::vector<FileReference>;
 
-IoResult<LinuxClipboardFiles> ParseLinuxClipboardFiles(std::string_view text, bool includes_operation) {
+IoResult<LinuxTransferFiles> ParseLinuxTransferFiles(std::string_view text, bool includes_operation) {
   if (includes_operation) {
     const auto end = text.find('\n');
     const auto operation = text.substr(0, end);
     if (end == text.npos || (operation != "copy" && operation != "cut")) {
-      return ClipboardFailure<LinuxClipboardFiles>(IoErrorCode::InvalidEncoding);
+      return TransferFailure<LinuxTransferFiles>(IoErrorCode::InvalidEncoding);
     }
     text.remove_prefix(end + 1);
   }
-  LinuxClipboardFiles references;
+  LinuxTransferFiles references;
   while (!text.empty()) {
     const auto end = text.find('\n');
     auto line = text.substr(0, end);
     text.remove_prefix(end == text.npos ? text.size() : end + 1);
     if (line.ends_with('\r')) line.remove_suffix(1);
     if (line.empty() || line.starts_with('#')) continue;
-    if (references.size() == clipboard_max_files) return ClipboardFailure<LinuxClipboardFiles>(IoErrorCode::TooLarge);
+    if (references.size() == clipboard_max_files) return TransferFailure<LinuxTransferFiles>(IoErrorCode::TooLarge);
     auto uri = Uri::Parse(line);
-    if (!uri) return ClipboardFailure<LinuxClipboardFiles>(IoErrorCode::InvalidEncoding);
-    if (uri->Scheme() != "file") return ClipboardFailure<LinuxClipboardFiles>(IoErrorCode::Unsupported);
+    if (!uri) return TransferFailure<LinuxTransferFiles>(IoErrorCode::InvalidEncoding);
+    if (uri->Scheme() != "file") return TransferFailure<LinuxTransferFiles>(IoErrorCode::Unsupported);
     try {
       const File path(*uri);
       const auto stat = path.Stat();
       if (!stat.Succeeded()) {
         const auto code = stat.Error().code;
-        return ClipboardFailure<LinuxClipboardFiles>(code == IoErrorCode::NotFound ? IoErrorCode::Io : code);
+        return TransferFailure<LinuxTransferFiles>(code == IoErrorCode::NotFound ? IoErrorCode::Io : code);
       }
-      auto file = MakeLinuxFileReference(path, stat.Value().type == FileType::Directory, false);
-      if (!file) return ClipboardFailure<LinuxClipboardFiles>(IoErrorCode::Io);
+      if (stat.Value().type == FileType::Other) return TransferFailure<LinuxTransferFiles>(IoErrorCode::Io);
+      auto file = MakeLinuxFileReference(path, stat.Value().type, false);
+      if (!file) return TransferFailure<LinuxTransferFiles>(IoErrorCode::Io);
       references.push_back(std::move(*file));
     } catch (const std::invalid_argument&) {
-      return ClipboardFailure<LinuxClipboardFiles>(IoErrorCode::Unsupported);
+      return TransferFailure<LinuxTransferFiles>(IoErrorCode::Unsupported);
     }
   }
-  if (references.empty()) return ClipboardFailure<LinuxClipboardFiles>(IoErrorCode::NotFound);
-  return IoResult<LinuxClipboardFiles>(std::move(references));
+  if (references.empty()) return TransferFailure<LinuxTransferFiles>(IoErrorCode::NotFound);
+  return IoResult<LinuxTransferFiles>(std::move(references));
 }
 
-Task<IoResult<LinuxClipboardData>> ReadLinuxClipboardData(LinuxClipboardCapture& capture, const char** types,
-                                                          std::size_t limit) {
-  using Read = IoResult<LinuxClipboardData>;
+Task<IoResult<LinuxTransferData>> ReadLinuxTransferData(LinuxTransferCapture& capture, const char** types,
+                                                        std::size_t limit) {
+  using Read = IoResult<LinuxTransferData>;
   if (capture.changed) co_return Read::Failure(ClipboardChangedError());
-  if (capture.timed_out) co_return ClipboardFailure<LinuxClipboardData>(IoErrorCode::Timeout);
-  if (!LinuxClipboardMayHave(capture.Formats(), types)) {
-    co_return ClipboardFailure<LinuxClipboardData>(IoErrorCode::NotFound);
+  if (capture.timed_out) co_return TransferFailure<LinuxTransferData>(IoErrorCode::Timeout);
+  if (!LinuxTransferMayHave(capture.Formats(), types)) {
+    co_return TransferFailure<LinuxTransferData>(IoErrorCode::NotFound);
   }
   auto result = co_await AwaitCallback<Read>([&capture, types, limit](CallbackCompletion<Read> completion) {
-    auto read = std::make_shared<LinuxClipboardRead>(completion, limit, capture.Cancellable());
-    read->Start(capture.Clipboard(), types);
+    auto read = std::make_shared<LinuxTransferRead>(completion, limit, capture.Cancellable());
+    read->Start(capture, types);
     return [read = std::move(read)] { read->Cancel(); };
   });
   if (capture.changed) co_return Read::Failure(ClipboardChangedError());
-  if (capture.timed_out && !result.Succeeded()) co_return ClipboardFailure<LinuxClipboardData>(IoErrorCode::Timeout);
+  if (capture.timed_out && !result.Succeeded()) co_return TransferFailure<LinuxTransferData>(IoErrorCode::Timeout);
   co_return std::move(result);
 }
 
-std::string LinuxClipboardString(const Bytes& bytes) {
+std::string LinuxTransferString(const Bytes& bytes) {
   if (bytes.empty()) return {};
   return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
 }
 
-Task<IoResult<ClipboardItem>> ReadLinuxClipboardItem(std::unique_ptr<LinuxClipboardCapture> capture,
-                                                     ClipboardReadOptions options) {
-  ClipboardItemRead item;
+Task<IoResult<TransferItem>> ReadLinuxTransferItem(std::unique_ptr<LinuxTransferCapture> capture,
+                                                   TransferFormats options) {
+  TransferItemRead item;
   const auto read_text = [&](const char** types) -> Task<IoResult<std::string>> {
-    auto captured = co_await ReadLinuxClipboardData(*capture, types, clipboard_max_text_bytes);
+    auto captured = co_await ReadLinuxTransferData(*capture, types, transfer_max_text_bytes);
     if (!captured.Succeeded()) co_return IoResult<std::string>::Failure(std::move(captured).Error());
-    co_return IoResult<std::string>(LinuxClipboardString(captured.Value().bytes));
+    co_return IoResult<std::string>(LinuxTransferString(captured.Value().bytes));
   };
-  if (options.text) item.SetText(&ClipboardItem::text, co_await read_text(linux_clipboard_text));
-  if (options.html) item.SetText(&ClipboardItem::html, co_await read_text(linux_clipboard_html));
+  if (options.text) item.SetText(&TransferItem::text, co_await read_text(linux_transfer_text));
+  if (options.html) item.SetText(&TransferItem::html, co_await read_text(linux_transfer_html));
+  if (options.uri) {
+    const char* types[] = {"text/uri-list", nullptr};
+    item.SetUri(co_await read_text(types));
+  }
   if (options.image) {
-    auto image = co_await ReadLinuxClipboardData(*capture, linux_clipboard_image, clipboard_max_image_bytes);
+    auto image = co_await ReadLinuxTransferData(*capture, linux_transfer_image, transfer_max_image_bytes);
     if (image.Succeeded()) {
-      item.SetImage(ClipboardImage(std::move(image).Value().bytes));
+      item.SetImage(TransferImage(std::move(image).Value().bytes));
     } else if (image.Error().code == IoErrorCode::NotFound) {
       gsize count = 0;
       const auto* types = gdk_content_formats_get_mime_types(capture->Formats(), &count);
       for (gsize index = 0; index < count; ++index) {
         if (std::string_view(types[index]).starts_with("image/")) {
-          item.RecordError(ClipboardError(IoErrorCode::Unsupported));
+          item.RecordError(TransferError(IoErrorCode::Unsupported));
           break;
         }
       }
@@ -883,52 +902,56 @@ Task<IoResult<ClipboardItem>> ReadLinuxClipboardItem(std::unique_ptr<LinuxClipbo
   for (const auto& mime : options.custom_mime_types) {
     if (capture->changed) break;
     const char* types[] = {mime.c_str(), nullptr};
-    auto data = co_await ReadLinuxClipboardData(*capture, types, item.RemainingCustomBytes());
+    auto data = co_await ReadLinuxTransferData(*capture, types, item.RemainingCustomBytes());
     if (data.Succeeded()) item.SetCustom(mime, IoResult<Bytes>(std::move(data).Value().bytes));
     else item.RecordError(std::move(data).Error());
   }
-  if (capture->changed) co_return IoResult<ClipboardItem>::Failure(ClipboardChangedError());
-  co_return std::move(item).Finish();
+  if (capture->changed) co_return IoResult<TransferItem>::Failure(ClipboardChangedError());
+  auto result = std::move(item).Finish();
+  capture->accepted = result.Succeeded();
+  co_return std::move(result);
 }
 
-Task<IoResult<LinuxClipboardFiles>> ReadLinuxClipboardFiles(std::unique_ptr<LinuxClipboardCapture> capture) {
-  if (!LinuxClipboardMayHave(capture->Formats(), linux_clipboard_files) &&
+Task<IoResult<LinuxTransferFiles>> ReadLinuxClipboardFiles(std::unique_ptr<LinuxTransferCapture> capture) {
+  if (!LinuxTransferMayHave(capture->Formats(), linux_clipboard_files) &&
       gdk_content_formats_contain_mime_type(capture->Formats(), "application/vnd.portal.filetransfer")) {
-    co_return ClipboardFailure<LinuxClipboardFiles>(IoErrorCode::Unsupported);
+    co_return TransferFailure<LinuxTransferFiles>(IoErrorCode::Unsupported);
   }
-  auto captured = co_await ReadLinuxClipboardData(*capture, linux_clipboard_files, clipboard_max_text_bytes);
-  if (!captured.Succeeded()) co_return IoResult<LinuxClipboardFiles>::Failure(std::move(captured).Error());
+  auto captured = co_await ReadLinuxTransferData(*capture, linux_clipboard_files, transfer_max_text_bytes);
+  if (!captured.Succeeded()) co_return IoResult<LinuxTransferFiles>::Failure(std::move(captured).Error());
   auto payload = std::move(captured).Value();
   const bool includes_operation = payload.mime == "x-special/gnome-copied-files";
   capture.reset();
-  co_return co_await RunWorker([text = LinuxClipboardString(payload.bytes), includes_operation] {
-    return ParseLinuxClipboardFiles(text, includes_operation);
+  co_return co_await RunWorker([text = LinuxTransferString(payload.bytes), includes_operation] {
+    return ParseLinuxTransferFiles(text, includes_operation);
   });
 }
 
-GdkContentProvider* LinuxClipboardBytes(const char* mime, const void* data, std::size_t size) {
+Task<DropResult> ReadLinuxUris(std::unique_ptr<LinuxTransferCapture> capture, bool allow_files) {
+  const char* types[] = {"text/uri-list", nullptr};
+  auto data = co_await ReadLinuxTransferData(*capture, types, transfer_max_text_bytes);
+  if (!data.Succeeded()) co_return IoResult<LinuxTransferFiles>(std::move(data).Error());
+  auto text = LinuxTransferString(data.Value().bytes);
+  auto links = TransferLinks(text);
+  if (!links.empty()) {
+    std::vector<TransferItem> items;
+    for (auto& uri : links) items.push_back(TransferItem{.uri = std::move(uri)});
+    capture->accepted = true;
+    co_return IoResult<std::vector<TransferItem>>(std::move(items));
+  }
+  if (!allow_files) co_return TransferFailure<LinuxTransferFiles>(IoErrorCode::Unsupported);
+  auto files = co_await RunWorker([text = std::move(text)] { return ParseLinuxTransferFiles(text, false); });
+  capture->accepted = files.Succeeded();
+  co_return std::move(files);
+}
+
+GdkContentProvider* LinuxTransferBytes(const char* mime, const void* data, std::size_t size) {
   const std::unique_ptr<GBytes, decltype(&g_bytes_unref)> bytes(g_bytes_new(data, size), g_bytes_unref);
   return gdk_content_provider_new_for_bytes(mime, bytes.get());
 }
 
-GdkContentProvider* LinuxClipboardText(std::string_view text) {
+GdkContentProvider* LinuxTransferText(std::string_view text) {
   return gdk_content_provider_new_typed(G_TYPE_STRING, text.data());
-}
-
-GdkContentProvider* LinuxClipboardItemProvider(const ClipboardItem& item) {
-  std::vector<GdkContentProvider*> providers;
-  providers.reserve(item.custom_formats.size() + 3);
-  for (const auto& [mime, bytes] : item.custom_formats) {
-    providers.push_back(LinuxClipboardBytes(mime.c_str(), bytes.data(), bytes.size()));
-  }
-  if (item.html) providers.push_back(LinuxClipboardBytes("text/html", item.html->data(), item.html->size()));
-  if (item.image) {
-    const auto bytes = item.image->EncodedBytes();
-    const char* mime = item.image->Format() == ImageFormat::Png ? "image/png" : "image/jpeg";
-    providers.push_back(LinuxClipboardBytes(mime, bytes.data(), bytes.size()));
-  }
-  if (item.text) providers.push_back(LinuxClipboardText(*item.text));
-  return providers.size() == 1 ? providers.front() : gdk_content_provider_new_union(providers.data(), providers.size());
 }
 
 GdkContentProvider* LinuxClipboardFileProvider(const ClipboardFiles& content) {
@@ -942,9 +965,9 @@ GdkContentProvider* LinuxClipboardFileProvider(const ClipboardFiles& content) {
     copied += uri.ToString() + '\n';
   }
   GdkContentProvider* providers[] = {
-      LinuxClipboardBytes("text/uri-list", uri_list.data(), uri_list.size()),
-      LinuxClipboardBytes("x-special/gnome-copied-files", copied.data(), copied.size()),
-      LinuxClipboardBytes("application/x-kde-cutselection", "0", 1)};
+      LinuxTransferBytes("text/uri-list", uri_list.data(), uri_list.size()),
+      LinuxTransferBytes("x-special/gnome-copied-files", copied.data(), copied.size()),
+      LinuxTransferBytes("application/x-kde-cutselection", "0", 1)};
   return gdk_content_provider_new_union(providers, std::size(providers));
 }
 
@@ -987,6 +1010,37 @@ std::vector<DisplayInfo> QueryLinuxDisplays() {
 }
 
 } // namespace
+
+GdkContentProvider* LinuxTransferProvider(const TransferItem& item) {
+  std::vector<GdkContentProvider*> providers;
+  providers.reserve(item.custom_formats.size() + 4);
+  for (const auto& [mime, bytes] : item.custom_formats) {
+    providers.push_back(LinuxTransferBytes(mime.c_str(), bytes.data(), bytes.size()));
+  }
+  if (item.uri) {
+    const auto uri = item.uri->ToString() + "\r\n";
+    providers.push_back(LinuxTransferBytes("text/uri-list", uri.data(), uri.size()));
+  }
+  if (item.html) providers.push_back(LinuxTransferBytes("text/html", item.html->data(), item.html->size()));
+  if (item.image) {
+    const auto bytes = item.image->EncodedBytes();
+    const char* mime = item.image->Format() == ImageFormat::Png ? "image/png" : "image/jpeg";
+    providers.push_back(LinuxTransferBytes(mime, bytes.data(), bytes.size()));
+  }
+  if (item.text) providers.push_back(LinuxTransferText(*item.text));
+  return providers.size() == 1 ? providers.front() : gdk_content_provider_new_union(providers.data(), providers.size());
+}
+
+Task<DropResult> ResolveLinuxUris(GdkDrop* drop, bool allow_files) {
+  // Take responsibility for gdk_drop_finish even if cancellation precedes the first coroutine resume.
+  return ReadLinuxUris(std::make_unique<LinuxTransferCapture>(nullptr, drop), allow_files);
+}
+
+Task<IoResult<std::vector<TransferItem>>> CaptureLinuxContent(GdkDrop* drop, TransferFormats formats) {
+  std::vector<Task<IoResult<TransferItem>>> reads;
+  reads.push_back(ReadLinuxTransferItem(std::make_unique<LinuxTransferCapture>(nullptr, drop), std::move(formats)));
+  return CollectTransferItems(std::move(reads));
+}
 
 /// Owns application services and observes GTK toplevel state on the retained main-context dispatcher.
 /// Native facilities are prepared before shared startup and remain alive until Runtime::Retire completes.
@@ -1285,18 +1339,18 @@ public:
     return true;
   }
 
-  bool WriteItem(ClipboardItem item) override {
+  bool WriteItem(TransferItem item) override {
     auto* clipboard = LinuxSystemClipboard();
     if (!clipboard) return false;
     const std::unique_ptr<GdkContentProvider, decltype(&g_object_unref)> provider(
-        LinuxClipboardItemProvider(item), g_object_unref);
+        LinuxTransferProvider(item), g_object_unref);
     return provider && gdk_clipboard_set_content(clipboard, provider.get());
   }
 
-  Task<IoResult<ClipboardItem>> ReadItemAsync(ClipboardReadOptions options) override {
+  Task<IoResult<TransferItem>> ReadItemAsync(TransferFormats options) override {
     auto* clipboard = LinuxSystemClipboard();
-    if (!clipboard) return ClipboardResult(ClipboardFailure(IoErrorCode::Unsupported));
-    return ReadLinuxClipboardItem(std::make_unique<LinuxClipboardCapture>(clipboard), std::move(options));
+    if (!clipboard) return TransferResult(TransferFailure(IoErrorCode::Unsupported));
+    return ReadLinuxTransferItem(std::make_unique<LinuxTransferCapture>(clipboard), std::move(options));
   }
 
   bool WriteFiles(ClipboardFiles files) override {
@@ -1313,15 +1367,15 @@ public:
     return gdk_clipboard_set_content(clipboard, provider.get());
   }
 
-  Task<IoResult<LinuxClipboardFiles>> ReadFilesAsync() override {
+  Task<IoResult<LinuxTransferFiles>> ReadFilesAsync() override {
     auto* clipboard = LinuxSystemClipboard();
-    if (!clipboard) return ClipboardResult(ClipboardFailure<LinuxClipboardFiles>(IoErrorCode::Unsupported));
-    return ReadLinuxClipboardFiles(std::make_unique<LinuxClipboardCapture>(clipboard));
+    if (!clipboard) return TransferResult(TransferFailure<LinuxTransferFiles>(IoErrorCode::Unsupported));
+    return ReadLinuxClipboardFiles(std::make_unique<LinuxTransferCapture>(clipboard));
   }
 
   bool MayHaveText() const noexcept override {
     auto* clipboard = LinuxSystemClipboard();
-    return clipboard && LinuxClipboardMayHave(gdk_clipboard_get_formats(clipboard), linux_clipboard_text);
+    return clipboard && LinuxTransferMayHave(gdk_clipboard_get_formats(clipboard), linux_transfer_text);
   }
 
   std::filesystem::path ResourceRoot() const {
@@ -1505,7 +1559,7 @@ public:
     auto configuration = runtime.Resources()->Configuration();
     configuration.display_scale = static_cast<float>(gtk_widget_get_scale_factor(drawing_area_));
     text_input_.SetUiWindow(this);
-    file_drop_ = std::make_unique<LinuxFileDrop>(input_area_, *this, ui_dispatcher_->Bind());
+    external_drop_ = std::make_unique<LinuxExternalDrop>(input_area_, *this, ui_dispatcher_->Bind());
     running_ = true;
     InitializeWindow(runtime, std::move(content), options, configuration);
     system_theme_ = std::make_shared<LinuxSystemTheme>();
@@ -1546,9 +1600,18 @@ public:
     }
     GdkSurface* surface = gtk_native_get_surface(GTK_NATIVE(window_));
     if (!surface) return false;
+    GdkContentProvider* published = nullptr;
+    if (const auto& offer = drag->Offer()) {
+      published = LinuxDragProvider(*offer);
+      if (!published && !drag->CanCrossWindows()) return false;
+    }
     GBytes* bytes = g_bytes_new_static("", 0);
     GdkContentProvider* content = gdk_content_provider_new_for_bytes(application_drag_format, bytes);
     g_bytes_unref(bytes);
+    if (published) {
+      GdkContentProvider* providers[] = {content, published};
+      content = gdk_content_provider_new_union(providers, 2);
+    }
     platform_drag_ = gdk_drag_begin(surface, pointer_device_, content, GDK_ACTION_COPY, 0.0, 0.0);
     g_object_unref(content);
     if (!platform_drag_) return false;
@@ -1557,9 +1620,10 @@ public:
     g_signal_connect(platform_drag_, "cancel", G_CALLBACK(ApplicationDragCanceled), this);
     g_signal_connect(platform_drag_, "dnd-finished", G_CALLBACK(ApplicationDragFinished), this);
     GtkWidget* icon = gtk_drag_icon_get_for_drag(platform_drag_);
-    GtkWidget* empty = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-    gtk_widget_set_size_request(empty, 1, 1);
-    gtk_drag_icon_set_child(GTK_DRAG_ICON(icon), empty);
+    GtkWidget* child = published ? gtk_image_new_from_icon_name("text-x-generic") :
+                               gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_size_request(child, published ? 32 : 1, published ? 32 : 1);
+    gtk_drag_icon_set_child(GTK_DRAG_ICON(icon), child);
     drag->SetPlatformCancel([this] { CancelApplicationDrag(); });
     return true;
   }
@@ -1567,6 +1631,10 @@ public:
   double Now() const noexcept override {
     using Clock = std::chrono::steady_clock;
     return std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
+  }
+
+  ScrollPhysics ScrollDefaults() const noexcept override {
+    return {.decay = ScrollDecay::Exponential(4.0F)};
   }
 
   void SetPointerCursor(PointerCursorKind kind) override {
@@ -1908,6 +1976,10 @@ public:
   }
 
 private:
+  struct ScrollSample {
+    double time = 0.0;
+    float scale = 0.0F;
+  };
 
 
   void CreateWindow(const WindowOptions& options, Size initial_size) {
@@ -1990,12 +2062,14 @@ private:
     g_signal_connect(drop, "drop", G_CALLBACK(ApplicationDragDropped), this);
     gtk_widget_add_controller(input_area_, GTK_EVENT_CONTROLLER(drop));
 
-    // Preserve fractional deltas from touchpads and high-resolution wheels.
-    GtkEventController* scroll = gtk_event_controller_scroll_new(GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES);
-    gtk_event_controller_set_propagation_phase(scroll, GTK_PHASE_CAPTURE);
+    const auto flags = static_cast<GtkEventControllerScrollFlags>(
+        GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES | GTK_EVENT_CONTROLLER_SCROLL_KINETIC
+    );
+    GtkEventController* scroll = gtk_event_controller_scroll_new(flags);
     g_signal_connect(scroll, "scroll-begin", G_CALLBACK(ScrollBegan), this);
     g_signal_connect(scroll, "scroll", G_CALLBACK(Scrolled), this);
-    g_signal_connect(scroll, "scroll-end", G_CALLBACK(ScrollEnded), this);
+    // With KINETIC, GTK emits decelerate immediately after scroll-end, including for zero velocity.
+    g_signal_connect(scroll, "decelerate", G_CALLBACK(ScrollDecelerated), this);
     gtk_widget_add_controller(input_area_, scroll);
 
     GtkGesture* zoom = gtk_gesture_zoom_new();
@@ -2497,7 +2571,7 @@ private:
 
     CancelApplicationDrag();
     g_clear_object(&pointer_device_);
-    file_drop_.reset();
+    external_drop_.reset();
     if (frame_source_ != 0) {
       g_source_remove(frame_source_);
       frame_source_ = 0;
@@ -2615,7 +2689,7 @@ private:
     auto& self = *static_cast<LinuxUiWindow*>(data);
     ExecutionGuard guard(InternalAccess::WindowExecution(self));
     self.text_input_.Reset();
-    self.file_drop_.reset();
+    self.external_drop_.reset();
     self.platform_views_.reset();
     reinterpret_cast<HuxerUICanvas*>(widget)->data = nullptr;
     self.DetachInputWidget();
@@ -2810,11 +2884,13 @@ private:
         g_object_get_data(G_OBJECT(platform_drag), application_drag_data));
     auto drag = retained ? *retained : nullptr;
     g_object_set_data(G_OBJECT(platform_drag), application_drag_data, nullptr);
+    const bool copied = success && gdk_drag_get_selected_action(platform_drag) == GDK_ACTION_COPY;
     gdk_drag_drop_done(platform_drag, success);
     g_object_unref(platform_drag);
     if (drag) {
       try {
-        drag->Finish(canceled);
+        if (copied) drag->FinishCopy();
+        else drag->Finish(canceled);
       } catch (...) {
         static_cast<LinuxRuntime&>(ApplicationRuntime()).ReportFailure(std::current_exception());
       }
@@ -2987,54 +3063,66 @@ private:
     self.ApplyPointerCursor();
   }
 
-  static bool IsTouchpadScroll(GtkEventControllerScroll* controller) {
-    GdkDevice* device = gtk_event_controller_get_current_event_device(GTK_EVENT_CONTROLLER(controller));
-    return device != nullptr && gdk_device_get_source(device) == GDK_SOURCE_TOUCHPAD;
+  bool SendScroll(ScrollInputEvent event) {
+    if (!IsInitialized()) return false;
+    try {
+      const Point consumed = UiWindow::HandleScrollInput(event);
+      return consumed.x != 0.0F || consumed.y != 0.0F;
+    } catch (...) {
+      static_cast<LinuxRuntime&>(ApplicationRuntime()).ReportFailure(std::current_exception());
+      return false;
+    }
   }
 
   static void ScrollBegan(GtkEventControllerScroll* controller, gpointer data) {
     auto& self = *static_cast<LinuxUiWindow*>(data);
-    self.touchpad_scroll_active_ = self.IsInitialized() && IsTouchpadScroll(controller);
-    if (self.touchpad_scroll_active_) {
-      static_cast<void>(self.UiWindow::HandleScrollInput({
-          self.last_pointer_position_, 0.0F, 0.0F, {}, ScrollInputKind::Touchpad, ScrollInputPhase::Begin,
-      }));
-    }
-  }
-
-  static void ScrollEnded(GtkEventControllerScroll*, gpointer data) {
-    auto& self = *static_cast<LinuxUiWindow*>(data);
-    if (self.touchpad_scroll_active_ && self.IsInitialized()) {
-      static_cast<void>(self.UiWindow::HandleScrollInput({
-          self.last_pointer_position_, 0.0F, 0.0F, {}, ScrollInputKind::Touchpad, ScrollInputPhase::End,
-      }));
-    }
-    self.touchpad_scroll_active_ = false;
+    ExecutionGuard guard(InternalAccess::WindowExecution(self));
+    auto* event = gtk_event_controller_get_current_event(GTK_EVENT_CONTROLLER(controller));
+    auto* device = event ? gdk_event_get_device(event) : nullptr;
+    self.scroll_gesture_ = (device && gdk_device_get_source(device) == GDK_SOURCE_TOUCHPAD) ||
+                           (event && gdk_event_get_event_type(event) == GDK_SCROLL &&
+                            gdk_scroll_event_get_unit(event) == GDK_SCROLL_UNIT_SURFACE);
+    if (!self.scroll_gesture_) return;
+    self.scroll_samples_ = {};
+    self.SendScroll({self.last_pointer_position_, 0.0F, 0.0F, TranslateModifiers(gdk_event_get_modifier_state(event)),
+                     ScrollInputKind::Gesture, ScrollPhase::Begin});
   }
 
   static gboolean Scrolled(GtkEventControllerScroll* controller, double dx, double dy, gpointer data) {
     auto& self = *static_cast<LinuxUiWindow*>(data);
     ExecutionGuard guard(InternalAccess::WindowExecution(self));
-    if (self.IsInitialized()) {
-      GdkEvent* event = gtk_event_controller_get_current_event(GTK_EVENT_CONTROLLER(controller));
-      const GdkModifierType state = event ? gdk_event_get_modifier_state(event) : GdkModifierType{};
-      const GdkScrollUnit unit =
-          event != nullptr ? gdk_scroll_event_get_unit(event)
-                           : gtk_event_controller_scroll_get_unit(controller);
-      const bool touchpad = IsTouchpadScroll(controller) || unit == GDK_SCROLL_UNIT_SURFACE;
-      const float scale = unit == GDK_SCROLL_UNIT_WHEEL ? kDipsPerScrollStep : 1.0F;
-      const Point consumed = self.UiWindow::HandleScrollInput({
-          self.last_pointer_position_,
-          static_cast<float>(dx * scale),
-          static_cast<float>(dy * scale),
-          TranslateModifiers(state),
-          touchpad ? ScrollInputKind::Touchpad : ScrollInputKind::Wheel,
-          ScrollInputPhase::Update,
-      });
-      self.touchpad_scroll_active_ = touchpad;
-      return consumed.x != 0.0F || consumed.y != 0.0F;
+    auto* event = gtk_event_controller_get_current_event(GTK_EVENT_CONTROLLER(controller));
+    const auto modifiers = TranslateModifiers(event ? gdk_event_get_modifier_state(event) : GdkModifierType{});
+    const auto unit = gtk_event_controller_scroll_get_unit(controller);
+    const float scale = unit == GDK_SCROLL_UNIT_WHEEL ? kDipsPerScrollStep : 1.0F;
+    const bool gesture = self.scroll_gesture_ && event && gdk_scroll_event_get_direction(event) == GDK_SCROLL_SMOOTH;
+    if (gesture) {
+      // Track each axis separately so continued vertical movement cannot revive a stale horizontal fling.
+      const double now = self.Now();
+      const bool allow_fling = !modifiers.control && !modifiers.alt && !modifiers.meta;
+      if (dx != 0.0) self.scroll_samples_[0] = {now, allow_fling ? scale : 0.0F};
+      if (dy != 0.0) self.scroll_samples_[1] = {now, allow_fling ? scale : 0.0F};
     }
-    return FALSE;
+    return self.SendScroll({self.last_pointer_position_, static_cast<float>(dx * scale), static_cast<float>(dy * scale),
+                            modifiers, gesture ? ScrollInputKind::Gesture : ScrollInputKind::Wheel});
+  }
+
+  static void ScrollDecelerated(GtkEventControllerScroll* controller, double vx, double vy, gpointer data) {
+    auto& self = *static_cast<LinuxUiWindow*>(data);
+    ExecutionGuard guard(InternalAccess::WindowExecution(self));
+    if (!std::exchange(self.scroll_gesture_, false) || !self.drawing_area_) return;
+    gboolean enabled = TRUE;
+    g_object_get(gtk_widget_get_settings(self.drawing_area_), "gtk-enable-animations", &enabled, nullptr);
+    const double now = self.Now();
+    const auto velocity = [&](const ScrollSample& sample, double value) {
+      // GTK's scroll_history_finish already converts the millisecond sample interval to units per second.
+      if (!enabled || now - sample.time > 0.15 || !std::isfinite(value)) return 0.0F;
+      return static_cast<float>(value * sample.scale);
+    };
+    const Point release{velocity(self.scroll_samples_[0], vx), velocity(self.scroll_samples_[1], vy)};
+    const auto state = gtk_event_controller_get_current_event_state(GTK_EVENT_CONTROLLER(controller));
+    self.SendScroll({self.last_pointer_position_, 0.0F, 0.0F, TranslateModifiers(state),
+                     ScrollInputKind::Gesture, ScrollPhase::End, release});
   }
 
   Point GestureCenter(GtkGesture* gesture) const noexcept {
@@ -3309,12 +3397,11 @@ private:
   GtkWindow* window_ = nullptr;
   GtkWidget* drawing_area_ = nullptr;
   GtkWidget* input_area_ = nullptr;
-  bool touchpad_scroll_active_ = false;
   GdkToplevel* toplevel_ = nullptr;
   LinuxRenderer renderer_;
   LinuxTextInput text_input_;
+  std::unique_ptr<LinuxExternalDrop> external_drop_;
   std::unique_ptr<LinuxPlatformViews> platform_views_;
-  std::unique_ptr<LinuxFileDrop> file_drop_;
   FrameCoordinator frame_coordinator_;
   const RenderFrame* committed_frame_ = nullptr;
   std::uint64_t capture_revision_ = 0;
@@ -3350,6 +3437,8 @@ private:
   // Shared pointer routing only republishes changed requests, so retain the cursor hidden by resize feedback.
   PointerCursorKind requested_pointer_cursor_ = PointerCursorKind::Default;
   bool pointer_inside_ = false;
+  std::array<ScrollSample, 2> scroll_samples_{};
+  bool scroll_gesture_ = false;
   bool zoom_active_ = false;
   bool rotate_active_ = false;
   bool transform_consumed_ = false;
@@ -3549,7 +3638,7 @@ ApplicationActivation ParseLinuxApplicationActivation(std::span<const std::strin
       if (!stat.Succeeded() || stat.Value().type != FileType::File) {
         return LaunchActivation{};
       }
-      std::optional<FileReference> reference = MakeLinuxFileReference(*file, false, true);
+      std::optional<FileReference> reference = MakeLinuxFileReference(*file);
       if (!reference.has_value()) {
         return LaunchActivation{};
       }

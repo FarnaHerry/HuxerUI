@@ -6,13 +6,19 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string>
 #include <type_traits>
 #include <typeindex>
 #include <utility>
+#include <vector>
 
 #include <huxerui/event.h>
+#include <huxerui/file.h>
 #include <huxerui/layout.h>
 #include <huxerui/modifier.h>
+#include <huxerui/stream.h>
+#include <huxerui/task.h>
+#include <huxerui/transfer.h>
 
 namespace huxerui {
 
@@ -177,11 +183,14 @@ struct DropEvent {
 struct DragDropResult {
   /// Latest source-window snapshot. Platform drag transport may provide no further source positions.
   DragEvent drag;
-  /// Whether a compatible target received the drop.
+  /// Whether a typed target received the drop or the host accepted the external offer.
   bool dropped = false;
-  /// Whether the platform confirmed that an application-scoped mouse drag ended outside the application's windows.
+  /// Whether the platform confirmed a release outside the application's windows.
   /// Always false after a successful drop or when the platform cannot confirm the release location.
   bool released_outside_application = false;
+  /// The host reported acceptance of the external offer outside typed routing. Implies dropped, but does not
+  /// guarantee that the destination has finished reading or that a deferred export succeeded.
+  bool dropped_externally = false;
 
   bool operator==(const DragDropResult&) const = default;
 };
@@ -204,8 +213,24 @@ struct DropEvents {
   struct Dropped : Event<void(const T&, const DropEvent&)> {};
 };
 
+/// One ordinary file generated on demand for a system drag. No file is needed for typed drops.
+/// A receiver can request contents before release or after the source view disappears.
+struct FilePromise {
+  /// A nonempty UTF-8 filename including any extension. The names `.` and `..` are reserved.
+  /// Path separators, NUL and `:` are invalid.
+  std::string name;
+  /// Optional MIME type without wildcards, such as `application/pdf`.
+  std::string mime_type;
+  /// Writing starts on the application thread. Move blocking work to a worker.
+  /// Write and close the supplied local destination before returning success. Do not retain the path.
+  /// Capture durable input because the host may request writes to multiple destinations.
+  /// The application task scope cancels pending writes at shutdown.
+  std::function<Task<IoResult<void>>(File destination)> write;
+};
+
 namespace detail {
 
+struct DragOffer;
 class DragSourceExtension;
 class DropTargetExtension;
 
@@ -220,7 +245,8 @@ struct DropTargetDispatch {
 
 } // namespace detail
 
-// Starts a typed drag-and-drop session after its DragGesture wins pointer ownership.
+/// Starts an in-app typed drag when its DragGesture wins pointer ownership.
+/// Use FromContent or FromFiles to publish a copy to the system. Scope controls only the in-app transfer.
 class DragSource {
 public:
   template <class T>
@@ -235,20 +261,61 @@ public:
             typeid(T), std::make_shared<const T>(std::move(payload)), std::move(preview), std::move(gesture)
         ) {}
 
+  /// Offers one selection to the system and the same immutable TransferItem to typed targets.
+  /// Hosts can publish a subset of its representations. Supply plain text as a fallback for HTML or a link.
+  /// @throws std::invalid_argument For invalid or empty content or an invalid gesture.
+  /// @throws std::length_error If a representation exceeds the supported size.
+  static DragSource FromContent(TransferItem item, DragGesture gesture = {});
+
+  /// Offers existing files or directories to the system for copying and the same vector to typed targets.
+  /// @throws std::invalid_argument If the vector is empty or the gesture is invalid.
+  static DragSource FromFiles(std::vector<File> files, DragGesture gesture = {});
+
+  /// Offers retained references where access can be transferred. The local payload is a vector of references.
+  /// @throws std::invalid_argument If the vector is empty or the gesture is invalid.
+  static DragSource FromFiles(std::vector<FileReference> files, DragGesture gesture = {});
+
+  /// Offers deferred files. The local payload is a vector of promises, without invoking their writers.
+  /// @throws std::invalid_argument If the vector is empty, the gesture is invalid, or a promise has an invalid
+  /// name or MIME type or lacks a writer.
+  static DragSource FromFiles(std::vector<FilePromise> files, DragGesture gesture = {});
+
   static const detail::ModifierDescriptor& Descriptor();
 
-  /// Selects the transfer scope. The default is Window. The active pointer sequence retains its original value.
+  /// Selects the typed transfer scope. The default is Window. The active pointer sequence retains its original value.
   /// @throws std::invalid_argument If scope is not a declared DragDropScope value.
   DragSource&& Scope(DragDropScope scope) &&;
+
+  /// Replaces the system offer with one selection without changing the typed payload, preview or scope.
+  /// Unsupported hosts or formats leave the typed drag available.
+  /// @throws std::invalid_argument For invalid or empty content.
+  /// @throws std::length_error If a representation exceeds the supported size.
+  DragSource&& OfferContent(TransferItem item) &&;
+
+  /// Adds or replaces the copy-only system offer without changing the typed payload or its scope.
+  /// Directories are single entries. Unsupported hosts or batches retain normal typed drag behavior.
+  /// @throws std::invalid_argument If the vector is empty.
+  DragSource&& OfferFiles(std::vector<File> files) &&;
+
+  /// Offers a nonempty batch of retained files or directories, subject to provider sharing permissions.
+  /// @throws std::invalid_argument If the vector is empty.
+  DragSource&& OfferFiles(std::vector<FileReference> files) &&;
+
+  /// Offers files to generate only when a system receiver requests their contents.
+  /// @throws std::invalid_argument For an empty batch, invalid name or MIME type, or missing writer.
+  DragSource&& OfferFiles(std::vector<FilePromise> files) &&;
 
 private:
   DragSource(std::type_index payload_type, std::shared_ptr<const void> payload, std::function<View()> preview,
              DragGesture gesture);
 
+  DragSource(std::shared_ptr<const detail::DragOffer> offer, DragGesture gesture);
+
   std::type_index payload_type_ = typeid(void);
   std::shared_ptr<const void> payload_;
   std::function<View()> preview_;
   DragGesture gesture_;
+  std::shared_ptr<const detail::DragOffer> offer_;
   DragDropScope scope_ = DragDropScope::Window;
 
   friend class detail::DragSourceExtension;

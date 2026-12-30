@@ -11,7 +11,6 @@
 #include <string_view>
 #include <vector>
 
-#include <huxerui/event.h>
 #include <huxerui/render_scene.h>
 #include <huxerui/window.h>
 
@@ -95,6 +94,38 @@ inline std::optional<std::string> StrictWideToUtf8(std::wstring_view text) {
   }
   return result;
 }
+
+#if !defined(HUXERUI_WINDOWS_7_COMPAT)
+class Win32ManipulationFrames final {
+public:
+  void Contact(double now) noexcept {
+    // SetContact can succeed before the viewport recognizes a gesture.
+    pending_until_ = now + 0.25;
+  }
+
+  void Activate() noexcept {
+    pending_until_ = 0.0;
+    active_ = true;
+  }
+
+  void Stop() noexcept {
+    pending_until_ = 0.0;
+    active_ = false;
+  }
+
+  bool NeedsFrame(double now) const noexcept {
+    return active_ || now < pending_until_;
+  }
+
+  bool SuppressWheel(INPUT_MESSAGE_DEVICE_TYPE device, bool control) const noexcept {
+    return active_ && device == IMDT_TOUCHPAD && !control;
+  }
+
+private:
+  double pending_until_ = 0.0;
+  bool active_ = false;
+};
+#endif
 
 struct Win32DamageRegion {
   bool full = false;
@@ -416,47 +447,6 @@ inline Rect Win32PixelRectToDips(const RECT& rect, float scale) noexcept {
 inline bool Win32RectCovers(const RECT& rect, const RECT& bounds) noexcept {
   return rect.left <= bounds.left && rect.top <= bounds.top && rect.right >= bounds.right &&
          rect.bottom >= bounds.bottom;
-}
-
-inline Point ResolveWin32DirectManipulationDelta(
-    float previous_tx, float previous_ty, float current_tx, float current_ty, float dpi_scale
-) noexcept {
-  constexpr float minimum_delta = 1.0e-4F;
-  if (!std::isfinite(previous_tx) || !std::isfinite(previous_ty) || !std::isfinite(current_tx) ||
-      !std::isfinite(current_ty) || !std::isfinite(dpi_scale) || dpi_scale <= 0.0F) {
-    return {};
-  }
-  const float delta_x = -(current_tx - previous_tx) / dpi_scale;
-  const float delta_y = -(current_ty - previous_ty) / dpi_scale;
-  if (!std::isfinite(delta_x) || !std::isfinite(delta_y)) {
-    return {};
-  }
-  return {
-      std::abs(delta_x) < minimum_delta ? 0.0F : delta_x,
-      std::abs(delta_y) < minimum_delta ? 0.0F : delta_y,
-  };
-}
-
-struct Win32WheelFallback {
-  ScrollInputKind kind = ScrollInputKind::Wheel;
-  float delta = 0.0F;
-};
-
-inline Win32WheelFallback ResolveWin32WheelFallback(
-    int raw_delta, bool from_touchpad, bool from_mouse, bool axis_touchpad_active, bool control_pressed
-) noexcept {
-  constexpr float wheel_notch_dips = 120.0F;
-  constexpr float touchpad_fallback_notch_dips = 60.0F;
-  if (raw_delta == 0) {
-    return {};
-  }
-  const bool sub_notch = (raw_delta % WHEEL_DELTA) != 0;
-  const bool touchpad = !control_pressed && (from_touchpad || sub_notch || (!from_mouse && axis_touchpad_active));
-  const float scale = (touchpad ? touchpad_fallback_notch_dips : wheel_notch_dips) / static_cast<float>(WHEEL_DELTA);
-  return {
-      touchpad ? ScrollInputKind::Touchpad : ScrollInputKind::Wheel,
-      static_cast<float>(raw_delta) * scale,
-  };
 }
 
 } // namespace huxerui::detail

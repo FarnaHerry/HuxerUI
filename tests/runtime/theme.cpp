@@ -196,6 +196,77 @@ TEST_CASE("Default scrolling and navigation match an explicit Huxer theme") {
   REQUIRE(NavigationStyle::Default() == ThemeDefinitionValue<NavigationStyle>(theme));
 }
 
+TEST_CASE("Huxer presentation motion follows the surface and respects reduced motion") {
+  for (auto spec : {HuxerLightThemeSpec(), HuxerDarkThemeSpec()}) {
+    const auto theme = HuxerThemeDefinition(spec);
+    const auto popup = ThemeDefinitionValue<PopupStyle>(theme);
+    REQUIRE(popup == PopupStyle::Default());
+    REQUIRE(popup.motion.has_value());
+    REQUIRE(popup.motion == ThemeDefinitionValue<MenuStyle>(theme).motion);
+    REQUIRE(popup.motion->enter == PresentationEffect{TweenSpec{0.19, spec.motion.enter}}
+                                       .Opacity(0.0F, TweenSpec{0.105, spec.motion.enter})
+                                       .Scale(0.96F));
+    REQUIRE(ThemeDefinitionValue<ToastStyle>(theme).motion->enter ==
+            PresentationEffect{spec.motion.responsive}.Opacity(0.0F, TweenSpec{0.11, spec.motion.enter})
+                .Offset({0.0F, 14.0F}));
+    REQUIRE(ThemeDefinitionValue<SnackBarStyle>(theme).motion->enter ==
+            PresentationEffect{spec.motion.gentle}.Opacity(0.0F, TweenSpec{0.13, spec.motion.enter})
+                .Offset({0.0F, 18.0F}));
+    const auto sheet = ThemeDefinitionValue<BottomSheetStyle>(theme);
+    const auto drawer = ThemeDefinitionValue<DrawerStyle>(theme);
+    REQUIRE(drawer.motion.has_value());
+    REQUIRE(drawer.motion->open == sheet.enter);
+    REQUIRE(sheet.hidden_opacity == 1.0F);
+    REQUIRE(sheet.scrim_motion.has_value());
+    REQUIRE(drawer.motion->scrim_motion == sheet.scrim_motion);
+    REQUIRE(ThemeDefinitionValue<DialogStyle>(theme).scrim_motion == sheet.scrim_motion);
+    REQUIRE(std::get<TweenSpec>(drawer.motion->close) == TweenSpec{0.21, spec.motion.exit});
+    REQUIRE(std::get<TweenSpec>(sheet.exit) == TweenSpec{0.215, spec.motion.exit});
+    REQUIRE(std::holds_alternative<SpringSpec>(sheet.settle_motion.value()));
+
+    spec.motion.reduced_motion = true;
+    const auto reduced = HuxerThemeDefinition(spec);
+    REQUIRE_FALSE(ThemeDefinitionValue<PopupStyle>(reduced).motion);
+    REQUIRE_FALSE(ThemeDefinitionValue<MenuStyle>(reduced).motion);
+    REQUIRE_FALSE(ThemeDefinitionValue<DialogStyle>(reduced).motion);
+    REQUIRE_FALSE(ThemeDefinitionValue<ToastStyle>(reduced).motion);
+    REQUIRE_FALSE(ThemeDefinitionValue<SnackBarStyle>(reduced).motion);
+    REQUIRE_FALSE(ThemeDefinitionValue<DrawerStyle>(reduced).motion);
+    const auto still = ThemeDefinitionValue<BottomSheetStyle>(reduced);
+    REQUIRE(std::holds_alternative<SnapSpec>(still.enter));
+    REQUIRE(std::holds_alternative<SnapSpec>(still.exit));
+    REQUIRE(std::holds_alternative<SnapSpec>(still.settle_motion.value()));
+  }
+  REQUIRE_FALSE(ThemeDefinitionValue<BottomSheetStyle>(MaterialThemeDefinition()).settle_motion);
+}
+
+TEST_CASE("Huxer menu, choice and tree rows share interaction feedback") {
+  for (const auto& theme : {HuxerThemeDefinition(), HuxerDarkThemeDefinition()}) {
+    const auto menu = ThemeDefinitionValue<MenuStyle>(theme);
+    const auto select = ThemeDefinitionValue<SelectStyle>(theme);
+    const auto combo = ThemeDefinitionValue<ComboBoxStyle>(theme);
+    const auto tree = ThemeDefinitionValue<TreeViewStyle>(theme);
+    REQUIRE(menu.separator_mode == MenuSeparatorMode::BetweenSections);
+    REQUIRE(menu.item_corner_radii == CornerRadii{8.0F});
+    REQUIRE(select.item_corner_radii == menu.item_corner_radii);
+    REQUIRE(combo.item_corner_radii == menu.item_corner_radii);
+    REQUIRE(tree.item_corner_radii == menu.item_corner_radii);
+    REQUIRE(select.item_indication == menu.item_indication);
+    REQUIRE(combo.item_indication == menu.item_indication);
+    REQUIRE(tree.indication == menu.item_indication);
+    REQUIRE(select.minimum_item_height == menu.minimum_item_height);
+    REQUIRE(combo.minimum_item_height == menu.minimum_item_height);
+    REQUIRE(combo.active_item_background == select.active_item_background);
+    REQUIRE(tree.active_background == select.active_item_background);
+    REQUIRE(tree.selected_background == select.selected_item_background);
+  }
+  const auto material = MaterialThemeDefinition();
+  REQUIRE(ThemeDefinitionValue<MenuStyle>(material).item_corner_radii == CornerRadii{});
+  REQUIRE(ThemeDefinitionValue<SelectStyle>(material).item_corner_radii == CornerRadii{});
+  REQUIRE(ThemeDefinitionValue<ComboBoxStyle>(material).item_corner_radii == CornerRadii{});
+  REQUIRE(ThemeDefinitionValue<TreeViewStyle>(material).item_corner_radii == CornerRadii{});
+}
+
 TEST_CASE("Huxer Design filters floating surfaces only and can switch to opaque materials") {
   for (const auto& spec : {HuxerLightThemeSpec(), HuxerDarkThemeSpec()}) {
     for (const bool glass : {true, false}) {
@@ -448,9 +519,8 @@ TEST_CASE("TestMaterialThemeDefinitionsAndIndication") {
   REQUIRE(dialog_style.minimum_width == 280.0F);
   REQUIRE(dialog_style.surface.shadow->spread == 0.0F);
   REQUIRE(dialog_style.motion.has_value());
-  REQUIRE(dialog_style.motion->initial_scale == 0.94F);
-  REQUIRE(std::get<TweenSpec>(dialog_style.motion->enter).duration == light.motion.normal);
-  REQUIRE(std::get<TweenSpec>(dialog_style.motion->exit).duration == light.motion.fast);
+  REQUIRE(dialog_style.motion->enter == PresentationEffect{TweenSpec{light.motion.normal}}.Opacity(0.0F).Scale(0.94F));
+  REQUIRE(dialog_style.motion->exit == PresentationEffect{TweenSpec{light.motion.fast}}.Opacity(0.0F).Scale(0.94F));
   REQUIRE(dialog_style.positive_action_indication.ripple.has_value());
   REQUIRE(dialog_style.positive_action_indication.ripple->color.red == light.colors.primary.red);
   REQUIRE(dialog_style.positive_action_indication.ripple->color.alpha < light.colors.primary.alpha);
@@ -461,9 +531,8 @@ TEST_CASE("TestMaterialThemeDefinitionsAndIndication") {
 
   const huxerui::PopupStyle popup_style = ThemeDefinitionValue<huxerui::PopupStyle>(definition);
   REQUIRE(popup_style.motion.has_value());
-  REQUIRE(popup_style.motion->initial_scale == 0.96F);
-  REQUIRE(std::get<TweenSpec>(popup_style.motion->enter).duration == light.motion.fast);
-  REQUIRE(std::get<TweenSpec>(popup_style.motion->exit).duration == light.motion.fast);
+  REQUIRE(popup_style.motion->enter == PresentationEffect{TweenSpec{light.motion.fast}}.Opacity(0.0F).Scale(0.96F));
+  REQUIRE(popup_style.motion->exit == PresentationEffect{TweenSpec{light.motion.fast}}.Opacity(0.0F).Scale(0.96F));
 
   const huxerui::MenuStyle menu_style = ThemeDefinitionValue<huxerui::MenuStyle>(definition);
   Color expected_material_shortcut = light.colors.on_surface_variant;
@@ -743,7 +812,10 @@ TEST_CASE("Open dialog theme refresh is atomic and preserves state focus and exi
     auto style = ThemeDefinitionValue<DialogStyle>(definition);
     style.scrim = dark ? dark_scrim : light_scrim;
     style.viewport_margin = dark ? 32.0F : 8.0F;
-    style.motion = PresentationMotion{.enter = TweenSpec{0.1}, .exit = TweenSpec{0.5}};
+    style.motion = PresentationMotion{
+        .enter = PresentationEffect{TweenSpec{0.1}}.Opacity(0.0F),
+        .exit = PresentationEffect{TweenSpec{0.5}}.Opacity(0.0F),
+    };
     definition.Set(style);
     return Theme {std::move(definition), Scope([&] { dialog = UseDialog(); return Text("root"); })};
   };
@@ -798,7 +870,7 @@ TEST_CASE("Theme updates preserve toast deadlines and a detached provider keeps 
   UiWindow window(SystemThemeApp, platform);
   window.SetWindowMetrics({.viewport = {320.0F, 240.0F}});
   window.BuildFrame();
-  toast->Show("deadline", ToastOptions{0.5});
+  const auto id = toast->Show("deadline", ToastOptions{0.5});
   window.BuildFrame();
   platform.AdvanceTime(0.3);
   platform.UpdateSystemThemeBrightness(ThemeBrightness::Dark);
@@ -811,6 +883,11 @@ TEST_CASE("Theme updates preserve toast deadlines and a detached provider keeps 
   REQUIRE(FindText(window.BuildFrame(), "deadline")->style.foreground == expected);
   platform.AdvanceTime(0.3);
   window.BuildFrame();
+  REQUIRE_FALSE(toast->Dismiss(id));
+  window.BuildFrame();
+  platform.AdvanceTime(0.06);
+  REQUIRE(FindText(window.BuildFrame(), "deadline") != nullptr);
+  SettlePresentation(platform, window, 0.07);
   REQUIRE(FindText(window.BuildFrame(), "deadline") == nullptr);
 }
 

@@ -7,8 +7,8 @@ Its purpose is to stop repeated audits and accidental re-submission of behavior 
 
 - Upstream remote: `upstream` (`https://github.com/HuxerUI/HuxerUI.git`).
 - Fork integration branch: `farna/main`.
-- Last merged upstream commit: `bc6d2e34` (`docs(readme): add Android Studio plugin support and update JetBrains links`).
-- Last audit date: 2026-12-15.
+- Last merged upstream commit: `7be80e97` (0.9.7), integrated on 2026-12-30.
+- Last full audit date: 2026-12-15.
 
 Line numbers and commit SHAs in this document are evidence at the baseline.
 Prefer symbol names and focused diff checks when the baseline moves.
@@ -39,7 +39,7 @@ When a fork-only capability creates the state, the fix belongs with that capabil
 | Linux custom-chrome resize hit area and directional cursor | `f38d5ec0` | Upstream has resize hit testing, directional cursors and the GTK resize request | Keep the original patch dropped; the narrow-band interaction override is listed below. |
 | Android whole-host default focus highlight | `97609cd8` | Upstream `platform/android/huxerui/src/main/java/org/huxerui/HuxerUIView.java` calls `setDefaultFocusHighlightEnabled(false)` on API 26 and later | Drop the patch. |
 | Redundant loose measurement of bounded grow children | `dce2a08b`, `c40a2da2` | Upstream `src/components/containers.cpp` already skips a grow child when `main` is bounded and `(!stretch || tight_cross)` | Drop both patches. |
-| Pager reverse-transition peer retention | `3e16bf4c` (pager hunk) | Upstream `784f99a6` keeps the previous destination visible when reversing an unfinished transition; the residual fork pager diff is touchpad paging only | Drop the shared fix. |
+| Pager reverse-transition peer retention | `3e16bf4c` (pager hunk) | Upstream `784f99a6` keeps the previous destination visible when reversing an unfinished transition | Drop the shared fix. |
 | Hidden virtual-subtree measurement invalidation | `3e16bf4c` (virtual-layout hunk) | Upstream `9f90e005` retains pending work inside unplaced subtrees; current `PropagateVirtualLayoutInvalidation` matches | Drop the shared fix. |
 | Drag preview grab-offset beyond viewport edges | `3e16bf4c` (drag-preview hunk) | Upstream `711a9eae` uses `LayerPlacementKind::Positioned` for preview placement; current fork has no residual `DragPreviewPlacement` difference | Drop the shared fix. |
 | Public paragraph layout | `554d9a54`, `TextParagraphLayout`, `TextMeasurer::LayoutText` | Upstream `1949e84e` added `TextLayout` and `TextMeasurer::CreateTextLayout`; the fork API and its module export were removed during merge `a559c788` | Do not reintroduce. The fork's `TextField::TextStyles` was removed separately; `TextField` uses the plain paragraph layout. |
@@ -67,6 +67,7 @@ When a fork-only capability creates the state, the fix belongs with that capabil
 | Android gradient brush paint alpha | `8801d089` | Upstream `5533aef8` (PR [#212](https://github.com/HuxerUI/HuxerUI/pull/212)) sets opaque paint alpha for gradient shaders and adds `verifyGradientBrushes` | Drop the fork duplicate; upstream now matches. |
 | Unkeyed sibling reconciliation across empty views | `ee17f64a` (reconciliation hunk) | Upstream `e7a35b69` (PR [#213](https://github.com/HuxerUI/HuxerUI/pull/213)) indexes mounted siblings independently of skipped empty `View` placeholders | Drop the fork duplicate; upstream now covers it. |
 | Context-menu-only view secondary click routing | `ee17f64a` (routing hunk) | Upstream `179cf421` (PR [#214](https://github.com/HuxerUI/HuxerUI/pull/214)) adds `BuildContextMenuRoute` for secondary clicks and context-menu queries without stealing primary click or wheel input | Adopted upstream `BuildContextMenuRoute` and tests. |
+| Desktop touchpad paging | `00caf9a0`, `0f81955b` | Upstream `de88c35d` handles `ScrollSource::Gesture` in `Pager` and distinguishes platform momentum in `tests/runtime/pager.cpp`. | Keep the downstream release thresholds and interrupted-settle behavior. |
 | Smooth Linux GTK4 scroll input | `b769ce37` (Linux hunk) | Upstream `d16fa699` (PR [#216](https://github.com/HuxerUI/HuxerUI/pull/216)) drops `GTK_EVENT_CONTROLLER_SCROLL_DISCRETE`, scales `GDK_SCROLL_UNIT_WHEEL` by `40.0F` DIPs, and forwards surface deltas directly | Adopted upstream `40.0F` wheel step while keeping fork-only touchpad paging kind/phase forwarding. |
 | Large backdrop Gaussian blur downsample pyramid | `e2f9108a`, `ee0ac8fb` | Upstream `9aca06fc` (PR [#221](https://github.com/HuxerUI/HuxerUI/pull/221)) adds the shared blur pyramid planner, Android/Linux/Windows pyramid paths, Windows validation tests, and HLSL initialization fix | Adopted upstream implementation and tests. |
 | mcpp native Linux distribution GTK support | `3c821746` | Upstream `43f6079f` (PR [#222](https://github.com/HuxerUI/HuxerUI/pull/222)) resolves host `pkg-config` for native host-sysroot builds and isolates default xlings `PKG_CONFIG_*` and library fallback checks | Adopted upstream `build.mcpp` checks and docs while keeping fork-only `x11` probing and `HUXERUI_LINUX_X11=1`. |
@@ -109,7 +110,6 @@ The list is a re-audit shortcut, not a roadmap or a promise to upstream every it
 | Windows application icon resource and handle lifetime | `bcead3fe`, `446a5a90` | Fork-only |
 | Window ownership and modality relationships | `6b34925e` and follow-up fixes | Fork-only capability |
 | Windowless startup (`AppOptions::create_initial_window`) | `a954965f`, `83617e66` | Fork-only capability |
-| Desktop touchpad paging | `00caf9a0` | Fork-only capability; Win32 `Win32DirectManipulation` unifies `Touchpad` scrolling and inertia with upstream `e9dc5af8` `TransformGesture` scaling. |
 | Unchanged-text measurement memo | `794c038`, `TextMeasurementMemo` | Removed in favor of upstream's platform paragraph cache (`ad28dd34`). Do not reintroduce a second cache layer at the mounted node. |
 | Pager release-distance and velocity thresholds | `329d75e2` | Fork-only interaction choice; the upstream author confirmed that configurable tuning will be opened later (2026-11-11). Do not submit a separate PR. |
 | Optional X11 linkage across CMake and mcpp | `ad73d2b7` | Fork-only Linux placement support. Pointer pass-through uses upstream GDK input regions. |
@@ -156,11 +156,10 @@ They are not upstream bug-fix candidates until that capability is proposed.
 
 | Area | Fork evidence | Why upstream cannot reach it |
 |---|---|---|
-| Pager interrupted-settle rebase | `00caf9a0` | `Pager` allows `Drag` only in `Stable` and `Dragging`, so a pointer drag cannot begin while `Animating`; upstream `ScrollSource` has no touchpad member |
+| Pager interrupted-settle rebase | `00caf9a0` | Upstream `Pager::UpdateAllowedSources` accepts `Drag` and `Gesture` only in `Stable` and `Dragging`. The fork also accepts `Gesture` once the settling animation has a layout. |
 | Pager Cancel target | `00caf9a0` | Cancel is handled only in `Dragging`, where `displayed_index_` always equals `behavior_.selected_index`, so both targets are equivalent |
 
-Continuous touchpad paging makes both states reachable in the fork.
-If that capability is proposed upstream, carry the rebase and Cancel fixes with it instead of opening standalone bug PRs.
+The fork allows a fresh gesture to reverse a settling transition. Any upstream proposal for this interaction should include both the rebase and Cancel handling.
 The mid-gesture disable fix was reachable upstream and merged as `acfb154b` (PR [#182](https://github.com/HuxerUI/HuxerUI/pull/182)); it is integrated through `d5c66a42`, so `dbc28f3c` remains only as history and the shared code matches upstream.
 
 ## Procedure for the next upstream merge

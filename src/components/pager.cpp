@@ -162,7 +162,7 @@ public:
   }
 
   void OnScrollActivity(ViewNode& node, const ScrollActivity& activity) override {
-    if ((activity.source != ScrollSource::Drag && activity.source != ScrollSource::Touchpad) ||
+    if ((activity.source != ScrollSource::Drag && activity.source != ScrollSource::Gesture) ||
         activity.axis != behavior_.axis) {
       return;
     }
@@ -190,9 +190,8 @@ public:
       return;
     }
     if (activity.phase == ScrollPhase::End && mode_ == Mode::Dragging) {
-      if (activity.source == ScrollSource::Touchpad) {
-        release_velocity_ = activity.release_velocity;
-      }
+      // Touch velocity reaches OnPreFling only after ancestors have taken their share.
+      if (activity.source == ScrollSource::Gesture) release_velocity_ = activity.release_velocity;
       mode_ = Mode::AwaitingCommit;
       proposal_emitted_ = false;
       detail::InternalAccess::RequestFrame(*mounted.ui_window);
@@ -329,9 +328,9 @@ private:
     Animating,
   };
 
-  static constexpr std::uint32_t DirectSourceMask() {
+  static constexpr std::uint32_t DragSourceMask() {
     return (1U << static_cast<std::uint32_t>(ScrollSource::Drag)) |
-           (1U << static_cast<std::uint32_t>(ScrollSource::Touchpad));
+           (1U << static_cast<std::uint32_t>(ScrollSource::Gesture));
   }
 
   void ConfigureScrollState(detail::MountedNode& node) {
@@ -350,9 +349,9 @@ private:
     std::uint32_t sources = 0U;
     if (behavior_.drag_enabled) {
       if (mode_ == Mode::Stable || mode_ == Mode::Dragging) {
-        sources = DirectSourceMask();
+        sources = DragSourceMask();
       } else if (mode_ == Mode::Animating && layout_ready_) {
-        sources = 1U << static_cast<std::uint32_t>(ScrollSource::Touchpad);
+        sources = 1U << static_cast<std::uint32_t>(ScrollSource::Gesture);
       }
     }
     node.scroll_state->allowed_sources = sources;

@@ -600,7 +600,7 @@ TEST_CASE("TestSelectionAreaTouchScrollRestoresMenuAndRetainsOffscreenSelection"
         SelectionArea(VirtualList(source->Count(), [source](std::size_t index) {
           return Text(source->BlockAt(index).text).SelectionBlock(source->IdAt(index)).Key(index);
         }).ItemExtent(20.0F).CacheExtent(0.0F).Controller(scroll)
-            .With(ScrollPhysics{.overscroll_enabled = false})).Source(source));
+            .With(ScrollPhysics{.overscroll = OverscrollMode::Disabled})).Source(source));
   };
   UiWindow runtime{DynamicSelectionApp, platform};
   runtime.SetWindowMetrics({.viewport = {300.0F, 160.0F}});
@@ -700,6 +700,34 @@ TEST_CASE("TestSelectionAreaTouchScrollRestoresMenuAndRetainsOffscreenSelection"
   REQUIRE(FindText(runtime.BuildFrame(), "Copy") != nullptr);
   REQUIRE(runtime.PerformTextEditingAction(TextEditingAction::Copy));
   REQUIRE(clipboard.text == expected_copy);
+}
+
+TEST_CASE("SelectionAreaCopyUsesInlineObjectPlainTextAndOmitsEmptyPlaceholders") {
+  TestPlatform platform;
+  MemoryClipboard clipboard;
+  platform.platform_clipboard = &clipboard;
+  const auto first_paragraph = AttributedText("Badge \uFFFC ready")
+      .WithInlineObjects({{.offset = 6, .width = 18.0F, .ascent = 12.0F, .descent = 4.0F}});
+  const auto second_paragraph = AttributedText("Formula \uFFFC done")
+      .WithInlineObjects({{.offset = 8, .width = 32.0F, .ascent = 14.0F, .descent = 4.0F, .plain_text = "a+b"}});
+  selection_test_root = [&]() -> View {
+    return SelectionArea {
+      Column {
+        Text(first_paragraph).LineHeight(LineHeight::Multiple(1.8F)),
+        Text(second_paragraph).LineHeight(LineHeight::Multiple(1.8F)),
+      },
+    };
+  };
+
+  UiWindow runtime(DynamicSelectionApp, platform);
+  runtime.SetWindowMetrics({.viewport = {260.0F, 160.0F}});
+  runtime.BuildFrame();
+  Pointer(runtime, PointerEventType::Down, 10.0F, 10.0F);
+  Pointer(runtime, PointerEventType::Up, 10.0F, 10.0F);
+
+  REQUIRE(runtime.PerformTextEditingAction(TextEditingAction::SelectAll));
+  REQUIRE(runtime.PerformTextEditingAction(TextEditingAction::Copy));
+  REQUIRE(clipboard.text == "Badge  ready\nFormula a+b done");
 }
 
 } // namespace huxerui::test

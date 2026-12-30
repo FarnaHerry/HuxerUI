@@ -32,6 +32,74 @@
 
 namespace huxerui::detail {
 
+bool LayerTransitionState::Advance(const FrameInfo& frame) {
+  if (!initialized_) {
+    visible_ = !target_visible || !enter_on_mount;
+    progress_.Set(visible_ ? 1.0F : 0.0F);
+    initialized_ = true;
+  }
+  if (visible_ != target_visible) {
+    visible_ = target_visible;
+    const float target = visible_ ? 1.0F : 0.0F;
+    const auto& timing = visible_ ? motion.enter : motion.exit;
+    // On reversal, keep the current geometry and controllers so different hidden endpoints cannot cause a jump.
+    // Retarget those controllers with the new direction's timing, falling back to its shared timing per property.
+    if (!running_) {
+      entering_ = visible_;
+      overrides_.clear();
+      for (const auto& track : timing.overrides_) {
+        overrides_.emplace_back(track.first, MotionController{progress_.Value()});
+      }
+      scrim_.reset();
+      if (scrim_motion) scrim_.emplace(progress_.Value());
+    }
+    progress_.AnimateTo(target, timing.animation_);
+    for (auto& [channel, controller] : overrides_) {
+      const auto it = std::ranges::find_if(timing.overrides_, [channel](const auto& t) { return t.first == channel; });
+      controller.AnimateTo(target, it == timing.overrides_.end() ? timing.animation_ : it->second);
+    }
+    if (scrim_) {
+      const auto& animation = scrim_motion ? (visible_ ? scrim_motion->enter : scrim_motion->exit) : timing.animation_;
+      ValidateTransitionTiming(animation, 0.0);
+      scrim_->AnimateTo(target, animation);
+    }
+    running_ = true;
+  }
+  if (!running_) return false;
+
+  running_ = progress_.Advance(frame).needs_frame;
+  for (auto& track : overrides_) running_ |= track.second.Advance(frame).needs_frame;
+  if (scrim_) running_ |= scrim_->Advance(frame).needs_frame;
+  if (!running_) {
+    if (visible_) {
+      enter_on_mount = false;
+    } else if (on_exit_complete) {
+      on_exit_complete();
+    }
+  }
+  return running_;
+}
+
+TransitionSample LayerTransitionState::Sample(const ViewNode& node, TransformOrigin origin) const {
+  if (!running_ && visible_) return {};
+  MotionTracks::Progress values;
+  values.fill(progress_.Value());
+  for (const auto& [channel, controller] : overrides_) values[channel] = controller.Value();
+  const auto& effect = Effect();
+  return effect.tracks_.Sample(node, progress_.Value(), values, effect.origin_.value_or(origin));
+}
+
+float LayerTransitionState::ScrimOpacity() const {
+  const float opacity = scrim_ ? scrim_->Value() : progress_.Value();
+  return std::clamp(opacity, 0.0F, 1.0F) * (1.0F - drag_fraction);
+}
+
+bool LayerTransitionState::FadesTogether() const {
+  // A shared fade must composite the surface and its scrim once, especially over translucent backgrounds.
+  return !scrim_ && Effect().tracks_.FadesFromZero() &&
+         std::ranges::none_of(overrides_, [](const auto& track) { return track.first == MotionTracks::Opacity; });
+}
+
 namespace {
 
 class CompositionFailure final : public std::exception {
@@ -244,71 +312,46 @@ public:
 
 struct LayerTransition {
   std::shared_ptr<LayerTransitionState> state;
+  std::optional<Color> scrim;
 
   static const ModifierDescriptor& Descriptor();
 };
 
 class LayerTransitionExtension final : public NodeExtension {
 public:
-  LayerTransitionExtension(huxerui::ViewNode& node, const LayerTransition& modifier) {
-    Update(node, modifier);
-  }
+  LayerTransitionExtension(ViewNode& node, const LayerTransition& modifier) { Update(node, modifier); }
 
-  void Update(huxerui::ViewNode&, const LayerTransition& modifier) {
-    if (state_ == modifier.state) {
-      return;
-    }
+  void Update(ViewNode&, const LayerTransition& modifier) {
     state_ = modifier.state;
-    initialized_ = false;
-    completion_sent_ = false;
+    scrim_ = modifier.scrim;
   }
 
-  FrameResult OnFrame(huxerui::ViewNode& node, const FrameInfo& frame) override {
-    if (!state_) {
-      return {};
+  FrameResult OnFrame(ViewNode& node, const FrameInfo& frame) override {
+    const bool running = state_->Advance(frame);
+    if (state_->FadesTogether()) {
+      auto& mounted = static_cast<MountedNode&>(node);
+      mounted.presentation.local_opacity *= std::clamp(state_->Progress(), 0.0F, 1.0F);
     }
-    if (!initialized_) {
-      if (state_->target_visible && state_->enter_on_mount) {
-        opacity_.Set(state_->hidden_opacity);
-        target_visible_ = false;
-      } else {
-        opacity_.Set(1.0F);
-        target_visible_ = true;
-      }
-      initialized_ = true;
-    }
-    if (target_visible_ != state_->target_visible) {
-      target_visible_ = state_->target_visible;
-      opacity_.AnimateTo(
-          target_visible_ ? 1.0F : state_->hidden_opacity,
-          target_visible_ ? state_->enter : state_->exit
-      );
-      if (target_visible_) {
-        completion_sent_ = false;
-      }
-    }
+    return {running};
+  }
 
-    auto& mounted = static_cast<MountedNode&>(node);
-    const MotionAdvanceResult result = opacity_.Advance(frame);
-    mounted.presentation.local_opacity *= opacity_.Value();
-    if (!result.needs_frame && !result.wake_after.has_value() && target_visible_) {
-      state_->enter_on_mount = false;
-    }
-    if (!result.needs_frame && !result.wake_after.has_value() && !target_visible_ && !completion_sent_) {
-      completion_sent_ = true;
-      if (state_->on_exit_complete) {
-        state_->on_exit_complete();
-      }
-    }
-    return {result.needs_frame, result.wake_after};
+  PaintInvalidation PrepareGeometry(ViewNode&, TextMeasurer&) override {
+    // The sheet updates its drag fraction after the layer's OnFrame. Read it here to paint the same frame.
+    auto color = scrim_;
+    if (color && !state_->FadesTogether()) color->alpha *= state_->ScrimOpacity();
+    if (color == painted_scrim_) return PaintInvalidation::None;
+    painted_scrim_ = color;
+    return PaintInvalidation::Content;
+  }
+
+  void PaintBehindContent(const ViewNode& node, PaintContext& context) const override {
+    if (painted_scrim_) context.DrawRect(node.Bounds(), *painted_scrim_);
   }
 
 private:
   std::shared_ptr<LayerTransitionState> state_;
-  MotionController opacity_;
-  bool initialized_ = false;
-  bool target_visible_ = false;
-  bool completion_sent_ = false;
+  std::optional<Color> scrim_;
+  std::optional<Color> painted_scrim_;
 };
 
 const ModifierDescriptor& LayerTransition::Descriptor() {
@@ -636,7 +679,6 @@ public:
     case LayerPlacementKind::Anchored: {
       // Layer anchors are captured in host-view coordinates. Safe-area padding establishes this layout's local
       // coordinate space, so subtract only the padding that LayoutNode adds back after placement.
-      child_size = context.Measure(child, inset_constraints);
       LayerAnchorSide side = placement.preferred_side;
       Rect anchor = placement.anchor;
       anchor.x -= layer_padding.left;
@@ -648,6 +690,13 @@ public:
       const float above = anchor.y - vertical_margin - gap;
       const float right = viewport_width - horizontal_margin - anchor_right - gap;
       const float left = anchor.x - horizontal_margin - gap;
+      Constraints anchored_constraints = inset_constraints;
+      if (placement.constrain_to_anchor_side &&
+          (side == LayerAnchorSide::Below || side == LayerAnchorSide::Above)) {
+        anchored_constraints.max_height =
+            std::min(anchored_constraints.max_height, std::max(0.0F, std::max(below, above)));
+      }
+      child_size = context.Measure(child, anchored_constraints);
       if (side == LayerAnchorSide::Below && child_size.height > below && above > below) {
         side = LayerAnchorSide::Above;
       } else if (side == LayerAnchorSide::Above && child_size.height > above && below > above) {
@@ -791,8 +840,8 @@ bool ForegroundPaintInputsEqual(const MountedNode& mounted, const ViewSpec& inco
 }
 
 bool LayoutInputsEqual(const MountedNode& mounted, const ViewSpec& incoming) {
-  return TextLayoutInputsEqual(mounted.text, mounted.properties.text_style.font,
-                               std::get<AttributedText>(incoming.text), incoming.properties.text_style.font) &&
+  return TextLayoutInputsEqual(mounted.text, mounted.properties.text_style,
+                               std::get<AttributedText>(incoming.text), incoming.properties.text_style) &&
          mounted.image_properties.LayoutEquals(incoming.image_properties) &&
          mounted.properties.LayoutEquals(incoming.properties) &&
          LayoutValuesEquivalent(mounted.layout_values, incoming.layout_values);
@@ -1251,7 +1300,7 @@ void InternalAccess::InvalidateTextMetrics(UiWindow& ui_window) {
 }
 #endif
 
-const ScrollPhysics& InternalAccess::DefaultScrollPhysics(const UiWindow& ui_window) noexcept {
+const ResolvedScrollPhysics& InternalAccess::DefaultScrollPhysics(const UiWindow& ui_window) noexcept {
   return ui_window.state_->default_scroll_physics_;
 }
 
@@ -1751,8 +1800,7 @@ void UiWindow::InitializeWindow(Runtime& application_runtime, ViewFactory conten
   ValidateViewportBreakpoints(application.options.viewport_breakpoints);
   const GestureSettings gesture_settings = GestureDefaults();
   detail::ValidateGestureSettings(gesture_settings);
-  const ScrollPhysics scroll_physics = ScrollDefaults();
-  detail::ValidateScrollPhysics(scroll_physics);
+  const auto scroll_physics = ResolvedScrollPhysics{}.With(ScrollDefaults());
   detail::ValidateWindowOptions(window_options);
   const WindowNativeCapabilities capabilities = NativeWindowCapabilities();
   if ((window_options.presentation == WindowPresentation::Utility && !capabilities.utility_presentation) ||
@@ -1793,7 +1841,7 @@ void UiWindow::InitializeWindow(Runtime& application_runtime, ViewFactory conten
     state_->app_resources_ = application_state->resources;
     state_->text_ = std::make_unique<TextInteraction>(*state_);
     state_->pointer_ = std::make_unique<PointerInteraction>(*state_);
-    state_->file_drop_ = std::make_unique<FileDropReceiver>(*state_);
+    state_->external_drop_ = std::make_unique<ExternalDropReceiver>(*state_);
     state_->semantics_ = std::make_unique<SemanticTree>(*state_);
     const ResourceConfiguration resource_configuration =
         configuration.value_or(state_->app_resources_->Configuration());
@@ -1890,7 +1938,6 @@ void UiWindow::RetireContent() noexcept {
   state_->keyboard_press_id_.reset();
   state_->back_target_.reset();
   state_->scroll_motion_active_ = false;
-  state_->touchpad_scroll_ = {};
   if (state_->window_service_ && !state_->retired_) {
     state_->window_service_->ClearHandlers();
   }
@@ -1903,11 +1950,9 @@ void UiWindow::RetireContent() noexcept {
   }
   state_->text_layout_cache_.clear();
   state_->text_layout_cache_bytes_ = 0;
-  if (state_->file_drop_) {
-    state_->file_drop_->DisconnectFileDrop();
-    if (state_->retired_) {
-      state_->file_drop_.reset();
-    }
+  if (state_->external_drop_) {
+    state_->external_drop_->DisconnectExternalDrop();
+    if (state_->retired_) state_->external_drop_.reset();
   }
   if (state_->text_) {
     state_->text_->HideTextSelectionOverlay();
@@ -1917,9 +1962,7 @@ void UiWindow::RetireContent() noexcept {
     } catch (...) {
     }
   }
-  if (state_->retired_) {
-    state_->text_.reset();
-  }
+  if (state_->retired_) state_->text_.reset();
   DeactivateExternalTextures(state_->committed_scene_snapshot_, state_->owner_.external_texture_frame_requester_);
   state_->committed_scene_snapshot_.clear();
   state_->has_committed_scene_snapshot_ = false;
@@ -2015,13 +2058,6 @@ void UiWindow::EndInteraction(detail::MountedNode& node, InteractionEvent::Type 
   UpdateInteraction(node, interaction, InteractionEvent{type, source, press_id, position});
 }
 
-void UiWindow::HandlePointerEvent(const PointerEvent& event) {
-  ExecutionGuard execution_guard(state_->execution_);
-  detail::TextInteraction::KeyboardDispatch keyboard_dispatch(*state_->text_);
-  state_->pointer_->HandlePointerEvent(event);
-  keyboard_dispatch.Finish();
-}
-
 void UiWindow::RequestKeyboard(bool show) {
   if (state_->focused_node_identity_) {
     state_->text_->RequestKeyboardForNode(*state_->focused_node_identity_, show);
@@ -2032,25 +2068,29 @@ bool UiWindow::HasContextMenuHandler(Point position) const {
   return state_->pointer_->HasContextMenuHandler(position);
 }
 
-bool UiWindow::HandleFileDragEntered(std::uint64_t session, FileDropOffer offer, Point position) {
+bool UiWindow::HandleExternalDragEntered(std::uint64_t session, ExternalDropOffer offer, Point position,
+                                         detail::DropFormats formats) {
   ExecutionGuard execution_guard(state_->execution_);
-  return state_->file_drop_->HandleFileDragEntered(session, std::move(offer), position);
+  return state_->external_drop_->HandleExternalDragEntered(session, std::move(offer), position, std::move(formats));
 }
 
-bool UiWindow::HandleFileDragMoved(std::uint64_t session, FileDropOffer offer, Point position) {
+bool UiWindow::HandleExternalDragMoved(std::uint64_t session, ExternalDropOffer offer, Point position,
+                                       detail::DropFormats formats) {
   ExecutionGuard execution_guard(state_->execution_);
-  return state_->file_drop_->HandleFileDragMoved(session, std::move(offer), position);
+  return state_->external_drop_->HandleExternalDragMoved(session, std::move(offer), position, std::move(formats));
 }
 
-void UiWindow::HandleFileDragExited(std::uint64_t session) {
+void UiWindow::HandleExternalDragExited(std::uint64_t session) {
   ExecutionGuard execution_guard(state_->execution_);
-  state_->file_drop_->HandleFileDragExited(session);
+  state_->external_drop_->HandleExternalDragExited(session);
 }
 
-bool UiWindow::HandleFileDrop(std::uint64_t session, FileDropOffer offer, Point position,
-                             detail::FileDropPreparation prepare) {
+bool UiWindow::HandleExternalDrop(std::uint64_t session, ExternalDropOffer offer, Point position,
+                                  detail::FileDropPreparation prepare, detail::ContentDropPreparation content,
+                                  detail::DropFormats formats) {
   ExecutionGuard execution_guard(state_->execution_);
-  return state_->file_drop_->HandleFileDrop(session, std::move(offer), position, std::move(prepare));
+  return state_->external_drop_->HandleExternalDrop(session, std::move(offer), position, std::move(prepare),
+                                                    std::move(content), std::move(formats));
 }
 
 void UiWindow::BuildSemantics() {
@@ -2157,6 +2197,9 @@ void UiWindow::RetireTaskScope(std::shared_ptr<detail::TaskScopeImpl> scope) noe
 }
 
 void UiWindow::CommitTaskScopes() noexcept {
+  for (const std::shared_ptr<detail::TaskScopeImpl>& scope : state_->retired_task_scopes_) {
+    detail::PrepareCloseTaskScope(scope);
+  }
   for (const std::shared_ptr<detail::TaskScopeImpl>& scope : state_->retired_task_scopes_) {
     detail::CloseTaskScope(scope);
   }
@@ -2361,76 +2404,7 @@ void UiWindow::RequestFrameAfter(double delay_seconds) {
   }
 }
 
-namespace {
-
-constexpr std::size_t TouchpadAxisIndex(Axis axis) noexcept {
-  return axis == Axis::Vertical ? 1U : 0U;
-}
-
-} // namespace
-
-void UiWindow::State::TouchpadAxisVelocitySamples::Record(double timestamp, float delta) noexcept {
-  if (!std::isfinite(timestamp) || !std::isfinite(delta)) {
-    return;
-  }
-  if (count > 0) {
-    auto& latest = samples[count - 1];
-    if (timestamp < latest.timestamp) {
-      count = 0;
-    } else if (timestamp == latest.timestamp) {
-      latest.delta += delta;
-      return;
-    }
-  }
-  if (count == samples.size()) {
-    std::move(samples.begin() + 1, samples.end(), samples.begin());
-    --count;
-  }
-  samples[count++] = {timestamp, delta};
-}
-
-float UiWindow::State::TouchpadAxisVelocitySamples::EstimateVelocity(double release_timestamp) const noexcept {
-  constexpr double window_seconds = 0.08;
-  constexpr double max_segment_seconds = 0.1;
-  constexpr double min_elapsed_seconds = 0.001;
-  if (count < 2 || !std::isfinite(release_timestamp)) {
-    return 0.0F;
-  }
-  const double release_age = release_timestamp - samples[count - 1].timestamp;
-  if (!std::isfinite(release_age) || release_age < 0.0 || release_age > window_seconds) {
-    return 0.0F;
-  }
-  const double cutoff = release_timestamp - window_seconds;
-  double weighted_delta = 0.0;
-  double weighted_time = 0.0;
-  for (std::size_t index = 1; index < count; ++index) {
-    const auto& previous = samples[index - 1];
-    const auto& current = samples[index];
-    if (current.timestamp < cutoff) {
-      continue;
-    }
-    const double elapsed = current.timestamp - previous.timestamp;
-    if (!std::isfinite(elapsed) || elapsed <= 0.0 || elapsed > max_segment_seconds) {
-      continue;
-    }
-    const double age = std::clamp(release_timestamp - current.timestamp, 0.0, window_seconds);
-    // Weight recent intervals higher without letting a single tiny trailing sample zero out a brisk flick.
-    const double weight = 0.5 + 0.5 * (1.0 - age / window_seconds);
-    weighted_delta += static_cast<double>(current.delta) * weight;
-    weighted_time += elapsed * weight;
-  }
-  if (!std::isfinite(weighted_delta) || !std::isfinite(weighted_time) || weighted_time < min_elapsed_seconds) {
-    return 0.0F;
-  }
-  const double velocity = weighted_delta / weighted_time;
-  return std::isfinite(velocity) ? static_cast<float>(velocity) : 0.0F;
-}
-
 void UiWindow::NotifyScrollActivity(detail::MountedNode& node, const ScrollActivity& activity) {
-  if (activity.source == ScrollSource::Touchpad && activity.phase == ScrollPhase::Update) {
-    auto& tracker = state_->touchpad_scroll_.samples[node.identity][TouchpadAxisIndex(activity.axis)];
-    tracker.Record(Now(), activity.delta);
-  }
   DispatchScrollActivity(node, activity);
   state_->text_->NotifyScrollActivity(node, activity);
   RequestFrame();
@@ -2673,7 +2647,7 @@ const FrameCommit& UiWindow::BuildFrame(FrameInfo frame) {
       ComposeLayers();
       RefreshInteractionTree();
     }
-    state_->file_drop_->AdvanceFileDrop(frame);
+    state_->external_drop_->AdvanceExternalDrop(frame);
     state_->text_->RefreshTextInputSession();
     HUXERUI_PROFILE_NEXT(profile_stage, Semantics);
     BuildSemantics();
@@ -2797,7 +2771,7 @@ const FrameCommit& UiWindow::BuildFrame(FrameInfo frame) {
   state_->text_->RefreshTextInputSession();
   state_->pointer_->AdvancePointerRecognition(frame.timestamp);
   state_->pointer_->AdvanceDragDrop(frame);
-  state_->file_drop_->AdvanceFileDrop(frame);
+  state_->external_drop_->AdvanceExternalDrop(frame);
   // Selection re-hits use the prepared geometry above; any new auto-scroll is realized by the following frame.
   state_->text_->AdvanceTextSelectionDrag(frame);
   // A completed long press can focus a client and change its selection. Resolve it before building the shared overlay
@@ -2860,6 +2834,7 @@ void UiWindow::UpdateWindowLifecycleState(WindowLifecycleState lifecycle_state) 
   state_->application_->RequireThread();
   if (state_->retired_) return;
   ExecutionGuard guard(state_->execution_);
+  if (lifecycle_state != WindowLifecycleState::Active) state_->pointer_->CancelScrollInput();
   state_->window_service_->UpdateLifecycleState(lifecycle_state);
 }
 
@@ -2881,6 +2856,7 @@ void UiWindow::UpdateWindowMinimized(bool minimized) {
   if (!IsInitialized()) return;
   state_->application_->RequireThread();
   ExecutionGuard guard(state_->execution_);
+  if (minimized) state_->pointer_->CancelScrollInput();
   state_->window_service_->UpdateMinimized(minimized);
 }
 
@@ -2950,6 +2926,7 @@ void UiWindow::RefreshInteractionTree() {
   const std::optional<std::uint64_t> previous_focus_identity =
       state_->focus_trap_stack_.empty() ? std::nullopt : std::optional{state_->focus_trap_stack_.back().identity};
   if (previous_focus_identity != focus_identity) {
+    state_->pointer_->CancelScrollInput();
     // Nested traps retain the focus that each one displaced so removing the topmost trap restores in stack order.
     const auto existing = focus_identity.has_value()
                               ? std::ranges::find(state_->focus_trap_stack_, *focus_identity, &FocusTrapFrame::identity)
@@ -3389,117 +3366,16 @@ void UiWindow::BindExtensions(detail::MountedNode& node) {
   }
 }
 
+void UiWindow::HandlePointerEvent(const PointerEvent& event) {
+  ExecutionGuard execution_guard(state_->execution_);
+  detail::TextInteraction::KeyboardDispatch keyboard_dispatch(*state_->text_);
+  state_->pointer_->HandlePointerEvent(event);
+  keyboard_dispatch.Finish();
+}
+
 Point UiWindow::HandleScrollInput(const ScrollInputEvent& event) {
   ExecutionGuard execution_guard(state_->execution_);
-  if (!state_->mounted_root_) {
-    return {};
-  }
-  if (!std::isfinite(event.position.x) || !std::isfinite(event.position.y) || !std::isfinite(event.delta_x) ||
-      !std::isfinite(event.delta_y)) {
-    throw std::invalid_argument("HuxerUI scroll input values must be finite");
-  }
-
-  auto& touchpad = state_->touchpad_scroll_;
-  const auto finish_touchpad = [&](ScrollPhase phase) {
-    if (!touchpad.active) {
-      return;
-    }
-    auto previous = std::exchange(touchpad, {});
-    const double timestamp = Now();
-    const auto finish_axis = [&](Axis axis, const std::vector<std::uint64_t>& identities) {
-      for (std::uint64_t identity : identities) {
-        detail::MountedNode* node = FindNode(*state_->mounted_root_, identity);
-        if (!node || !node->scroll_state) {
-          continue;
-        }
-        float velocity = 0.0F;
-        if (phase == ScrollPhase::End) {
-          if (const auto sample = previous.samples.find(identity); sample != previous.samples.end()) {
-            velocity = sample->second[TouchpadAxisIndex(axis)].EstimateVelocity(timestamp);
-          }
-        }
-        NotifyScrollNodeActivity(*node, axis, ScrollSource::Touchpad, phase, 0.0F, velocity);
-      }
-    };
-    finish_axis(Axis::Horizontal, previous.horizontal_nodes);
-    finish_axis(Axis::Vertical, previous.vertical_nodes);
-  };
-
-  const bool terminal_touchpad = event.kind == ScrollInputKind::Touchpad &&
-                                 (event.phase == ScrollInputPhase::End ||
-                                  event.phase == ScrollInputPhase::Cancel);
-  if (terminal_touchpad && !touchpad.active) {
-    return {};
-  }
-  if (touchpad.active && (event.kind == ScrollInputKind::Wheel || event.phase == ScrollInputPhase::Begin)) {
-    finish_touchpad(ScrollPhase::Cancel);
-  }
-
-  std::vector<detail::MountedNode*> route;
-  if (event.kind == ScrollInputKind::Touchpad && touchpad.active) {
-    detail::MountedNode* node = state_->mounted_root_.get();
-    for (std::size_t index = 0; index < touchpad.route.size(); ++index) {
-      const std::uint64_t identity = touchpad.route[index];
-      if (index != 0) {
-        const auto child = std::ranges::find_if(node->children, [identity](const auto& candidate) {
-          return candidate->identity == identity;
-        });
-        node = child == node->children.end() ? nullptr : child->get();
-      }
-      if (!node || node->identity != identity) {
-        finish_touchpad(ScrollPhase::Cancel);
-        return {};
-      }
-      route.push_back(node);
-    }
-  } else {
-    if (!BuildPointerRoute(*state_->mounted_root_, event.position, route) || route.empty() ||
-        route.back()->kind == detail::NodeKind::PlatformView) {
-      return {};
-    }
-    if (event.kind == ScrollInputKind::Touchpad) {
-      touchpad.active = true;
-      for (const detail::MountedNode* node : route) {
-        touchpad.route.push_back(node->identity);
-      }
-    }
-  }
-  detail::InteractionOriginScope interaction_origin(state_->current_interaction_origin_, event.position, true);
-  for (auto target = route.rbegin(); target != route.rend(); ++target) {
-    if ((*target)->interaction.enabled && HasEventBinding<ViewEvents::ScrollInput>((*target)->event_bindings)) {
-      if (EmitEvent<ViewEvents::ScrollInput>((*target)->event_bindings, event).value_or(false)) {
-        if (!terminal_touchpad) {
-          return {event.delta_x, event.delta_y};
-        }
-      }
-      break;
-    }
-  }
-
-  if (terminal_touchpad) {
-    finish_touchpad(event.phase == ScrollInputPhase::End ? ScrollPhase::End : ScrollPhase::Cancel);
-    return {};
-  }
-
-  Point consumed;
-  const auto apply_axis = [&](Axis axis, float delta) {
-    if (delta == 0.0F) {
-      return 0.0F;
-    }
-    for (detail::MountedNode* node : route) {
-      if (node->interaction.enabled && IsScrollContainer(*node) && node->scroll_state->Supports(axis)) {
-        StopScrollNodeMotion(*node, axis);
-      }
-    }
-    if (event.kind == ScrollInputKind::Touchpad) {
-      auto& active_nodes = axis == Axis::Horizontal ? touchpad.horizontal_nodes : touchpad.vertical_nodes;
-      return ApplyScrollTransaction(route, axis, delta, ScrollSource::Touchpad, &active_nodes);
-    }
-    return ApplyScrollTransaction(route, axis, delta, ScrollSource::Wheel);
-  };
-  consumed.x = apply_axis(Axis::Horizontal, event.delta_x);
-  consumed.y = apply_axis(Axis::Vertical, event.delta_y);
-  return consumed;
+  return state_->pointer_->HandleScrollInput(event);
 }
 
 bool UiWindow::HandleTransformInput(const TransformInputEvent& event) {
@@ -4013,11 +3889,10 @@ void UiWindow::ComposeLayers() {
         }
         const auto color = presentation.barrier_color.has_value() ? presentation.barrier_color
                                                                  : entry.options.barrier_color;
-        if (barrier && color.has_value()) {
-          result = std::move(result).With(Background{*color});
-        }
         if (entry.transition) {
-          result = std::move(result).With(LayerTransition{entry.transition});
+          result = std::move(result).With(LayerTransition{entry.transition, barrier ? color : std::nullopt});
+        } else if (barrier && color.has_value()) {
+          result = std::move(result).With(Background{*color});
         }
         return result;
       }).LayoutValue<LayerEntrySnapshotValue>(LayerEntrySnapshot{
@@ -4132,7 +4007,8 @@ bool UiWindow::Reconcile(std::unique_ptr<detail::MountedNode>& mounted, const st
     environment_transaction.emplace(*mounted->owned_environment, *incoming->local_environment, environment);
     mounted_environment = mounted->owned_environment;
   }
-  ViewSpec compiled = CompileViewSpec(*incoming, mounted_environment, *state_->app_resources_);
+  ViewSpec compiled = CompileViewSpec(*incoming, mounted_environment, *state_->app_resources_,
+                                      state_->default_scroll_physics_);
   if (environment_transaction.has_value()) {
     environment_transaction->Commit();
     environment_transaction.reset();
@@ -4145,6 +4021,10 @@ bool UiWindow::Reconcile(std::unique_ptr<detail::MountedNode>& mounted, const st
     disabled = previous;
   }
   bool layout_changed = !LayoutInputsEqual(*mounted, compiled);
+  if (layout_changed && mounted->paint_interception_cache) {
+    // Layout metadata can change a library's replacement without changing either original drawing.
+    mounted->paint_interception_cache->interceptor_id = 0;
+  }
   if (!ContentPaintInputsEqual(*mounted, compiled)) {
     mounted->content_paint_dirty = true;
   }
@@ -4215,7 +4095,8 @@ UiWindow::Mount(const std::shared_ptr<ViewSpec>& incoming, const std::shared_ptr
     owned_environment->parent_ = environment;
     mounted_environment = owned_environment;
   }
-  ViewSpec compiled = CompileViewSpec(*incoming, mounted_environment, *state_->app_resources_);
+  ViewSpec compiled = CompileViewSpec(*incoming, mounted_environment, *state_->app_resources_,
+                                      state_->default_scroll_physics_);
   auto mounted = std::make_unique<detail::MountedNode>();
   mounted->ui_window = this;
   mounted->identity = state_->next_node_identity_++;

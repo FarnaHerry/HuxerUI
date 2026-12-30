@@ -12,6 +12,7 @@
 #include <typeindex>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include <huxerui/color.h>
 #include <huxerui/event.h>
@@ -37,7 +38,8 @@ namespace detail {
 struct AnchoredPresentation;
 struct DragSourceCapability;
 struct DropTargetCapability;
-struct FileDropTargetCapability;
+struct ExternalDropTargetCapability;
+struct PaintInterception;
 struct ViewHandleBinding;
 class GestureRecognizer;
 struct InternalAccess;
@@ -57,6 +59,60 @@ struct FrameInfo {
   bool reduced_motion = false;
 
   bool operator==(const FrameInfo&) const = default;
+};
+
+/// Provides lazy access to one target's original drawings and records their replacements.
+///
+/// The context and all references it returns are borrowed for one NodeExtension::InterceptPaint() call.
+/// UiWindow finishes each replacement automatically. Balance all clips and transforms before returning.
+/// Mixing subtree and phase replacements or replacing after successful reuse throws std::logic_error.
+class PaintInterceptContext {
+public:
+  PaintInterceptContext(const PaintInterceptContext&) = delete;
+  PaintInterceptContext& operator=(const PaintInterceptContext&) = delete;
+
+  /// Returns the node declaring the active interceptor, which can be an ancestor of the target.
+  const ViewNode& Root() const noexcept;
+
+  /// Returns true on first use, when the interceptor changes, or when original paint or local layout is invalidated.
+  /// Movement alone can change window coordinates while leaving the original drawing valid.
+  /// Check library-specific settings separately before reusing derived data in ViewNode::Cache().
+  bool IsSourceDirty() const noexcept;
+
+  /// Returns the original content, including background decorations and behind-content extensions.
+  const Drawing& OriginalContent();
+
+  /// Returns the original foreground, including the surface border, above-content extensions, and focus ring.
+  const Drawing& OriginalForeground();
+
+  /// Returns displayed line rectangles in the command's coordinate system before surrounding transforms and clips.
+  /// @param drawing A drawing borrowed from OriginalContent() or OriginalForeground().
+  /// @param command_index Index of a DrawTextCommand in drawing.Commands().
+  /// @throws std::invalid_argument if the drawing or command does not meet these requirements.
+  std::vector<Rect> TextLineBounds(const Drawing& drawing, std::size_t command_index);
+
+  /// Starts or resumes a replacement before the children. An empty recording clears the content.
+  PaintContext& ReplaceContent();
+
+  /// Starts or resumes a replacement after the children. An empty recording clears the foreground.
+  PaintContext& ReplaceForeground();
+
+  /// Replaces both phases and all descendant drawing with one target-local recording, preserving mounted state.
+  PaintContext& ReplaceSubtree();
+
+  /// Tries to reuse the current target node's last committed paint result after interception.
+  /// This preserves the final content and foreground drawings and whether to visit the children.
+  /// Check your own settings and animation state first. Return from InterceptPaint() immediately on success.
+  /// @return false if IsSourceDirty() is true, otherwise true.
+  /// @throws std::logic_error if a replacement has already started.
+  bool TryReuse();
+
+private:
+  explicit PaintInterceptContext(detail::PaintInterception& paint) : paint_(paint) {}
+
+  detail::PaintInterception& paint_;
+
+  friend struct detail::PaintInterception;
 };
 
 /// Adds retained lifecycle, input, semantics, or paint behavior to one mounted View node.
@@ -96,6 +152,16 @@ public:
     Foreground,
     /// Invalidates both retained drawings.
     Both,
+  };
+
+  /// Selects the targets of InterceptPaint(). The last applicable modifier wins independently for each target.
+  enum class PaintScope {
+    /// Leave any inherited or previously selected interceptor in place.
+    None,
+    /// Intercept only the declaring node.
+    Self,
+    /// Intercept the declaring node and each descendant until locally overridden.
+    Subtree,
   };
 
   /// Supplies the current presentation transform and follow-up scheduling from OnFrame().
@@ -245,10 +311,20 @@ public:
     return false;
   }
 
-  /// Records node-local paint commands after the background and before the border, content, and descendants.
+  /// Returns the interception scope for this extension. Ordinary paint callbacks always remain node-local.
+  virtual PaintScope PaintInterceptScope() const noexcept {
+    return PaintScope::None;
+  }
+
+  /// Inspects or replaces one target's drawings on its owning UI thread after layout.
+  /// Leaving a phase untouched preserves its original drawing. Interceptors never chain.
+  /// Use the target's Cache() for derived geometry and InvalidateInterceptedPaint() for animation updates.
+  virtual void InterceptPaint(ViewNode&, PaintInterceptContext&) const {}
+
+  /// Records node-local paint commands after the background and before content, descendants, and the border.
   virtual void PaintBehindContent(const ViewNode&, PaintContext&) const {}
 
-  /// Records node-local paint commands after content and descendants and before the framework focus ring.
+  /// Records node-local paint commands after content, descendants, and the border, before the focus ring.
   virtual void PaintAboveContent(const ViewNode&, PaintContext&) const {}
 
 protected:
@@ -292,6 +368,16 @@ protected:
     }
   }
 
+  /// Reconsiders output for all targets of this interceptor without invalidating their original paint.
+  /// Call on the owning UI thread when settings or animation change. Outside a frame this also requests a frame.
+  void InvalidateInterceptedPaint() {
+    ++interceptor_revision_;
+    if (invalidate_paint_) {
+      // Request the same frame as an ordinary invalidation without dirtying either original phase.
+      invalidate_paint_(PaintInvalidation::None);
+    }
+  }
+
   /// Invalidates semantics after extension-owned accessible state changes.
   void InvalidateSemantics() {
     if (invalidate_semantics_) {
@@ -325,7 +411,7 @@ private:
 
   virtual const detail::DropTargetCapability* GetDropTargetCapability() const noexcept;
 
-  virtual const detail::FileDropTargetCapability* GetFileDropTargetCapability() const noexcept;
+  virtual const detail::ExternalDropTargetCapability* GetExternalDropTargetCapability() const noexcept;
 
   void BindEvents(const detail::EventBindings& bindings) {
     event_bindings_ = &bindings;
@@ -345,12 +431,19 @@ private:
 
   // The owner outlives its extensions; reconciliation replaces the map's contents, not the map itself.
   const detail::EventBindings* event_bindings_ = nullptr;
+
+  // Assigned on first use so cached targets can distinguish replacement extensions even at the same address.
+  std::uint64_t interceptor_id_ = 0;
+  // Advances independently of the target's original drawing revisions.
+  std::uint64_t interceptor_revision_ = 0;
+
   std::function<void(PaintInvalidation)> invalidate_paint_;
   std::function<void()> invalidate_semantics_;
   std::function<void(bool)> request_keyboard_;
 
   friend class UiWindow;
   friend struct detail::InternalAccess;
+  friend struct detail::PaintInterception;
 };
 
 namespace detail {
@@ -751,18 +844,85 @@ struct Background {
 
 /// Paints a border inside a View's resolved bounds and corner shape.
 ///
+/// Borders paint in the foreground above the View's content and clipped descendants, below any FocusRing, and do not
+/// inset child layout. Uniform widths stroke the resolved rounded outline; per-edge widths draw each positive edge
+/// inside the resolved corner shape.
 /// @code
-/// Text("Outlined").With(Border{.color = Color::Rgb(100, 110, 130), .width = 1.0F});
+/// Text("Outlined").With(Border(Color::Rgb(100, 110, 130), 1.0F));
+/// Column {Text("Quote")}.With(Border::Left(Color::Rgb(59, 130, 246), 3.0F), Padding(12.0F));
 /// @endcode
 struct Border {
+  /// Creates an empty border with zero width on every edge.
+  constexpr Border() noexcept = default;
+
+  /// Creates a 1-DIP uniform border on every edge.
+  constexpr explicit Border(Color border_color) noexcept
+      : color(border_color), widths(EdgeInsets::All(1.0F)) {}
+
+  /// Creates a uniform border on every edge.
+  constexpr Border(Color border_color, float border_width) noexcept
+      : color(border_color), widths(EdgeInsets::All(border_width)) {}
+
+  /// Creates a border with independently configured edge widths.
+  constexpr Border(Color border_color, EdgeInsets edge_widths) noexcept
+      : color(border_color), widths(edge_widths) {}
+
+  /// Creates a top-only border.
+  static constexpr Border Top(Color border_color, float border_width = 1.0F) noexcept {
+    return Border(border_color, EdgeInsets{.top = border_width});
+  }
+
+  /// Creates a right-only border.
+  static constexpr Border Right(Color border_color, float border_width = 1.0F) noexcept {
+    return Border(border_color, EdgeInsets{.right = border_width});
+  }
+
+  /// Creates a bottom-only border.
+  static constexpr Border Bottom(Color border_color, float border_width = 1.0F) noexcept {
+    return Border(border_color, EdgeInsets{.bottom = border_width});
+  }
+
+  /// Creates a left-only border.
+  static constexpr Border Left(Color border_color, float border_width = 1.0F) noexcept {
+    return Border(border_color, EdgeInsets{.left = border_width});
+  }
+
+  /// Creates equal left and right borders.
+  static constexpr Border Horizontal(Color border_color, float border_width = 1.0F) noexcept {
+    return Border(border_color, EdgeInsets{.right = border_width, .left = border_width});
+  }
+
+  /// Creates equal top and bottom borders.
+  static constexpr Border Vertical(Color border_color, float border_width = 1.0F) noexcept {
+    return Border(border_color, EdgeInsets{.top = border_width, .bottom = border_width});
+  }
+
   /// Returns the modifier descriptor used by View::With().
   static const detail::ModifierDescriptor& Descriptor();
 
-  /// Border color.
-  Color color;
+  /// Returns whether every edge uses the same width.
+  constexpr bool IsUniform() const noexcept {
+    return widths.top == widths.right && widths.top == widths.bottom && widths.top == widths.left;
+  }
 
-  /// Border width in logical pixels.
-  float width = 1.0F;
+  /// Returns whether at least one edge has a positive width and visible alpha.
+  constexpr bool IsVisible() const noexcept {
+    return color.alpha > 0.0F &&
+           (widths.top > 0.0F || widths.right > 0.0F || widths.bottom > 0.0F || widths.left > 0.0F);
+  }
+
+  /// Returns the largest configured edge width.
+  constexpr float MaxWidth() const noexcept {
+    const float horizontal = widths.left > widths.right ? widths.left : widths.right;
+    const float vertical = widths.top > widths.bottom ? widths.top : widths.bottom;
+    return horizontal > vertical ? horizontal : vertical;
+  }
+
+  /// Border color.
+  Color color{};
+
+  /// Per-edge border widths in logical pixels.
+  EdgeInsets widths{};
 
   bool operator==(const Border&) const = default;
 };

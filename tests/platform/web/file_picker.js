@@ -7,13 +7,13 @@ const source = fs.readFileSync(process.argv[2], "utf8");
 global.Emval = { toValue: (value) => value, toHandle: (value) => value };
 global.File = File;
 
-function embedded(name, parameters) {
-  const declaration = source.indexOf(", " + name + ",");
+function embedded(name, parameters, code = source) {
+  const declaration = code.indexOf(", " + name + ",");
   assert(declaration >= 0, name);
-  const start = source.indexOf(", {", declaration) + 3;
-  const end = source.indexOf("\n});", start);
+  const start = code.indexOf(", {", declaration) + 3;
+  const end = code.indexOf("\n});", start);
   assert(end > start, name);
-  return new Function(...parameters, source.slice(start, end));
+  return new Function(...parameters, code.slice(start, end));
 }
 
 const captureDrop = embedded("CaptureWebDroppedFiles", ["transfer_handle"]);
@@ -21,19 +21,6 @@ const droppedFile = new File(["payload"], "example.txt", { type: "text/plain" })
 const fileItem = {
   kind: "file", webkitGetAsEntry: () => ({ isFile: true }), getAsFile: () => droppedFile,
 };
-const capturedDrop = captureDrop({ items: [fileItem] });
-assert.equal(capturedDrop.error, false);
-assert.equal(capturedDrop.files[0], droppedFile);
-assert.equal(captureDrop({ items: [] }).error, true);
-assert.equal(captureDrop({ items: [{ kind: "string" }] }).error, true);
-assert.equal(captureDrop({ items: [{ ...fileItem, webkitGetAsEntry: undefined }] }).error, true);
-assert.equal(captureDrop({ items: [{ ...fileItem, getAsFile: () => null }] }).error, true);
-const rejectedDrop = captureDrop({ items: [fileItem, {
-  ...fileItem, webkitGetAsEntry: () => ({ isFile: false, isDirectory: true }),
-}] });
-assert.equal(rejectedDrop.error, true);
-assert.equal(rejectedDrop.files.length, 0);
-
 const helpers = embedded("CreateWebFileHelpers", [])();
 const createPicker = embedded("CreateWebPickerOperation", ["request_handle"]);
 const startPicker = embedded("StartWebPickerOperation", ["operation_handle", "native_handle", "helper_handle"]);
@@ -96,8 +83,12 @@ class DirectoryHandle {
   }
 }
 
-async function operation(handle, request, writable = true, canceled = false) {
-  const state = create({ handle, writable, entryKey: "test-root" });
+function operation(handle, request, writable = true, canceled = false) {
+  return run({ handle, writable, entryKey: "test-root" }, request, canceled);
+}
+
+async function run(source, request, canceled = false) {
+  const state = create(source);
   if (canceled) { cancel(state); }
   const result = new Promise((resolve) => { complete = resolve; });
   start(state, request, 1, helpers);
@@ -105,6 +96,60 @@ async function operation(handle, request, writable = true, canceled = false) {
 }
 
 (async () => {
+  const path = require("node:path");
+  const app = fs.readFileSync(path.join(path.dirname(process.argv[2]), "web_application.cpp"), "utf8");
+  const content = embedded("CaptureWebDropItem", ["handle", "requested", "link", "index", "limit"], app);
+  const image = new File([Uint8Array.of(1, 2, 3)], "photo.png", { type: "image/png" });
+  const transfer = {
+    types: ["Files", "text/plain", "text/html", "application/x-test"],
+    files: [image],
+    getData: (type) => ({ "text/plain": "示例", "application/x-test": "custom" })[type],
+  };
+  const requested = ["text/plain", "image/png", "application/x-test"];
+  const capturedItem = content(transfer, requested, "https://example.org", 0, 3);
+  transfer.getData = () => assert.fail("DataTransfer was accessed after drop");
+  const values = (await capturedItem.result).representations;
+  assert.deepEqual(values.map((v) => v.type), ["text/uri-list", "text/plain", "web application/x-test", "image/png"]);
+  assert.equal(new TextDecoder().decode(values[1].bytes), "示例");
+  assert.deepEqual([...values[3].bytes], [1, 2, 3]);
+  transfer.files.push(image);
+  const second = await content(transfer, requested, undefined, 1, 3).result;
+  assert.deepEqual(second.representations.map((v) => v.type), ["image/png"]);
+  assert.equal((await content(transfer, requested, undefined, 0, 2).result).error, 4);
+
+  const drop = (...items) => run(captureDrop({ items }), { kind: "drop" });
+  const folder = new DirectoryHandle("project");
+  const sub = await folder.getDirectoryHandle("子目录", { create: true });
+  sub.entries.set("note.txt", new FileHandle("note.txt", Uint8Array.of(42)));
+  const captured = [];
+  const handleItem = (handle) => ({
+    kind: "file",
+    getAsFileSystemHandle() { captured.push(handle.name); return Promise.resolve(handle); },
+  });
+  const pending = drop(handleItem(folder), fileItem, handleItem(new FileHandle("empty")));
+  assert.deepEqual(captured, ["project", "empty"]);
+  const batch = await pending;
+  assert.deepEqual(batch.value.map((item) => item.name), ["project", "example.txt", "empty"]);
+  assert(batch.value.every((item) => !item.canWrite));
+  assert.equal(batch.value[0].source.handle, folder);
+  assert.equal(batch.value[1].source.file, droppedFile);
+  const listing = await run(batch.value[0].source, { kind: "list" });
+  const child = (await run(listing.value[0].source, { kind: "list" })).value[0];
+  assert.equal(child.canWrite, false);
+  assert.deepEqual((await run(child.source, { kind: "read" })).value, Uint8Array.of(42));
+
+  const legacyFolder = { ...fileItem, webkitGetAsEntry: () => ({ isFile: false, isDirectory: true }) };
+  for (const items of [[], [{ kind: "string" }], [{ ...fileItem, webkitGetAsEntry: undefined }],
+      [{ ...fileItem, getAsFile: () => null }], [fileItem, legacyFolder]]) {
+    const rejected = await drop(...items);
+    assert.equal(rejected.errorCode, 6);
+    assert.equal(rejected.value, undefined);
+  }
+  folder.queryPermission = async () => "denied";
+  assert.equal((await drop(fileItem, handleItem(folder))).errorCode, 1);
+  const revoked = { kind: "file", getAsFileSystemHandle: async () => { throw new DOMException("", "NotFoundError"); } };
+  assert.equal((await drop(revoked)).errorCode, 0);
+
   const root = new DirectoryHandle("root");
   const bytes = Uint8Array.from({ length: 1024 * 1024 + 3 }, (_, index) => index % 251);
   const input = new FileHandle("source.bin", bytes);

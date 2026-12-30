@@ -25,7 +25,6 @@ class UiWindow;
 namespace huxerui::detail {
 
 struct MountedNode;
-
 struct UiExecutionState;
 
 struct PointerHoverState {
@@ -118,10 +117,48 @@ public:
   virtual const DragEvent& CurrentEvent() const noexcept = 0;
 };
 
+/// FromContent and FromFiles alias the immutable offer as the typed payload without copying it.
+struct DragOffer {
+  std::variant<TransferItem, std::vector<File>, std::vector<FileReference>, std::vector<FilePromise>> entries;
+
+  const TransferItem* Content() const noexcept {
+    return std::get_if<TransferItem>(&entries);
+  }
+
+  const std::vector<FilePromise>* Promises() const noexcept {
+    return std::get_if<std::vector<FilePromise>>(&entries);
+  }
+
+  /// Returns paths only if every entry has a local path. Never reads or copies file contents.
+  std::optional<std::vector<File>> LocalPaths() const;
+};
+
+/// Writes one promised file independently of its source view.
+class FilePromiseWriter final : public std::enable_shared_from_this<FilePromiseWriter> {
+public:
+  using Completion = std::function<void(std::optional<File>)>;
+
+  explicit FilePromiseWriter(FilePromise promise);
+  ~FilePromiseWriter();
+
+  /// Safe on provider threads. Requests without a destination share one staging write and cache success or failure.
+  /// Each supplied destination gets a separate write. The receiver owns it and the SDK never removes it.
+  void Request(Completion completion, std::optional<File> destination = {});
+
+private:
+  TaskScope tasks_;
+  FilePromise promise_;
+  std::optional<File> temporary_directory_;
+  std::optional<File> result_;
+  std::vector<Completion> waiting_;
+  bool finished_ = false;
+};
+
 struct DragSourceCapability {
   std::type_index payload_type = typeid(void);
   std::shared_ptr<const void> payload;
   std::function<View()> preview;
+  std::shared_ptr<const DragOffer> offer;
   DragDropScope scope = DragDropScope::Window;
 };
 
@@ -236,51 +273,87 @@ struct DragDropSession {
   std::shared_ptr<WindowDrag> window_drag{};
 };
 
-/// Retained native transport identity for one existing PointerSession, never a second recognizer or public payload.
-/// All operations run on the original application thread. Native completion after disconnection is harmless.
 /// Coordinates one recognized typed drag within the source Runtime after the platform takes over pointer delivery.
 /// The source PointerSession owns the drag. The platform retains the session identity, and HuxerUI keeps the payload.
+/// Deliver platform callbacks on the application thread after UiWindow::BeginApplicationDrag returns.
 class WindowDrag final : public std::enable_shared_from_this<WindowDrag> {
 public:
-  bool Move(UiWindow& window, Point position, bool moved = true);
+  ~WindowDrag() = default;
+
+  /// Lets a browser arm dragging on pointer down without accepting the gesture before dragstart.
+  static const TransferItem* PendingContent(UiWindow& window, std::int64_t pointer_id);
+
+  /// Joins a host-initiated lift to the original pointer recognizer without starting a second drag.
+  static std::shared_ptr<WindowDrag> Lift(UiWindow& window, std::int64_t pointer_id);
+
+  /// Reports whether the source is live and the drag can still accept receiver updates.
+  bool Active() const noexcept;
+
+  const std::shared_ptr<const DragOffer>& Offer() const noexcept { return offer_; }
+
+  bool CanCrossWindows() const noexcept { return can_cross_windows_; }
+
+  std::int64_t PointerId() const noexcept { return drag_.pointer_id; }
+
+  /// Updates the receiver on pointer enter or motion. Position is in the receiving window's logical coordinates.
+  /// Returns true when a compatible target accepts the payload at that position.
+  bool Move(UiWindow& window, Point position);
+
+  /// Clears the current receiver's preview and sends Exited to its active target if the receiver matches window.
+  /// The source session can continue in another window.
   void Leave(UiWindow& window);
+
+  /// Resolves the target again at the release position in the receiving window's logical coordinates.
+  /// On success, records the drop and withdraws the preview before delivering Dropped. Returns true once per drag.
   bool Drop(UiWindow& window, Point position);
-  /// Pass true for an explicit cancellation or platform failure. `released_outside_application` is true only when the
-  /// platform confirms the primary button was released outside the application's windows.
+
+  /// Ends platform delivery and completes the source session if it is still live. Duplicate completions are ignored.
+  /// Pass true for an explicit cancellation or platform failure. A normal release without a target reports
+  /// Ended with dropped set to false. Report a release outside the application only when the platform confirms it.
   void Finish(bool canceled, bool released_outside_application = false);
-  bool Active() const;
+
+  /// A system copy result can also describe our own typed drop. Never report both.
+  void FinishCopy();
+
   /// Registers a nonthrowing callback to stop platform delivery if HuxerUI cancels the drag before a drop commits.
-  void SetNativeCancel(std::function<void()> cancel);
   void SetPlatformCancel(std::function<void()> cancel);
 
 private:
-  WindowDrag(UiWindow& source, const DragSourceRecognitionState& recognition, const DragDropSession& session);
+  WindowDrag(const std::shared_ptr<UiExecutionState>& source, const DragDropSession& drag,
+             const DragSourceCapability& capability, std::shared_ptr<const Environment> environment);
 
-  void Refresh(bool moved, const FrameInfo* frame = nullptr);
+  bool UpdateReceiver(UiWindow& window, Point position, bool moved);
 
-  void Dispatch(UiWindow& window, const ActiveDropTarget& target, DropTargetDispatch::Function function, Point position);
+  void Advance(const FrameInfo& frame);
 
-  void Exit();
+  void Dispatch(UiWindow& window, const ActiveDropTarget& target, DropTargetDispatch::Function function);
 
   void ExitReceiver(bool notify);
 
   void Cancel() noexcept;
-  void Close();
 
+  void CancelAfterFailure() noexcept;
+
+  // The platform may retain the drag beyond either window's lifetime.
   std::weak_ptr<UiExecutionState> source_;
   std::weak_ptr<UiExecutionState> receiver_;
-  DragEvent source_event_;
-  std::type_index payload_type_ = typeid(void);
+  // Frozen at handoff for source events. Receiver events use position_ in the current receiver's coordinates.
+  DragEvent drag_;
+  std::type_index payload_type_;
   std::shared_ptr<const void> payload_;
+  std::shared_ptr<const DragOffer> offer_;
   std::function<View()> preview_;
   std::shared_ptr<const Environment> environment_;
-  Point preview_grab_offset_;
+  Point grab_offset_;
   Point position_;
   std::optional<ActiveDropTarget> target_;
   std::optional<LayerId> preview_layer_;
-  std::function<void()> cancel_native_;
+  std::function<void()> cancel_platform_;
+  bool lifted_ = false;
+  bool can_cross_windows_;
   bool active_ = true;
   bool dropped_ = false;
+  bool dropped_externally_ = false;
 
   friend class PointerInteraction;
 };
@@ -309,6 +382,17 @@ struct PointerSession {
   bool chorded = false;
   // Deactivation preserves the host pointer sequence without retaining any mounted output target.
   bool quarantined = false;
+};
+
+struct ScrollInputSession {
+  // Keep only the path to the deepest handler or container, so recycling an item does not end the gesture.
+  std::vector<std::uint64_t> path;
+  std::uint64_t handler = 0;
+  // Active containers need an End or Cancel for the current phase sequence.
+  std::array<std::vector<std::uint64_t>, 2> active_nodes;
+  // Each axis keeps its last consumer across Gesture End for optional platform momentum.
+  std::array<std::uint64_t, 2> momentum_targets{};
+  ScrollInputEvent last;
 };
 
 struct TransformInputSession {

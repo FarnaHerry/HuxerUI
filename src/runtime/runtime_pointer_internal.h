@@ -3,7 +3,6 @@
 #include <memory>
 #include <optional>
 #include <unordered_map>
-#include <vector>
 
 #include <huxerui/app.h>
 
@@ -16,6 +15,8 @@ public:
   explicit PointerInteraction(UiWindow::State& runtime_state) : runtime_state_(runtime_state) {}
 
   void HandlePointerEvent(const PointerEvent& event);
+
+  Point HandleScrollInput(const ScrollInputEvent& event);
 
   bool HandleTransformInput(const TransformInputEvent& event);
 
@@ -31,14 +32,15 @@ public:
 
   void ValidateTargets();
 
-  void DeactivateSubtree(const MountedNode& root);
+  void CancelScrollInput();
+
+  void DeactivateSubtree(MountedNode& root);
 
   void Disconnect() noexcept;
 
   void RefreshCursor();
 
 private:
-  void CompleteWindowDrag(WindowDrag& drag, bool canceled, bool dropped, bool released_outside_application = false);
   void HandlePointerDown(const PointerEvent& event);
 
   void HandlePointerMove(const PointerEvent& event, bool hover_moved);
@@ -83,7 +85,10 @@ private:
 
   void ApplyDragScroll(const PointerSession& session, ScrollRecognitionState& scroll, Point previous, Point position);
 
-  bool FinishDragScroll(ScrollRecognitionState& scroll, Axis axis, ScrollPhase phase);
+  bool FinishDragScroll(ScrollRecognitionState& scroll, Axis axis, ScrollPhase phase, float velocity = 0.0F);
+
+  void FinishScrollInput(ScrollInputSession& session, const ScrollInputEvent& event,
+                         const std::vector<MountedNode*>& route);
 
   bool TrackHoverPointer(const PointerEvent& event);
 
@@ -114,12 +119,15 @@ private:
 
   void CancelDragDrop(PointerSession& session, const DragEvent& drag);
 
+  void CompleteWindowDrag(const WindowDrag& drag, bool canceled, bool released_outside_application = false);
+
   UiWindow::State& runtime_state_;
   std::optional<PointerHoverState> pointer_hover_;
   PointerCursorKind pointer_cursor_kind_ = PointerCursorKind::Default;
   std::unordered_map<std::int64_t, PointerSession> pointer_sessions_;
+  std::shared_ptr<ScrollInputSession> scroll_input_;
   std::optional<TransformInputSession> transform_input_;
-  std::vector<std::weak_ptr<WindowDrag>> incoming_drags_;
+  std::weak_ptr<WindowDrag> incoming_drag_;
 
   friend class TextInteraction;
   friend class WindowDrag;

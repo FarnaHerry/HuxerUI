@@ -176,7 +176,7 @@ struct PlatformCommandContext {
   std::optional<bool> lto;
   /// Canonical target ABI names, or an empty list to preserve the native build defaults.
   std::vector<std::string> abis = {};
-  /// Explicit Linux or iOS package format override.
+  /// Explicit platform package format override.
   std::optional<std::string> package_format = std::nullopt;
   /// Whether to compile profiling support into the selected HuxerUI source build.
   bool profiling = false;
@@ -301,11 +301,11 @@ public:
 
   /// Plans platform-native packaging commands after a successful build.
   /// @param context Active package context.
-  /// @return Commands that produce the files returned by `PackageArtifacts()`.
+  /// @return Commands that stage or build the package before `PackageArtifacts()` runs.
   virtual std::vector<ProcessCommand> PackageCommands(const PlatformCommandContext& context) const;
 
-  /// Resolves files emitted by a successful platform build.
-  /// @param context Active build context.
+  /// Finalizes any remaining packaging work and collects the files to publish.
+  /// @param context Active package context after the packaging commands have completed.
   /// @return Source files and their package-relative destinations.
   virtual std::vector<PackageArtifact> PackageArtifacts(const PlatformCommandContext& context) const = 0;
 
@@ -357,6 +357,20 @@ std::vector<std::string_view> PlatformIds();
 
 namespace huxerui::cli::detail {
 
+/// Inputs used to assemble a styled macOS DMG containing `<Bundle>.app` and an `/Applications` link.
+struct MacOSDiskImageOptions {
+  /// Project root checked for optional `platform/macos/dmg-background.*` and `platform/macos/VolumeIcon.icns` assets.
+  std::filesystem::path project_root;
+  /// Staged `<Bundle>.app` directory to copy into the disk image.
+  std::filesystem::path bundle_path;
+  /// Output `.dmg` file path.
+  std::filesystem::path output_path;
+  /// Mounted Finder volume name and header title.
+  std::string volume_name;
+  /// Optional application version string displayed in the header pill badge.
+  std::string version = {};
+};
+
 /// Resolves one CLI spelling to a canonical ABI supported by the selected platform.
 std::string_view NormalizeTargetAbi(const PlatformDriver& platform, std::string_view abi);
 
@@ -388,6 +402,13 @@ std::vector<ProcessCommand> DesktopBuildCommands(const PlatformCommandContext& c
 /// Plans the shared CMake install staging commands used by desktop packages.
 std::vector<ProcessCommand> DesktopPackageStageCommands(
     const PlatformCommandContext& context, const std::filesystem::path& staging, std::string_view install_component);
+
+/// Validates a staged application and embeds its resources into a separate unsigned executable.
+PackageArtifact PackageWindowsExecutable(const std::filesystem::path& stage, const std::filesystem::path& program,
+                                         const std::filesystem::path& output);
+
+/// Creates a compressed UDZO macOS disk image with Retina background artwork, volume icon, and Finder layout metadata.
+PackageArtifact PackageMacOSDiskImage(const MacOSDiskImageOptions& options);
 
 /// Plans the CMake configure command that emits the app-side library graph.
 std::vector<ProcessCommand> LibraryGraphConfigureCommands(const PlatformCommandContext& context);

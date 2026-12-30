@@ -95,10 +95,25 @@ struct ElevationScheme {
   bool operator==(const ElevationScheme&) const = default;
 };
 
+/// Shared theme timings in seconds, easing curves and spring presets.
 struct MotionScheme {
+  /// Short interaction timing.
   double fast = 0.12;
+  /// Standard transition timing.
   double normal = 0.2;
+  /// Extended transition timing.
   double slow = 0.32;
+  /// Curve for changes between visible states.
+  TimingCurve standard = Easing::EaseInOut;
+  /// Deceleration for appearing content.
+  TimingCurve enter = CubicBezierCurve{0.2F, 0.0F, 0.0F, 1.0F};
+  /// Acceleration for disappearing content.
+  TimingCurve exit = CubicBezierCurve{0.4F, 0.0F, 1.0F, 1.0F};
+  /// Spring for large surfaces and drag recovery.
+  SpringSpec gentle{360.0F, 0.88F};
+  /// Spring for small controls and selection indicators.
+  SpringSpec responsive{460.0F, 0.80F};
+  /// Immediately resolve animations to their targets.
   bool reduced_motion = false;
 
   bool operator==(const MotionScheme&) const = default;
@@ -279,10 +294,24 @@ struct TreeViewStyle {
   Color selected_background = Color::Rgb(31, 111, 235, 0.14F);
   Color active_background = Color::Rgb(31, 111, 235, 0.08F);
   Color focus_indicator = Color::Rgb(31, 111, 235);
+  /// Draws the leading vertical focus indicator bar on the active row while the tree holds focus.
+  bool show_focus_indicator = true;
+  /// Color of hierarchical vertical indentation guide lines when `show_indent_guides` is enabled.
+  Color indent_guide = Color::Rgb(31, 35, 40, 0.14F);
+  /// Draws vertical indentation guide lines aligned beneath ancestor levels.
+  bool show_indent_guides = false;
   float item_extent = 32.0F;
+  /// Vertical gap in logical pixels placed between adjacent rows.
+  float item_spacing = 0.0F;
+  /// Horizontal inset in logical pixels applied to both sides of each row highlight box within the viewport.
+  float item_inset = 0.0F;
   float indentation = 20.0F;
   float indicator_size = 12.0F;
+  /// Reserves and renders the leading disclosure indicator column across tree rows.
+  bool show_disclosure = true;
   float item_padding = 8.0F;
+  /// Corner radii for row highlights and interaction feedback.
+  CornerRadii item_corner_radii{};
   TweenSpec disclosure_motion{0.12, Easing::EaseOut};
   std::optional<Indication> indication;
 
@@ -322,6 +351,8 @@ struct SelectStyle {
   float maximum_popup_height = 320.0F;
   float indicator_size = 16.0F;
   CornerRadii corner_radii{6.0F};
+  /// Corner radii for choice highlights and interaction feedback inside the popup.
+  CornerRadii item_corner_radii{};
   std::optional<Indication> indication;
   std::optional<Indication> item_indication;
 
@@ -508,6 +539,8 @@ struct ComboBoxStyle {
   EdgeInsets popup_padding;
   float minimum_item_height = 36.0F;
   float maximum_popup_height = 320.0F;
+  /// Corner radii for suggestion highlights and interaction feedback inside the popup.
+  CornerRadii item_corner_radii{};
   std::optional<Indication> item_indication;
 
   static ComboBoxStyle Default();

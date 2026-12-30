@@ -7,15 +7,47 @@
 #include <iterator>
 #include <stdexcept>
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+
 #include "template.h"
 
 namespace huxerui::cli {
 namespace {
 
+std::string_view MacOSPackageFormat(std::string_view package_format) noexcept {
+  return package_format.empty() ? "dmg" : package_format;
+}
+
+std::string_view MacOSPackageFormat(const PlatformCommandContext& context) noexcept {
+  return context.package_format ? MacOSPackageFormat(std::string_view(*context.package_format)) : "dmg";
+}
+
+std::filesystem::path MacOSPackageRoot(const PlatformCommandContext& context) {
+  return context.project_root / ".huxerui/package/macos" / context.profile;
+}
+
+std::string MacOSBundleName(std::string_view plan) {
+  if (plan.find("\"bundle\"") != std::string_view::npos) {
+    const std::filesystem::path bundle = detail::JsonString(plan, "bundle");
+    if (!bundle.filename().empty()) {
+      return bundle.filename().string();
+    }
+  }
+  return detail::JsonString(plan, "target") + ".app";
+}
+
 std::filesystem::path MacOSPackageArtifact(const PlatformCommandContext& context, std::string_view plan) {
+  const std::filesystem::path root = MacOSPackageRoot(context);
+  const std::string_view format = MacOSPackageFormat(context);
+  if (format == "app") {
+    return root / "staging" / MacOSBundleName(plan);
+  }
   const std::string target = detail::JsonString(plan, "target");
   const std::string version = detail::JsonString(plan, "version");
-  return context.project_root / ".huxerui/package/macos" / context.profile / (target + "-" + version + ".dmg");
+  const std::string_view extension = format == "zip" ? ".zip" : ".dmg";
+  return root / (target + "-" + version + std::string(extension));
 }
 
 class MacOSDriver final : public PlatformDriver {
@@ -67,8 +99,14 @@ public:
       checks.push_back(std::move(xcode));
     }
     if (request.operation == EnvironmentOperation::Package) {
-      checks.push_back(
-          detail::CheckTool("hdiutil", "hdiutil", FindExecutable("hdiutil").value_or(std::filesystem::path{})));
+      const std::string_view format = MacOSPackageFormat(request.package_format);
+      if (format == "dmg") {
+        checks.push_back(
+            detail::CheckTool("hdiutil", "hdiutil", FindExecutable("hdiutil").value_or(std::filesystem::path{})));
+      } else if (format == "zip") {
+        checks.push_back(
+            detail::CheckTool("ditto", "ditto", FindExecutable("ditto").value_or(std::filesystem::path{})));
+      }
     }
     return checks;
   }
@@ -122,8 +160,14 @@ public:
   }
 
   std::vector<ProcessCommand> BuildCommands(const PlatformCommandContext& context) const override {
-    if (context.package && SupportsCurrentHost() && !FindExecutable("hdiutil")) {
-      throw std::runtime_error("HuxerUI macOS packaging requires hdiutil on PATH");
+    if (context.package && SupportsCurrentHost()) {
+      const std::string_view format = MacOSPackageFormat(context);
+      if (format == "dmg" && !FindExecutable("hdiutil")) {
+        throw std::runtime_error("HuxerUI macOS packaging requires hdiutil on PATH");
+      }
+      if (format == "zip" && !FindExecutable("ditto")) {
+        throw std::runtime_error("HuxerUI macOS zip packaging requires ditto on PATH");
+      }
     }
     auto commands = detail::DesktopBuildCommands(context);
     if (!context.abis.empty()) {
@@ -141,33 +185,49 @@ public:
     return {{"open", {bundle}, context.project_root}};
   }
 
-  std::vector<PackageArtifact> PackageArtifacts(const PlatformCommandContext& context) const override {
-    const std::string plan = detail::ReadFile(detail::AppIntegrationPlan(context));
-    const std::filesystem::path artifact = MacOSPackageArtifact(context, plan);
-    return {{artifact, artifact.filename()}};
-  }
-
   std::vector<ProcessCommand> PackageCommands(const PlatformCommandContext& context) const override {
     const std::string plan = detail::ReadFile(detail::AppIntegrationPlan(context));
-    const std::string name = detail::JsonString(plan, "name");
     const std::string install_component = detail::JsonString(plan, "installComponent");
-    const std::filesystem::path artifact = MacOSPackageArtifact(context, plan);
-    const std::filesystem::path root = artifact.parent_path();
+    const std::filesystem::path root = MacOSPackageRoot(context);
     const std::filesystem::path staging = root / "staging";
     std::vector<ProcessCommand> commands =
         detail::DesktopPackageStageCommands(context, staging, install_component);
-    commands.push_back({"cmake", {"-E", "create_symlink", "/Applications", (staging / "Applications").string()}, root});
-    commands.push_back(
-        {"hdiutil",
-         {"create", "-volname", name, "-srcfolder", staging.string(), "-format", "UDZO", "-ov", artifact.string()},
-         root});
+    if (MacOSPackageFormat(context) == "zip") {
+      const std::filesystem::path artifact = MacOSPackageArtifact(context, plan);
+      const std::filesystem::path bundle = staging / MacOSBundleName(plan);
+      commands.push_back({"cmake", {"-E", "rm", "-f", artifact.string()}, root});
+      commands.push_back(
+          {"ditto", {"-c", "-k", "--sequesterRsrc", "--keepParent", bundle.string(), artifact.string()}, root});
+    }
     return commands;
+  }
+
+  std::vector<PackageArtifact> PackageArtifacts(const PlatformCommandContext& context) const override {
+    const std::string plan = detail::ReadFile(detail::AppIntegrationPlan(context));
+    const std::filesystem::path artifact = MacOSPackageArtifact(context, plan);
+    if (MacOSPackageFormat(context) == "dmg") {
+      const std::filesystem::path root = MacOSPackageRoot(context);
+      return {detail::PackageMacOSDiskImage({
+          context.project_root,
+          root / "staging" / MacOSBundleName(plan),
+          artifact,
+          detail::JsonString(plan, "name"),
+          detail::JsonString(plan, "version"),
+      })};
+    }
+    return {{artifact, artifact.filename()}};
   }
 };
 
 } // namespace
 
 namespace detail {
+
+#if !(defined(__APPLE__) && TARGET_OS_OSX)
+PackageArtifact PackageMacOSDiskImage(const MacOSDiskImageOptions&) {
+  throw std::runtime_error("HuxerUI macOS DMG packaging requires a macOS host");
+}
+#endif
 
 const PlatformDriver& MacOSPlatformDriver() noexcept {
   static const MacOSDriver driver;

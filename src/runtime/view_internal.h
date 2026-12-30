@@ -24,6 +24,7 @@
 #include <huxerui/modifier.h>
 #include <huxerui/platform_registry.h>
 #include <huxerui/resource.h>
+#include <huxerui/scroll.h>
 #include <huxerui/view.h>
 
 #include "semantics_internal.h"
@@ -45,6 +46,21 @@ struct TextMeasurerService {
 #if defined(__EMSCRIPTEN__) || (defined(__linux__) && !defined(__ANDROID__))
   std::shared_ptr<CompositionDependency> dependency;
 #endif
+};
+
+struct ResolvedScrollPhysics {
+  bool fling_enabled = true;
+  ScrollDecay decay = ScrollDecay::Exponential();
+  float minimum_fling_velocity = 40.0F;
+  float maximum_fling_velocity = 6000.0F;
+  OverscrollMode overscroll = OverscrollMode::DragOnly;
+  float overscroll_resistance = 0.45F;
+  float maximum_overscroll = 96.0F;
+  float overscroll_settle_rate = 18.0F;
+
+  ResolvedScrollPhysics With(const ScrollPhysics& overrides) const;
+
+  bool operator==(const ResolvedScrollPhysics&) const = default;
 };
 
 struct ScrollBarBinding {
@@ -210,7 +226,8 @@ struct ViewProperties {
   // New property fields must participate in every projection whose stage reads them.
   bool LayoutEquals(const ViewProperties& other) const {
     return padding == other.padding && safe_area_padding == other.safe_area_padding && frame == other.frame &&
-           text_style.font == other.text_style.font && text_layout_options == other.text_layout_options &&
+           text_style.font == other.text_style.font && text_style.line_height == other.text_style.line_height &&
+           text_layout_options == other.text_layout_options &&
            text_line_limit == other.text_line_limit && text_overflow == other.text_overflow &&
            spacing == other.spacing && main_axis_alignment == other.main_axis_alignment &&
            cross_axis_alignment == other.cross_axis_alignment && horizontal_alignment == other.horizontal_alignment &&
@@ -218,18 +235,34 @@ struct ViewProperties {
   }
 
   bool ContentPaintEquals(const ViewProperties& other) const {
-    const bool same_disabled = disabled_surface == other.disabled_surface ||
-        (disabled_surface && other.disabled_surface && *disabled_surface == *other.disabled_surface);
+    const bool same_disabled =
+        disabled_surface == other.disabled_surface ||
+        ((disabled_surface ? disabled_surface->background : std::nullopt) ==
+             (other.disabled_surface ? other.disabled_surface->background : std::nullopt) &&
+         (disabled_surface ? disabled_surface->foreground : std::nullopt) ==
+             (other.disabled_surface ? other.disabled_surface->foreground : std::nullopt) &&
+         (disabled_surface ? disabled_surface->corner_radii : std::nullopt) ==
+             (other.disabled_surface ? other.disabled_surface->corner_radii : std::nullopt) &&
+         (disabled_surface ? disabled_surface->shadow : std::nullopt) ==
+             (other.disabled_surface ? other.disabled_surface->shadow : std::nullopt) &&
+         (disabled_surface ? disabled_surface->backdrop : std::nullopt) ==
+             (other.disabled_surface ? other.disabled_surface->backdrop : std::nullopt));
     return padding == other.padding && safe_area_padding == other.safe_area_padding && backdrop == other.backdrop &&
-           background == other.background && same_disabled && border == other.border && shadow == other.shadow &&
-           text_style == other.text_style &&
-           text_layout_options == other.text_layout_options &&
+           background == other.background && same_disabled && shadow == other.shadow &&
+           text_style == other.text_style && text_layout_options == other.text_layout_options &&
            text_line_limit == other.text_line_limit && text_overflow == other.text_overflow &&
            corner_radii == other.corner_radii;
   }
 
   bool ForegroundPaintEquals(const ViewProperties& other) const {
-    return corner_radii == other.corner_radii && focus_ring == other.focus_ring;
+    const bool same_disabled =
+        disabled_surface == other.disabled_surface ||
+        ((disabled_surface ? disabled_surface->border : std::nullopt) ==
+             (other.disabled_surface ? other.disabled_surface->border : std::nullopt) &&
+         (disabled_surface ? disabled_surface->corner_radii : std::nullopt) ==
+             (other.disabled_surface ? other.disabled_surface->corner_radii : std::nullopt));
+    return border == other.border && corner_radii == other.corner_radii && focus_ring == other.focus_ring &&
+           same_disabled;
   }
 };
 
@@ -373,7 +406,7 @@ Constraints ResolveFrameConstraints(const Frame& frame, const Constraints& const
 void ApplySurfaceStyle(ViewSpec& spec, const SurfaceStyle& style);
 
 ViewSpec CompileViewSpec(const ViewSpec& declaration, const std::shared_ptr<const Environment>& environment,
-                         AppResources& resources);
+                         AppResources& resources, const ResolvedScrollPhysics& scroll_defaults);
 
 VisualFill ResolveVisualFill(const VisualFill& fill, AppResources& resources, const Locale& locale);
 

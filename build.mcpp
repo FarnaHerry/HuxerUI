@@ -1,16 +1,5 @@
-// HuxerUI's own build program.
-//
-// Two jobs, and deliberately no third:
-//
-//   1. Linux platform dependencies, resolved from xlings payloads by default
-//      or from the host's pkg-config when building against the host sysroot.
-//   2. The builtin resource header, which 11 of this project's translation
-//      units #include and which therefore cannot be deferred to a consumer.
-//
-// There is NO composable codegen here: `grep -r '[[huxerui::composable]]' src/
-// platform/` finds nothing. huxerui_enable_codegen() is called only from
-// cmake/HuxerUIApp.cmake (applications) and cmake/HuxerUILibraries.cmake (user
-// libraries), so the framework's own build has never needed hcg.
+// The framework builds its private resource header and supplies platform link requirements.
+// Application and library source generation belongs to huxerui.rules.
 
 import std;
 import mcpp;
@@ -177,56 +166,27 @@ bool probe(std::string_view module_spec, const std::string& libdir,
     return true;
 }
 
-} // namespace
-
-int main() {
-    if (!huxerui::rules::builtin_resources()) return 1;
-
-    if (std::string_view(mcpp::target_os()) == "emscripten") {
-        // The link interface of cmake/platform/Web.cmake for an application.
-        const std::string web = std::string(mcpp::manifest_dir()) + "/platform/web";
-        for (const char* flag : { "--bind", "-lidbfs.js", "-sMODULARIZE=1", "-sEXPORT_ES6=1",
-                                  "-sEXPORT_NAME=createHuxerUIApp", "-sEXPORTED_RUNTIME_METHODS=stringToNewUTF8",
-                                  "-sENVIRONMENT=web", "-sALLOW_MEMORY_GROWTH=1", "-sSTACK_SIZE=1048576",
-                                  "-sNO_EXIT_RUNTIME=1" }) {
-            mcpp::link_flag(flag);
-        }
-        for (const char* script : { "/web_platform_registry.js", "/web_file.js" }) {
-            mcpp::link_flag("--pre-js");
-            mcpp::link_flag((web + script).c_str());
-        }
-        return 0;
-    }
-    if (std::string_view(mcpp::target_env()) == "android") {
-        // The platform finds these entries by name, so they must survive the
-        // archive: the retention and export rules of cmake/HuxerUIOptimization.cmake.
-        const std::string exports = std::string(mcpp::manifest_dir()) + "/cmake/HuxerUIAndroid.exports";
-        for (const char* entry : { "Java_*", "JNI_OnLoad", "JNI_OnUnload" }) {
-            mcpp::link_flag((std::string("-Wl,--undefined-glob=") + entry).c_str());
-        }
-        mcpp::link_flag(("-Wl,--version-script=" + exports).c_str());
-        return 0;
-    }
-    if (std::string_view(mcpp::target_os()) != "linux") return 0;
-
+bool configure_linux() {
     std::string libdir;
     std::set<std::filesystem::path> payload_libdirs;
     if (std::filesystem::path(mcpp::toolchain_sysroot()).lexically_normal() == "/") {
         if (std::string_view(mcpp::target()) != mcpp::host()) {
             std::cerr << "huxerui: using the host GTK packages requires a native Linux target\n";
-            return 1;
+            return false;
         }
         for (const char* var : { "PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR", "PKG_CONFIG_SYSROOT_DIR" }) {
             mcpp::rerun_if_env_changed(var);
         }
     } else {
+        // The graphics metapackage configures driver discovery without contributing pkg-config files.
+        mcpp::xpkg_request("xim", "graphics");
         libdir = pkg_config_libdir(payload_libdirs);
-        if (mcpp::xpkg_pending()) return 0;
+        if (mcpp::xpkg_pending()) return true;
         if (libdir.empty()) {
             std::cerr << "huxerui: no xlings payload resolved for the Linux GTK "
                          "stack -- mcpp installs them from "
                          "[target.'cfg(all(os = \"linux\", not(env = \"android\")))'.xlings.workspace]\n";
-            return 1;
+            return false;
         }
     }
 
@@ -234,7 +194,7 @@ int main() {
     // Version floors match cmake/platform/Linux.cmake.
     for (std::string_view m : { "gtk4 >= 4.14", "epoxy >= 1.5",
                                 "gio-2.0", "libsoup-3.0 >= 3.0", "x11", "pangoft2", "fontconfig" }) {
-        if (!probe(m, libdir, payload_libdirs, runtime_search_dirs)) return 1;
+        if (!probe(m, libdir, payload_libdirs, runtime_search_dirs)) return false;
     }
     if (!libdir.empty()) {
         // pkg-config --libs omits indirect payload library directories, while
@@ -246,5 +206,66 @@ int main() {
             if (has_shared_library(dir)) emit_runtime_search_dir(dir, runtime_search_dirs);
         }
     }
+    return true;
+}
+
+bool configure_windows_installer() {
+    if (std::string_view(mcpp::target_os()) != "windows" || std::string_view(mcpp::target_arch()) != "x86_64" ||
+        std::string_view(mcpp::target_env()) != "msvc") {
+        std::cerr << "HuxerUI windows-installer requires Windows x64 with the MSVC ABI\n";
+        return false;
+    }
+    const std::filesystem::path wix = mcpp::xpkg_request("xim", "wix");
+    if (mcpp::xpkg_pending()) return true;
+    if (wix.empty()) {
+        std::cerr << "HuxerUI windows-installer requires the xim:wix SDK\n";
+        return false;
+    }
+    for (const auto& sdk : {wix / "bootstrapper/build/native", wix / "dutil/build/native"}) {
+        mcpp::include_dir((sdk / "include").string().c_str());
+        mcpp::link_search((sdk / "v14/x64").string().c_str());
+    }
+    for (const char* lib : {"balutil", "dutil", "version", "msi", "shlwapi", "wininet", "rpcrt4",
+                            "comctl32", "wintrust"})
+        mcpp::link_lib(lib);
+    mcpp::deploy((wix / "bootstrapper/runtimes/win-x64/native/mbanative.dll").string().c_str(), ".");
+    return true;
+}
+
+void configure_web() {
+    // The link interface of cmake/platform/Web.cmake for an application.
+    const std::string web = std::string(mcpp::manifest_dir()) + "/platform/web";
+    for (const char* flag : { "--bind", "-lidbfs.js", "-sMODULARIZE=1", "-sEXPORT_ES6=1",
+                              "-sEXPORT_NAME=createHuxerUIApp", "-sEXPORTED_RUNTIME_METHODS=stringToNewUTF8",
+                              "-sENVIRONMENT=web", "-sALLOW_MEMORY_GROWTH=1", "-sSTACK_SIZE=1048576",
+                              "-sNO_EXIT_RUNTIME=1" }) {
+        mcpp::link_flag(flag);
+    }
+    for (const char* script : { "/web_platform_registry.js", "/web_file.js" }) {
+        mcpp::link_flag("--pre-js");
+        mcpp::link_flag((web + script).c_str());
+    }
+}
+
+void configure_android() {
+    // The platform finds these entries by name, so they must survive the
+    // archive: the retention and export rules of cmake/HuxerUIOptimization.cmake.
+    const std::string exports = std::string(mcpp::manifest_dir()) + "/cmake/HuxerUIAndroid.exports";
+    for (const char* entry : { "Java_*", "JNI_OnLoad", "JNI_OnUnload" }) {
+        mcpp::link_flag((std::string("-Wl,--undefined-glob=") + entry).c_str());
+    }
+    mcpp::link_flag(("-Wl,--version-script=" + exports).c_str());
+}
+
+} // namespace
+
+int main() {
+    if (!huxerui::rules::builtin_resources()) return 1;
+    if (mcpp::has_feature("windows-installer") && !configure_windows_installer()) return 1;
+
+    const std::string_view os = mcpp::target_os();
+    if (os == "emscripten") configure_web();
+    else if (std::string_view(mcpp::target_env()) == "android") configure_android();
+    else if (os == "linux" && !configure_linux()) return 1;
     return 0;
 }

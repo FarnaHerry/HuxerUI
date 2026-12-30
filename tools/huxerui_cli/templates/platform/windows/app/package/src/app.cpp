@@ -33,83 +33,68 @@ std::optional<std::filesystem::path> ParseInstallPath(std::string_view value) {
   }
 }
 
-View InstallerMark(Color foreground, Color detail) {
-  return Canvas([foreground, detail](PaintContext& paint, Size size) {
-    const float extent = std::min(size.width, size.height);
-    Color tile = foreground;
-    tile.alpha = 0.14F;
-    paint.DrawRect({0.0F, 0.0F, extent, extent}, tile, CornerRadii{18.0F});
-    paint.DrawRect({15.0F, 17.0F, 34.0F, 32.0F}, foreground, CornerRadii{7.0F});
-    paint.DrawLine({15.0F, 28.0F}, {49.0F, 28.0F}, detail, StrokeStyle{.width = 2.0F});
-    paint.DrawLine({32.0F, 17.0F}, {32.0F, 49.0F}, detail, StrokeStyle{.width = 2.0F});
-  }).With(Frame{.width = 64.0F, .height = 64.0F});
+View InstallerBadge(const ThemeSpec& theme) {
+  Color tile = theme.colors.primary;
+  tile.alpha = 0.10F;
+  Color ring = theme.colors.primary;
+  ring.alpha = 0.18F;
+  return Canvas([accent = theme.colors.primary](PaintContext& paint, Size) {
+    const StrokeStyle stroke{.width = 2.2F, .cap = StrokeCap::Round, .join = StrokeJoin::Round};
+    paint.DrawLine({22.0F, 12.5F}, {22.0F, 25.0F}, accent, stroke);
+    paint.DrawLine({17.0F, 20.5F}, {22.0F, 25.5F}, accent, stroke);
+    paint.DrawLine({27.0F, 20.5F}, {22.0F, 25.5F}, accent, stroke);
+    paint.DrawLine({15.0F, 30.5F}, {29.0F, 30.5F}, accent, stroke);
+  }).With(
+      Frame{.width = 44.0F, .height = 44.0F},
+      Background(tile),
+      Border(ring),
+      CornerRadius(12.0F)
+  );
 }
 
-View BrandPanel(const ThemeSpec& theme) {
-  Color deep_primary = theme.colors.primary;
-  deep_primary.red *= 0.52F;
-  deep_primary.green *= 0.52F;
-  deep_primary.blue *= 0.52F;
-  Color secondary_text = theme.colors.on_primary;
-  secondary_text.alpha = 0.72F;
+View StagePill(StringVariant label, bool is_error, const ThemeSpec& theme) {
+  const Color accent = is_error ? theme.colors.error : theme.colors.primary;
+  Color fill = accent;
+  fill.alpha = 0.10F;
+  return Text(std::move(label))
+      .Style(TextStyle{Font::System(11.0F).WithWeight(FontWeight::SemiBold), accent})
+      .With(
+          Padding(EdgeInsets::Symmetric(10.0F, 4.0F)),
+          Background(fill),
+          CornerRadius(999.0F)
+      );
+}
 
-  return Column {
-    InstallerMark(theme.colors.on_primary, deep_primary),
+View InstallerHeader(StringVariant stage, bool is_error, const ThemeSpec& theme) {
+  return Row {
+    InstallerBadge(theme),
     Column {
       Text(installer_strings::application_setup)
-          .Style(TextStyle{Font::System(12.0F).WithWeight(FontWeight::SemiBold), secondary_text}),
+          .Style(TextStyle{Font::System(11.0F).WithWeight(FontWeight::SemiBold), theme.colors.on_surface_variant}),
       Text("@PROJECT_NAME@")
-          .Style(TextStyle{Font::System(28.0F).WithWeight(FontWeight::SemiBold), theme.colors.on_primary}),
-      Text(installer_strings::guided_setup)
-          .Style(TextStyle{Font::System(theme.typography.body_medium), secondary_text}),
-    }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Start)),
-    Spacer().With(Grow()),
-    Text(installer_strings::platform_windows)
-        .Style(TextStyle{Font::System(11.0F).WithWeight(FontWeight::SemiBold), secondary_text}),
-  }.With(
-      Frame{.width = 236.0F},
-      Padding(32.0F),
-      Spacing(30.0F),
-      Background(LinearGradient{
-          .start = {0.0F, 0.0F},
-          .end = {1.0F, 1.0F},
-          .stops = {{0.0F, theme.colors.primary}, {1.0F, deep_primary}},
-      }),
-      CrossAlign(CrossAxisAlignment::Start),
-      WindowDragRegion{}
-  );
+          .Style(TextStyle{Font::System(18.0F).WithWeight(FontWeight::SemiBold), theme.colors.on_surface}),
+    }.With(Spacing(2.0F), CrossAlign(CrossAxisAlignment::Start), Grow()),
+    StagePill(std::move(stage), is_error, theme),
+  }.With(Spacing(14.0F), CrossAlign(CrossAxisAlignment::Center));
 }
 
 View CompletionMark(const ThemeSpec& theme) {
   Color background = theme.colors.primary;
   background.alpha = 0.12F;
   return Canvas([background, foreground = theme.colors.primary](PaintContext& paint, Size) {
-    paint.DrawCircle({26.0F, 26.0F}, 26.0F, background);
-    const StrokeStyle stroke{.width = 3.0F, .cap = StrokeCap::Round, .join = StrokeJoin::Round};
-    paint.DrawLine({15.0F, 27.0F}, {23.0F, 35.0F}, foreground, stroke);
-    paint.DrawLine({23.0F, 35.0F}, {39.0F, 18.0F}, foreground, stroke);
-  }).With(Frame{.width = 52.0F, .height = 52.0F});
+    paint.DrawCircle({14.0F, 14.0F}, 14.0F, background);
+    const StrokeStyle stroke{.width = 2.4F, .cap = StrokeCap::Round, .join = StrokeJoin::Round};
+    paint.DrawLine({8.5F, 14.5F}, {12.5F, 18.5F}, foreground, stroke);
+    paint.DrawLine({12.5F, 18.5F}, {19.5F, 10.5F}, foreground, stroke);
+  }).With(Frame{.width = 28.0F, .height = 28.0F});
 }
 
 View SecondaryAction(View action, const ThemeSpec& theme) {
-  Color disabled_background = theme.colors.on_surface;
-  disabled_background.alpha = 0.08F;
-  Color disabled_label = theme.colors.on_surface;
-  disabled_label.alpha = 0.38F;
-  ThemeDefinition definition;
-  definition.Set(ButtonStyle{
-      .background = theme.colors.surface_container_highest,
-      .label_style =
-          TextStyle{Font::System(theme.typography.label_large).WithWeight(FontWeight::Medium), theme.colors.on_surface},
-      .disabled_background = disabled_background,
-      .disabled_label = disabled_label,
-      .padding = EdgeInsets::Symmetric(20.0F, 8.0F),
-      .minimum_width = 72.0F,
-      .minimum_height = 40.0F,
-      .corner_radii = CornerRadii{theme.shapes.full},
-      .indication = theme.interactions.indication,
+  return std::move(action).With(SurfaceStyle{
+      .background = theme.colors.secondary_container,
+      .foreground = theme.colors.on_secondary_container,
+      .shadow = Shadow{Color::Transparent()},
   });
-  return Theme {std::move(definition), std::move(action)};
 }
 
 View InstallerProgressBar(const ThemeSpec& theme, View progress_bar) {
@@ -118,7 +103,7 @@ View InstallerProgressBar(const ThemeSpec& theme, View progress_bar) {
       .width = 240.0F,
       .height = 4.0F,
       .track_color = theme.colors.secondary_container,
-      .indicator_color = theme.colors.primary,
+      .indicator = theme.colors.primary,
       .corner_radius = 2.0F,
       .track_gap = 0.0F,
       .stop_indicator_size = 0.0F,
@@ -154,7 +139,13 @@ std::vector<View> PromptActions(const InstallerHandle& installer, const Installe
       label = installer_strings::ignore;
       break;
     case InstallerPromptChoice::Yes:
-      label = prompt.kind == InstallerPromptKind::Restart ? installer_strings::restart_now : installer_strings::yes;
+      if (prompt.kind == InstallerPromptKind::CloseApplications) {
+        label = installer_strings::close_apps;
+      } else if (prompt.kind == InstallerPromptKind::ForceCloseApplications) {
+        label = installer_strings::force_close_apps;
+      } else {
+        label = prompt.kind == InstallerPromptKind::Restart ? installer_strings::restart_now : installer_strings::yes;
+      }
       break;
     case InstallerPromptChoice::No:
       label = prompt.kind == InstallerPromptKind::Restart ? installer_strings::restart_later : installer_strings::no;
@@ -203,28 +194,31 @@ View InstallerContent() {
   StringVariant eyebrow;
   StringVariant heading;
   std::vector<View> details;
+  std::vector<View> leading_actions;
   std::vector<View> actions;
-  MainAxisAlignment panel_alignment = MainAxisAlignment::Start;
+  bool is_completed = false;
+  bool is_error_stage = false;
 
   const bool restart_prompt = status.prompt && status.prompt->kind == InstallerPromptKind::Restart;
   if (status.prompt && !restart_prompt) {
     eyebrow = installer_strings::action_required;
     heading = installer_strings::setup_needs_attention;
-    if (status.prompt->kind == InstallerPromptKind::FilesInUse) {
-      details.push_back(Text(installer_strings::files_in_use).With(Foreground(theme.colors.on_surface_variant)));
-      if (!status.prompt->message.empty()) {
-        details.push_back(ScrollView {
-          Text(status.prompt->message).With(Foreground(theme.colors.on_surface_variant)),
-        }.With(Frame{.max_height = 144.0F}));
-      }
-    } else {
-      details.push_back(Text(status.prompt->message).With(Foreground(theme.colors.on_surface_variant)));
+    if (status.prompt->kind == InstallerPromptKind::CloseApplications) {
+      details.push_back(Text(installer_strings::apps_running));
+    } else if (status.prompt->kind == InstallerPromptKind::ForceCloseApplications) {
+      details.push_back(Text(installer_strings::force_close_warning).With(Foreground(theme.colors.error)));
+    } else if (status.prompt->kind == InstallerPromptKind::FilesInUse) {
+      details.push_back(Text(installer_strings::files_in_use));
+    }
+    if (!status.prompt->message.empty()) {
+      details.push_back(ScrollView {
+        Text(status.prompt->message).With(Foreground(theme.colors.on_surface_variant)),
+      }.With(Grow()));
     }
     actions = PromptActions(installer, *status.prompt, theme);
   } else if (status.phase == InstallerPhase::Detecting) {
     eyebrow = installer_strings::welcome;
     heading = installer_strings::preparing_setup;
-    panel_alignment = MainAxisAlignment::Center;
     details.push_back(
         Text(installer_strings::checking_installed_version).With(Foreground(theme.colors.on_surface_variant))
     );
@@ -233,11 +227,10 @@ View InstallerContent() {
              status.product == InstallerProductState::NewerVersion) {
     eyebrow = installer_strings::version_check;
     heading = installer_strings::newer_version_installed;
-    panel_alignment = MainAxisAlignment::Center;
     details.push_back(Text(installer_strings::remove_newer_version)
                           .With(Foreground(theme.colors.on_surface_variant)));
     actions.push_back(
-        Button(installer_strings::close).OnClick([window] { window.Close(); }).With(Frame{.min_width = 112.0F})
+        Button(installer_strings::close).OnClick([window] { window.Close(); }).With(Frame{.min_width = 104.0F})
     );
   } else if (status.phase == InstallerPhase::Ready && status.product == InstallerProductState::SameVersion) {
     eyebrow = installer_strings::maintenance;
@@ -245,30 +238,32 @@ View InstallerContent() {
     details.push_back(
         Text(installer_strings::already_installed).With(Foreground(theme.colors.on_surface_variant))
     );
-    actions.push_back(
-        SecondaryAction(Button(installer_strings::cancel).OnClick([window] { window.Close(); }), theme)
-    );
-    actions.push_back(SecondaryAction(
+    leading_actions.push_back(SecondaryAction(
         Button(installer_strings::uninstall).OnClick([installer] { installer.Uninstall(); }), theme
     ));
     actions.push_back(
+        SecondaryAction(Button(installer_strings::cancel).OnClick([window] { window.Close(); }), theme)
+    );
+    actions.push_back(
         Button(installer_strings::repair)
             .OnClick([installer] { installer.Repair(); })
-            .With(Frame{.min_width = 112.0F})
+            .With(Frame{.min_width = 104.0F})
     );
   } else if (status.phase == InstallerPhase::Ready &&
              (status.product == InstallerProductState::Absent || status.product == InstallerProductState::Present)) {
-    const TextEditingValue destination_value = destination.Get().value_or(
+    const bool is_update = status.product == InstallerProductState::Present;
+    const TextEditingValue destination_value = destination->value_or(
         TextEditingValue::FromText(InstallPathText(status.default_destination))
     );
     const std::optional<std::filesystem::path> destination_path = ParseInstallPath(destination_value.text);
     const std::filesystem::path browse_initial = destination_path.value_or(status.default_destination);
     const bool create_desktop_shortcut =
-        desktop_shortcut.Get().value_or(status.default_create_desktop_shortcut);
-    eyebrow = installer_strings::installation;
-    heading = installer_strings::ready_to_install;
+        desktop_shortcut->value_or(status.default_create_desktop_shortcut);
+    eyebrow = is_update ? installer_strings::update_stage : installer_strings::installation;
+    heading = is_update ? installer_strings::ready_to_update : installer_strings::ready_to_install;
     details.push_back(
-        Text(installer_strings::installation_options).With(Foreground(theme.colors.on_surface_variant))
+        Text(is_update ? installer_strings::update_options : installer_strings::installation_options)
+            .With(Foreground(theme.colors.on_surface_variant))
     );
     details.push_back(Row {
       TextField(destination_value)
@@ -292,24 +287,19 @@ View InstallerContent() {
           }),
           theme
       ),
-    }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Center)));
-    Color option_border = theme.colors.outline;
-    option_border.alpha = 0.18F;
-    details.push_back(
-        Checkbox(installer_strings::create_desktop_shortcut, create_desktop_shortcut)
-            .OnChanged([desktop_shortcut](bool enabled) { desktop_shortcut = enabled; })
-            .With(
-                Padding(EdgeInsets::Symmetric(14.0F, 10.0F)),
-                Background(theme.colors.surface_container_low),
-                Border{.color = option_border},
-                CornerRadius(theme.shapes.medium)
-            )
-    );
+    }.With(
+        Spacing(10.0F),
+        CrossAlign(destination_path ? CrossAxisAlignment::End : CrossAxisAlignment::Center)
+    ));
+    details.push_back(Row {
+      Checkbox(installer_strings::create_desktop_shortcut, create_desktop_shortcut)
+          .OnChanged([desktop_shortcut](bool enabled) { desktop_shortcut = enabled; }),
+    }.With(CrossAlign(CrossAxisAlignment::Center)));
     actions.push_back(
         SecondaryAction(Button(installer_strings::cancel).OnClick([window] { window.Close(); }), theme)
     );
     actions.push_back(
-        Button(installer_strings::install)
+        Button(is_update ? installer_strings::update : installer_strings::install)
             .OnClick([installer, destination_path, create_desktop_shortcut] {
               if (destination_path) {
                 installer.Install({
@@ -318,23 +308,22 @@ View InstallerContent() {
                 });
               }
             })
-            .With(Enabled(destination_path.has_value()), Frame{.min_width = 112.0F})
+            .With(Enabled(destination_path.has_value()), Frame{.min_width = 104.0F})
     );
   } else if (status.phase == InstallerPhase::Ready) {
     eyebrow = installer_strings::setup;
     heading = installer_strings::setup_could_not_continue;
-    panel_alignment = MainAxisAlignment::Center;
+    is_error_stage = true;
     details.push_back(
         Text(installer_strings::installed_version_unknown).With(Foreground(theme.colors.on_surface_variant))
     );
     actions.push_back(
-        Button(installer_strings::close).OnClick([window] { window.Close(); }).With(Frame{.min_width = 112.0F})
+        Button(installer_strings::close).OnClick([window] { window.Close(); }).With(Frame{.min_width = 104.0F})
     );
   } else if (status.phase == InstallerPhase::Planning || status.phase == InstallerPhase::Applying ||
              status.phase == InstallerPhase::Canceling) {
     eyebrow = installer_strings::installing;
     heading = installer_strings::installing_product;
-    panel_alignment = MainAxisAlignment::Center;
     if (status.phase == InstallerPhase::Canceling) {
       eyebrow = installer_strings::rollback;
       heading = installer_strings::canceling_and_rolling_back;
@@ -369,7 +358,7 @@ View InstallerContent() {
     eyebrow = installer_strings::complete;
     heading = status.action == InstallerAction::Uninstall ? installer_strings::application_removed
                                                           : installer_strings::installation_complete;
-    panel_alignment = MainAxisAlignment::Center;
+    is_completed = true;
     StringVariant message;
     if (status.action == InstallerAction::Uninstall) {
       message = status.restart == InstallerRestart::Required ? installer_strings::application_removed_restart_message
@@ -379,11 +368,10 @@ View InstallerContent() {
                     ? installer_strings::installation_complete_restart_message
                     : installer_strings::installation_complete_message;
     }
-    details.push_back(Row {CompletionMark(theme)}.With(MainAlign(MainAxisAlignment::Center)));
     details.push_back(Text(std::move(message)).With(Foreground(theme.colors.on_surface_variant)));
     const bool can_launch =
         status.action != InstallerAction::Uninstall && status.restart != InstallerRestart::Required;
-    if (const std::optional<std::string> error_message = launch_error.Get()) {
+    if (const std::optional<std::string> error_message = launch_error) {
       details.push_back(Text(*error_message).With(Foreground(theme.colors.error)));
     }
     if (can_launch) {
@@ -411,42 +399,58 @@ View InstallerContent() {
   } else if (status.phase == InstallerPhase::Canceled) {
     eyebrow = installer_strings::canceled;
     heading = installer_strings::installation_canceled;
-    panel_alignment = MainAxisAlignment::Center;
     details.push_back(
         Text(installer_strings::no_further_changes).With(Foreground(theme.colors.on_surface_variant))
     );
     actions.push_back(
-        Button(installer_strings::close).OnClick([window] { window.Close(); }).With(Frame{.min_width = 112.0F})
+        Button(installer_strings::close).OnClick([window] { window.Close(); }).With(Frame{.min_width = 104.0F})
     );
   } else if (status.failure) {
     eyebrow = installer_strings::setup_error;
     heading = installer_strings::installation_failed;
-    panel_alignment = MainAxisAlignment::Center;
-    details.push_back(Text(status.failure->message).With(Foreground(theme.colors.error)));
+    is_error_stage = true;
+    const bool busy = status.failure->code == 1618 || status.failure->code == 0x80070652U;
+    StringVariant message = busy ? StringVariant(installer_strings::installer_busy)
+                                 : StringVariant(status.failure->message);
+    details.push_back(Text(std::move(message)).With(Foreground(theme.colors.error)));
     actions.push_back(
-        Button(installer_strings::close).OnClick([window] { window.Close(); }).With(Frame{.min_width = 112.0F})
+        Button(installer_strings::close).OnClick([window] { window.Close(); }).With(Frame{.min_width = 104.0F})
     );
   }
 
+  View heading_view = Text(std::move(heading), TextRole::Title).With(FontSize(theme.typography.headline_small));
+  if (is_completed) {
+    heading_view = Row {
+      CompletionMark(theme),
+      std::move(heading_view),
+    }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center));
+  }
+
   std::vector<View> panel{
-      Text(std::move(eyebrow))
-          .Style(TextStyle{Font::System(12.0F).WithWeight(FontWeight::SemiBold), theme.colors.primary}),
-      Text(std::move(heading), TextRole::Title).With(FontSize(theme.typography.headline_small)),
+      std::move(heading_view),
   };
   panel.insert(panel.end(), std::make_move_iterator(details.begin()), std::make_move_iterator(details.end()));
 
-  std::vector<View> content;
-  content.push_back(Column(std::move(panel)).With(
-      Spacing(16.0F),
-      MainAlign(panel_alignment),
-      CrossAlign(CrossAxisAlignment::Stretch),
-      Grow()
-  ));
-  if (!actions.empty()) {
+  std::vector<View> content{
+      InstallerHeader(std::move(eyebrow), is_error_stage, theme),
+      Divider(),
+      Column(std::move(panel)).With(
+          Spacing(14.0F),
+          MainAlign(MainAxisAlignment::Start),
+          CrossAlign(CrossAxisAlignment::Stretch),
+          Grow()
+      ),
+  };
+
+  if (!leading_actions.empty() || !actions.empty()) {
+    std::vector<View> footer;
+    footer.insert(footer.end(), std::make_move_iterator(leading_actions.begin()),
+                  std::make_move_iterator(leading_actions.end()));
+    footer.push_back(Spacer().With(Grow()));
+    footer.insert(footer.end(), std::make_move_iterator(actions.begin()), std::make_move_iterator(actions.end()));
     content.push_back(Divider());
-    content.push_back(Row(std::move(actions)).With(
+    content.push_back(Row(std::move(footer)).With(
         Spacing(10.0F),
-        MainAlign(MainAxisAlignment::End),
         CrossAlign(CrossAxisAlignment::Center)
     ));
   }
@@ -461,22 +465,20 @@ View InstallerContent() {
     };
   }
 
-  return Row {
-    BrandPanel(theme),
-    Column {
-      WindowTitleBar{}.With(Background(theme.colors.surface)),
-      Column(std::move(content)).With(
-          Padding(EdgeInsets{.top = 8.0F, .right = 36.0F, .bottom = 32.0F, .left = 36.0F}),
-          Spacing(24.0F),
-          CrossAlign(CrossAxisAlignment::Stretch),
-          Grow()
-      ),
-    }.With(CrossAlign(CrossAxisAlignment::Stretch), Grow()),
-  }.With(CrossAlign(CrossAxisAlignment::Stretch), Background(theme.colors.surface), Grow(), std::move(restart_dialog));
+  return Column(std::move(content)).With(
+      Padding(EdgeInsets::Symmetric(32.0F, 24.0F)),
+      Spacing(20.0F),
+      CrossAlign(CrossAxisAlignment::Stretch),
+      Background(theme.colors.surface),
+      Grow(),
+      std::move(restart_dialog)
+  );
 }
 
 View InstallerPage() {
-  return MaterialTheme {InstallerContent()};
+  return HuxerTheme {
+    InstallerContent(),
+  };
 }
 
 const Application application{
@@ -484,10 +486,8 @@ const Application application{
     {
         .window = {
             .title = "@PROJECT_NAME@",
-            .initial_size = {780.0F, 500.0F},
-            .minimum_size = Size{720.0F, 460.0F},
-            .chrome_mode = WindowChromeMode::Custom,
-            .title_bar_height = 40.0F,
+            .initial_size = {640.0F, 420.0F},
+            .minimum_size = Size{600.0F, 400.0F},
         },
         .show_debug_overlay = false,
         .window_hooks = {InstallInstallerSession},

@@ -367,6 +367,12 @@ EM_JS(void, CompositeBackdropGroup,
   try {
     context.resetTransform();
     context.globalAlpha *= opacity;
+    if (context.getContextAttributes && context.getContextAttributes()?.alpha === false) {
+      // An opaque target already has alpha 1 everywhere, so source-over interpolates the captured backdrop directly.
+      context.globalCompositeOperation = "source-over";
+      context.drawImage(canvas, 0, 0);
+      return;
+    }
     // The inherited pixels already contain the parent. Interpolate both color and alpha there.
     context.globalCompositeOperation = "destination-out";
     context.fillStyle = "black";
@@ -677,6 +683,519 @@ EM_JS(bool, ReadWebCanvas, (emscripten::EM_VAL handle, unsigned int width, unsig
     return false;
   }
 });
+
+EM_JS(int, SegmentWebGraphemes,
+      (const char* text_ptr, std::size_t text_len, const char* locale_ptr,
+       std::uint32_t* out_ptr, std::uint32_t max_out), {
+  try {
+    if (typeof Intl === "undefined" || typeof Intl.Segmenter === "undefined") {
+      return -1;
+    }
+    const localeKey = locale_ptr ? UTF8ToString(locale_ptr) : "";
+    const cache = Module.huxerUISegmenters ||= new Map();
+    let segmenter = cache.get(localeKey);
+    if (!segmenter) {
+      segmenter = new Intl.Segmenter(localeKey || undefined, { granularity: "grapheme" });
+      if (cache.size >= 32) {
+        cache.delete(cache.keys().next().value);
+      }
+      cache.set(localeKey, segmenter);
+    }
+    const text = UTF8ToString(text_ptr, text_len);
+    const outBase = out_ptr >>> 2;
+    let count = 0;
+    let previous = 0;
+    HEAPU32[outBase + count++] = 0;
+    for (const part of segmenter.segment(text)) {
+      const index = part.index >>> 0;
+      if (index > previous && index < text.length) {
+        if (count + 1 >= max_out) {
+          return -2;
+        }
+        HEAPU32[outBase + count++] = index;
+        previous = index;
+      }
+    }
+    if (count >= max_out) {
+      return -2;
+    }
+    HEAPU32[outBase + count++] = text.length >>> 0;
+    return count;
+  } catch (_) {
+    return -1;
+  }
+});
+
+EM_JS(void, ConfigureWebTextContext,
+      (emscripten::EM_VAL context_handle, const char* direction_ptr, const char* lang_ptr), {
+  const context = Emval.toValue(context_handle);
+  context.textBaseline = "alphabetic";
+  context.direction = UTF8ToString(direction_ptr);
+  context.lang = UTF8ToString(lang_ptr);
+});
+
+// Lazy fragment measurement and decorated text runs measure on context_ while earlier Save opcodes are still buffered
+// in command_ops_ and have not yet executed context.save(), so preserve_state restores context properties afterward.
+EM_JS(float, MeasureWebTextWidth,
+      (emscripten::EM_VAL context_handle, const char* font_ptr, const char* direction_ptr, const char* lang_ptr,
+       const char* text_ptr, std::size_t text_len, int preserve_state), {
+  const context = Emval.toValue(context_handle);
+  if (preserve_state) {
+    const prevFont = context.font;
+    const prevBaseline = context.textBaseline;
+    const prevDir = context.direction;
+    const prevLang = context.lang;
+    if (font_ptr) {
+      context.font = UTF8ToString(font_ptr);
+    }
+    context.textBaseline = "alphabetic";
+    if (direction_ptr) {
+      context.direction = UTF8ToString(direction_ptr);
+    }
+    if (lang_ptr) {
+      context.lang = UTF8ToString(lang_ptr);
+    }
+    const measured = context.measureText(UTF8ToString(text_ptr, text_len));
+    if (prevFont !== undefined) context.font = prevFont; else delete context.font;
+    if (prevBaseline !== undefined) context.textBaseline = prevBaseline; else delete context.textBaseline;
+    if (prevDir !== undefined) context.direction = prevDir; else delete context.direction;
+    if (prevLang !== undefined) context.lang = prevLang; else delete context.lang;
+    const width = measured && measured.width;
+    return Number.isFinite(width) ? width : 0;
+  }
+  if (font_ptr) {
+    context.font = UTF8ToString(font_ptr);
+  }
+  const measured = context.measureText(UTF8ToString(text_ptr, text_len));
+  const width = measured && measured.width;
+  return Number.isFinite(width) ? width : 0;
+});
+
+EM_JS(void, MeasureWebFontMetrics, (emscripten::EM_VAL context_handle, const char* font_ptr, float* out_ptr), {
+  const context = Emval.toValue(context_handle);
+  const prevFont = context.font;
+  const prevBaseline = context.textBaseline;
+  context.font = UTF8ToString(font_ptr);
+  context.textBaseline = "alphabetic";
+  const measured = context.measureText("Mg");
+  if (prevFont !== undefined) context.font = prevFont; else delete context.font;
+  if (prevBaseline !== undefined) context.textBaseline = prevBaseline; else delete context.textBaseline;
+  const base = out_ptr >>> 2;
+  const num = (value, fallback) => (typeof value === "number" && Number.isFinite(value) ? value : fallback);
+  const fallbackAscent = HEAPF32[base];
+  const fallbackDescent = HEAPF32[base + 1];
+  const actualAscent = num(measured && measured.actualBoundingBoxAscent, fallbackAscent);
+  const actualDescent = num(measured && measured.actualBoundingBoxDescent, fallbackDescent);
+  HEAPF32[base] = num(measured && measured.fontBoundingBoxAscent, actualAscent);
+  HEAPF32[base + 1] = num(measured && measured.fontBoundingBoxDescent, actualDescent);
+});
+
+EM_JS(void, MeasureWebTextRun,
+      (emscripten::EM_VAL context_handle, const char* font_ptr, const char* direction_ptr, const char* lang_ptr,
+       const char* text_ptr, std::size_t text_len, float* out_ptr), {
+  const context = Emval.toValue(context_handle);
+  context.font = UTF8ToString(font_ptr);
+  context.direction = UTF8ToString(direction_ptr);
+  context.lang = UTF8ToString(lang_ptr);
+  const measured = context.measureText(UTF8ToString(text_ptr, text_len));
+  const base = out_ptr >>> 2;
+  const num = (value, fallback) => (typeof value === "number" && Number.isFinite(value) ? value : fallback);
+  const advance = num(measured && measured.width, 0);
+  HEAPF32[base] = advance;
+  HEAPF32[base + 1] = num(measured && measured.actualBoundingBoxLeft, 0);
+  HEAPF32[base + 2] = num(measured && measured.actualBoundingBoxRight, advance);
+  HEAPF32[base + 3] = num(measured && measured.actualBoundingBoxAscent, HEAPF32[base + 3]);
+  HEAPF32[base + 4] = num(measured && measured.actualBoundingBoxDescent, HEAPF32[base + 4]);
+});
+
+// Viewport scale ratios are passed as 64-bit doubles rather than float32 command operands so fractional-DPR backing
+// scales such as 1252 / 1001 map logical viewport edges to exact integer device pixels without rounding drift.
+EM_JS(void, ExecuteWebPaintCommands,
+      (emscripten::EM_VAL context_handle, const std::uint32_t* ops_ptr, std::uint32_t ops_len,
+       const float* floats_ptr, const char* strings_ptr, double scale_x, double scale_y), {
+  const context = Emval.toValue(context_handle);
+  const u32 = HEAPU32;
+  const f32 = HEAPF32;
+  let oi = ops_ptr >>> 2;
+  const oEnd = oi + ops_len;
+  let fi = floats_ptr >>> 2;
+  const sBase = strings_ptr >>> 0;
+
+  const colorCache = Module.huxerUIColorStrings ||= new Map();
+  function colorString(rgb, a10k) {
+    const key = rgb * 16384 + a10k;
+    let cached = colorCache.get(key);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const r = (rgb >>> 16) & 255;
+    const g = (rgb >>> 8) & 255;
+    const b = rgb & 255;
+    cached = a10k >= 10000
+        ? ("rgb(" + r + "," + g + "," + b + ")")
+        : ("rgba(" + r + "," + g + "," + b + "," + (a10k / 10000) + ")");
+    if (colorCache.size >= 4096) {
+      colorCache.clear();
+    }
+    colorCache.set(key, cached);
+    return cached;
+  }
+
+  const frameStrings = new Map();
+  function internedString(offset) {
+    let value = frameStrings.get(offset);
+    if (value === undefined) {
+      value = UTF8ToString(sBase + offset);
+      frameStrings.set(offset, value);
+    }
+    return value;
+  }
+
+  const hasRoundRect = typeof context.roundRect === "function";
+  function addRoundedRect(x, y, width, height, tl, tr, br, bl) {
+    if (tl === 0 && tr === 0 && br === 0 && bl === 0) {
+      context.rect(x, y, width, height);
+      return;
+    }
+    if (hasRoundRect) {
+      context.roundRect(x, y, width, height, [tl, tr, br, bl]);
+      return;
+    }
+    const right = x + width;
+    const bottom = y + height;
+    context.moveTo(x + tl, y);
+    context.lineTo(right - tr, y);
+    context.arcTo(right, y, right, y + tr, tr);
+    context.lineTo(right, bottom - br);
+    context.arcTo(right, bottom, right - br, bottom, br);
+    context.lineTo(x + bl, bottom);
+    context.arcTo(x, bottom, x, bottom - bl, bl);
+    context.lineTo(x, y + tl);
+    context.arcTo(x, y, x + tl, y, tl);
+    context.closePath();
+  }
+
+  const lineCaps = ["butt", "round", "square"];
+  const lineJoins = ["miter", "round", "bevel"];
+
+  let curFill = -1;
+  let curStroke = -1;
+  let curFont = -1;
+  let hadDash = typeof context.getLineDash === "function" && context.getLineDash().length > 0;
+  const stateStack = [];
+
+  function pushState() {
+    stateStack.push(curFill, curStroke, curFont, hadDash);
+    context.save();
+  }
+  function popState() {
+    context.restore();
+    if (stateStack.length >= 4) {
+      hadDash = stateStack.pop();
+      curFont = stateStack.pop();
+      curStroke = stateStack.pop();
+      curFill = stateStack.pop();
+    } else {
+      // A mid-frame FlushCommands() splits an outer Save and its matching Restore across two ExecuteWebPaintCommands
+      // calls; invalidate cached style trackers whenever a Restore pops state pushed by an earlier batch.
+      curFill = -1;
+      curStroke = -1;
+      curFont = -1;
+      hadDash = true;
+    }
+  }
+  function setSolidFill(rgb, a10k) {
+    const key = rgb * 16384 + a10k;
+    if (curFill !== key) {
+      context.fillStyle = colorString(rgb, a10k);
+      curFill = key;
+    }
+  }
+  function setSolidStroke(rgb, a10k) {
+    const key = rgb * 16384 + a10k;
+    if (curStroke !== key) {
+      context.strokeStyle = colorString(rgb, a10k);
+      curStroke = key;
+    }
+  }
+  function setFontOffset(offset) {
+    if (curFont !== offset) {
+      context.font = internedString(offset);
+      curFont = offset;
+    }
+  }
+  function applyStrokeStyle(capJoin, dashCount) {
+    const width = f32[fi++];
+    const miter = f32[fi++];
+    const dashOffset = f32[fi++];
+    context.lineWidth = width;
+    context.lineCap = lineCaps[capJoin & 3];
+    context.lineJoin = lineJoins[(capJoin >>> 2) & 3];
+    context.miterLimit = miter;
+    if (dashCount > 0) {
+      const dashes = new Array(dashCount);
+      for (let i = 0; i < dashCount; ++i) {
+        dashes[i] = f32[fi++];
+      }
+      context.setLineDash(dashes);
+      context.lineDashOffset = dashOffset;
+      hadDash = true;
+    } else if (hadDash) {
+      context.setLineDash([]);
+      context.lineDashOffset = 0;
+      hadDash = false;
+    }
+  }
+  function tracePath(verbCount) {
+    for (let i = 0; i < verbCount; ++i) {
+      const verb = u32[oi++];
+      if (verb === 0) {
+        context.moveTo(f32[fi], f32[fi + 1]);
+        fi += 2;
+      } else if (verb === 1) {
+        context.lineTo(f32[fi], f32[fi + 1]);
+        fi += 2;
+      } else if (verb === 2) {
+        context.quadraticCurveTo(f32[fi], f32[fi + 1], f32[fi + 2], f32[fi + 3]);
+        fi += 4;
+      } else if (verb === 3) {
+        context.bezierCurveTo(f32[fi], f32[fi + 1], f32[fi + 2], f32[fi + 3], f32[fi + 4], f32[fi + 5]);
+        fi += 6;
+      } else {
+        context.closePath();
+      }
+    }
+  }
+  function buildLinearGradient(stopCount) {
+    const m11 = f32[fi++], m12 = f32[fi++], m21 = f32[fi++], m22 = f32[fi++], dx = f32[fi++], dy = f32[fi++];
+    const sx = f32[fi++], sy = f32[fi++], ex = f32[fi++], ey = f32[fi++];
+    context.save();
+    context.transform(m11, m12, m21, m22, dx, dy);
+    const gradient = context.createLinearGradient(sx, sy, ex, ey);
+    context.restore();
+    for (let i = 0; i < stopCount; ++i) {
+      const rgb = u32[oi++];
+      const a10k = u32[oi++];
+      gradient.addColorStop(f32[fi++], colorString(rgb, a10k));
+    }
+    return gradient;
+  }
+  function buildRadialGradient(stopCount) {
+    const m11 = f32[fi++], m12 = f32[fi++], m21 = f32[fi++], m22 = f32[fi++], dx = f32[fi++], dy = f32[fi++];
+    const cx = f32[fi++], cy = f32[fi++], radius = f32[fi++];
+    context.save();
+    context.transform(m11, m12, m21, m22, dx, dy);
+    const gradient = context.createRadialGradient(cx, cy, 0, cx, cy, radius);
+    context.restore();
+    for (let i = 0; i < stopCount; ++i) {
+      const rgb = u32[oi++];
+      const a10k = u32[oi++];
+      gradient.addColorStop(f32[fi++], colorString(rgb, a10k));
+    }
+    return gradient;
+  }
+
+  while (oi < oEnd) {
+    switch (u32[oi++]) {
+      case 1: // Save
+        pushState();
+        break;
+      case 2: // Restore
+        popState();
+        break;
+      case 3: // SetIdentityTransform
+        context.setTransform(1, 0, 0, 1, 0, 0);
+        break;
+      case 4: // Transform
+        context.transform(f32[fi], f32[fi + 1], f32[fi + 2], f32[fi + 3], f32[fi + 4], f32[fi + 5]);
+        fi += 6;
+        break;
+      case 5: // MultiplyAlpha
+        context.globalAlpha = context.globalAlpha * f32[fi++];
+        break;
+      case 6: // ClearRect
+        context.clearRect(f32[fi], f32[fi + 1], f32[fi + 2], f32[fi + 3]);
+        fi += 4;
+        break;
+      case 7: { // ClipRects
+        const count = u32[oi++];
+        context.beginPath();
+        for (let i = 0; i < count; ++i) {
+          context.rect(f32[fi], f32[fi + 1], f32[fi + 2], f32[fi + 3]);
+          fi += 4;
+        }
+        context.clip();
+        break;
+      }
+      case 8: // ClipRoundedRect
+        context.beginPath();
+        addRoundedRect(f32[fi], f32[fi + 1], f32[fi + 2], f32[fi + 3],
+                       f32[fi + 4], f32[fi + 5], f32[fi + 6], f32[fi + 7]);
+        fi += 8;
+        context.clip();
+        break;
+      case 9: // SetSolidFill
+        setSolidFill(u32[oi++], u32[oi++]);
+        break;
+      case 10: // SetSolidStroke
+        setSolidStroke(u32[oi++], u32[oi++]);
+        break;
+      case 11: // SetLinearGradientFill
+        context.fillStyle = buildLinearGradient(u32[oi++]);
+        curFill = -1;
+        break;
+      case 12: // SetLinearGradientStroke
+        context.strokeStyle = buildLinearGradient(u32[oi++]);
+        curStroke = -1;
+        break;
+      case 13: // SetRadialGradientFill
+        context.fillStyle = buildRadialGradient(u32[oi++]);
+        curFill = -1;
+        break;
+      case 14: // SetRadialGradientStroke
+        context.strokeStyle = buildRadialGradient(u32[oi++]);
+        curStroke = -1;
+        break;
+      case 15: // FillRect
+        context.fillRect(f32[fi], f32[fi + 1], f32[fi + 2], f32[fi + 3]);
+        fi += 4;
+        break;
+      case 16: // FillRoundedRect
+        context.beginPath();
+        addRoundedRect(f32[fi], f32[fi + 1], f32[fi + 2], f32[fi + 3],
+                       f32[fi + 4], f32[fi + 5], f32[fi + 6], f32[fi + 7]);
+        fi += 8;
+        context.fill();
+        break;
+      case 17: { // StrokeRoundedRect
+        const rgb = u32[oi++], a10k = u32[oi++], capJoin = u32[oi++], dashCount = u32[oi++];
+        const x = f32[fi++], y = f32[fi++], w = f32[fi++], h = f32[fi++], r = f32[fi++];
+        pushState();
+        context.beginPath();
+        addRoundedRect(x, y, w, h, r, r, r, r);
+        setSolidStroke(rgb, a10k);
+        applyStrokeStyle(capJoin, dashCount);
+        context.stroke();
+        popState();
+        break;
+      }
+      case 18: { // StrokeCapsuleOutline
+        const rgb = u32[oi++], a10k = u32[oi++];
+        const x = f32[fi++], y = f32[fi++], w = f32[fi++], h = f32[fi++], r = f32[fi++], lw = f32[fi++];
+        pushState();
+        context.beginPath();
+        addRoundedRect(x, y, w, h, r, r, r, r);
+        setSolidStroke(rgb, a10k);
+        context.lineWidth = lw;
+        context.stroke();
+        popState();
+        break;
+      }
+      case 19: { // DrawLine
+        const rgb = u32[oi++], a10k = u32[oi++], capJoin = u32[oi++], dashCount = u32[oi++];
+        const x1 = f32[fi++], y1 = f32[fi++], x2 = f32[fi++], y2 = f32[fi++];
+        pushState();
+        context.beginPath();
+        context.moveTo(x1, y1);
+        context.lineTo(x2, y2);
+        setSolidStroke(rgb, a10k);
+        applyStrokeStyle(capJoin, dashCount);
+        context.stroke();
+        popState();
+        break;
+      }
+      case 20: { // DrawArc
+        const rgb = u32[oi++], a10k = u32[oi++], flags = u32[oi++], capJoin = u32[oi++], dashCount = u32[oi++];
+        const cx = f32[fi++], cy = f32[fi++], radius = f32[fi++], startAngle = f32[fi++], endAngle = f32[fi++];
+        pushState();
+        context.beginPath();
+        context.arc(cx, cy, radius, startAngle, endAngle, (flags & 1) !== 0);
+        if ((flags & 2) !== 0) {
+          context.closePath();
+        }
+        setSolidStroke(rgb, a10k);
+        applyStrokeStyle(capJoin, dashCount);
+        context.stroke();
+        popState();
+        break;
+      }
+      case 21: { // FillCircle
+        const rgb = u32[oi++], a10k = u32[oi++];
+        context.beginPath();
+        context.arc(f32[fi], f32[fi + 1], f32[fi + 2], 0, Math.PI * 2);
+        fi += 3;
+        setSolidFill(rgb, a10k);
+        context.fill();
+        break;
+      }
+      case 22: { // FillPath (brush already set)
+        const evenOdd = u32[oi++];
+        const verbCount = u32[oi++];
+        context.beginPath();
+        tracePath(verbCount);
+        context.fill(evenOdd ? "evenodd" : "nonzero");
+        break;
+      }
+      case 23: { // StrokePath (brush set inside save)
+        const capJoin = u32[oi++];
+        const dashCount = u32[oi++];
+        const verbCount = u32[oi++];
+        applyStrokeStyle(capJoin, dashCount);
+        context.beginPath();
+        tracePath(verbCount);
+        context.stroke();
+        break;
+      }
+      case 24: { // ClipPath
+        const evenOdd = u32[oi++];
+        const verbCount = u32[oi++];
+        context.beginPath();
+        tracePath(verbCount);
+        context.clip(evenOdd ? "evenodd" : "nonzero");
+        break;
+      }
+      case 25: { // SetupParagraph
+        const fontOff = u32[oi++];
+        const rtl = u32[oi++];
+        const langOff = u32[oi++];
+        const cx = f32[fi++], cy = f32[fi++], cw = f32[fi++], ch = f32[fi++];
+        context.beginPath();
+        context.rect(cx, cy, cw, ch);
+        context.clip();
+        setFontOffset(fontOff);
+        context.textBaseline = "alphabetic";
+        context.textAlign = "left";
+        context.direction = rtl ? "rtl" : "ltr";
+        context.lang = internedString(langOff);
+        break;
+      }
+      case 26: { // FillParagraphText
+        const rgb = u32[oi++], a10k = u32[oi++], fontOff = u32[oi++], textOff = u32[oi++];
+        const x = f32[fi++], y = f32[fi++];
+        setFontOffset(fontOff);
+        setSolidFill(rgb, a10k);
+        context.fillText(UTF8ToString(sBase + textOff), x, y);
+        break;
+      }
+      case 27: { // FillTextRun
+        const rgb = u32[oi++], a10k = u32[oi++], fontOff = u32[oi++];
+        const rtl = u32[oi++], langOff = u32[oi++], textOff = u32[oi++];
+        const x = f32[fi++], y = f32[fi++];
+        setFontOffset(fontOff);
+        context.textBaseline = "alphabetic";
+        context.textAlign = "left";
+        context.direction = rtl ? "rtl" : "ltr";
+        context.lang = internedString(langOff);
+        setSolidFill(rgb, a10k);
+        context.fillText(UTF8ToString(sBase + textOff), x, y);
+        break;
+      }
+      case 28: // SetViewportTransform
+        context.setTransform(scale_x, 0, 0, scale_y, 0, 0);
+        break;
+    }
+  }
+});
 // clang-format on
 
 auto& WebFontOwners() {
@@ -719,130 +1238,136 @@ std::string CssFont(const Font& font) {
     WebFontOwners().insert_or_assign(face->identity, face);
     const auto name = "huxerui_font_" + std::to_string(face->identity);
     if (PrepareWebFont(name.c_str(), face->bytes.data(), face->bytes.size())) {
-      // Each alias already selects one face; neutral CSS descriptors avoid synthetic weight or slant.
-      return "normal 400 " + std::to_string(font.Size()) + "px \"" + name + "\"";
+      return FormatWebCssFont(font, name);
     }
   }
-  std::string family;
-  switch (font.FamilyKind()) {
-  case FontFamilyKind::Custom:
-  case FontFamilyKind::System:
-    family = "system-ui, sans-serif";
-    break;
-  case FontFamilyKind::Monospace:
-    family = "ui-monospace, monospace";
-    break;
-  case FontFamilyKind::Named:
-    family.reserve(font.FamilyName().size() + 2);
-    family.push_back('"');
-    for (const char value : font.FamilyName()) {
-      if (value == '"' || value == '\\') {
-        family.push_back('\\');
-      }
-      family.push_back(value);
-    }
-    family.push_back('"');
-    break;
-  }
-
-  std::ostringstream result;
-  if (font.Slant() == FontSlant::Italic) {
-    result << "italic ";
-  }
-  result << static_cast<unsigned int>(font.Weight()) << ' ' << font.Size() << "px " << family;
-  return result.str();
+  return FormatWebCssFont(font);
 }
 
 const char* CssDirection(TextDirection direction) noexcept {
   return direction == TextDirection::RightToLeft ? "rtl" : "ltr";
 }
 
-const char* CssLineCap(StrokeCap cap) noexcept {
-  switch (cap) {
+enum class PaintOp : std::uint32_t {
+  Save = 1,
+  Restore = 2,
+  SetIdentityTransform = 3,
+  Transform = 4,
+  MultiplyAlpha = 5,
+  ClearRect = 6,
+  ClipRects = 7,
+  ClipRoundedRect = 8,
+  SetSolidFill = 9,
+  SetSolidStroke = 10,
+  SetLinearGradientFill = 11,
+  SetLinearGradientStroke = 12,
+  SetRadialGradientFill = 13,
+  SetRadialGradientStroke = 14,
+  FillRect = 15,
+  FillRoundedRect = 16,
+  StrokeRoundedRect = 17,
+  StrokeCapsuleOutline = 18,
+  DrawLine = 19,
+  DrawArc = 20,
+  FillCircle = 21,
+  FillPath = 22,
+  StrokePath = 23,
+  ClipPath = 24,
+  SetupParagraph = 25,
+  FillParagraphText = 26,
+  FillTextRun = 27,
+  SetViewportTransform = 28,
+};
+
+std::uint32_t PackColorChannel(float channel) noexcept {
+  if (!(channel > 0.0F)) {
+    return 0U;
+  }
+  if (channel >= 1.0F) {
+    return 255U;
+  }
+  return static_cast<std::uint32_t>(std::lround(channel * 255.0F));
+}
+
+std::uint32_t PackColorRgb(Color color) noexcept {
+  return (PackColorChannel(color.red) << 16U) | (PackColorChannel(color.green) << 8U) | PackColorChannel(color.blue);
+}
+
+std::uint32_t PackColorAlpha10k(Color color) noexcept {
+  if (!(color.alpha > 0.0F)) {
+    return 0U;
+  }
+  if (color.alpha >= 1.0F) {
+    return 10000U;
+  }
+  return static_cast<std::uint32_t>(std::lround(color.alpha * 10000.0F));
+}
+
+std::uint32_t PackStrokeCapJoin(const StrokeStyle& style) noexcept {
+  std::uint32_t cap = 0U;
+  switch (style.cap) {
   case StrokeCap::Butt:
-    return "butt";
+    cap = 0U;
+    break;
   case StrokeCap::Round:
-    return "round";
+    cap = 1U;
+    break;
   case StrokeCap::Square:
-    return "square";
+    cap = 2U;
+    break;
   }
-  return "butt";
-}
-
-const char* CssLineJoin(StrokeJoin join) noexcept {
-  switch (join) {
+  std::uint32_t join = 0U;
+  switch (style.join) {
   case StrokeJoin::Miter:
-    return "miter";
+    join = 0U;
+    break;
   case StrokeJoin::Round:
-    return "round";
+    join = 1U;
+    break;
   case StrokeJoin::Bevel:
-    return "bevel";
+    join = 2U;
+    break;
   }
-  return "miter";
+  return cap | (join << 2U);
 }
 
-void ApplyStrokeStyle(val& context, const StrokeStyle& style) {
-  val dashes = val::array();
-  for (std::size_t index = 0; index < style.dash_pattern.size(); ++index) {
-    dashes.set(index, style.dash_pattern[index]);
+void AppendTextDecorationOps(
+    std::vector<std::uint32_t>& ops,
+    std::vector<float>& floats,
+    float x,
+    float baseline,
+    float width,
+    const TextStyle& style,
+    const FontMetrics& metrics
+) {
+  const bool underline = HasTextDecoration(style.decoration, TextDecoration::Underline);
+  const bool strike_through = HasTextDecoration(style.decoration, TextDecoration::StrikeThrough);
+  if (!underline && !strike_through) {
+    return;
   }
-  context.set("lineWidth", style.width);
-  context.set("lineCap", std::string(CssLineCap(style.cap)));
-  context.set("lineJoin", std::string(CssLineJoin(style.join)));
-  context.set("miterLimit", style.miter_limit);
-  context.call<void>("setLineDash", dashes);
-  context.set("lineDashOffset", style.dash_offset);
-}
-
-void ApplyTransform(val& context, Transform2D transform) {
-  context.call<void>(
-      "transform",
-      transform.m11,
-      transform.m12,
-      transform.m21,
-      transform.m22,
-      transform.translate_x,
-      transform.translate_y
-  );
-}
-
-val CreateGradient(val& context, Rect rect, const LinearGradient& gradient) {
-  context.call<void>("save");
-  ApplyTransform(context, ResolveGradientTransform(rect, gradient));
-  val result = context.call<val>(
-      "createLinearGradient", gradient.start.x, gradient.start.y, gradient.end.x, gradient.end.y
-  );
-  context.call<void>("restore");
-  for (const GradientStop& stop : gradient.stops) {
-    result.call<void>("addColorStop", stop.offset, CssColor(stop.color));
+  ops.insert(ops.end(), {
+      static_cast<std::uint32_t>(PaintOp::SetSolidFill),
+      PackColorRgb(style.foreground),
+      PackColorAlpha10k(style.foreground),
+  });
+  if (underline) {
+    ops.push_back(static_cast<std::uint32_t>(PaintOp::FillRect));
+    floats.insert(floats.end(), {
+        x,
+        baseline + metrics.underline_position - metrics.underline_thickness * 0.5F,
+        width,
+        metrics.underline_thickness,
+    });
   }
-  return result;
-}
-
-val CreateGradient(val& context, Rect rect, const RadialGradient& gradient) {
-  context.call<void>("save");
-  ApplyTransform(context, ResolveGradientTransform(rect, gradient));
-  val result = context.call<val>("createRadialGradient", gradient.center.x, gradient.center.y, 0.0F,
-                                 gradient.center.x, gradient.center.y, gradient.radius.width);
-  context.call<void>("restore");
-  for (const GradientStop& stop : gradient.stops) {
-    result.call<void>("addColorStop", stop.offset, CssColor(stop.color));
+  if (strike_through) {
+    ops.push_back(static_cast<std::uint32_t>(PaintOp::FillRect));
+    floats.insert(floats.end(), {
+        x,
+        baseline - metrics.strike_through_position - metrics.strike_through_thickness * 0.5F,
+        width,
+        metrics.strike_through_thickness,
+    });
   }
-  return result;
-}
-
-val CreateBrushStyle(val& context, Rect bounds, const Brush& brush) {
-  return std::visit(
-      [&context, bounds](const auto& value) -> val {
-        using Value = std::decay_t<decltype(value)>;
-        if constexpr (std::same_as<Value, Color>) {
-          return val(CssColor(value));
-        } else {
-          return CreateGradient(context, bounds, value);
-        }
-      },
-      brush.Get()
-  );
 }
 
 void AddRoundedRect(val& context, Rect rect, CornerRadii radii) {
@@ -901,20 +1426,11 @@ void AddPath(val& context, const Path& path) {
   }
 }
 
-float MeasureWidth(val& context, std::string_view text) {
-  return NumberProperty(context.call<val>("measureText", std::string(text)), "width", 0.0F);
-}
-
-FontMetrics ResolveWebFontMetrics(val& context, const Font& font) {
-  context.set("font", CssFont(font));
-  context.set("textBaseline", std::string("alphabetic"));
-  const val measured = context.call<val>("measureText", std::string("Mg"));
-  const float fallback_ascent = font.Size() * 0.8F;
-  const float fallback_descent = font.Size() * 0.2F;
-  const float actual_ascent = NumberProperty(measured, "actualBoundingBoxAscent", fallback_ascent);
-  const float actual_descent = NumberProperty(measured, "actualBoundingBoxDescent", fallback_descent);
-  const float ascent = NumberProperty(measured, "fontBoundingBoxAscent", actual_ascent);
-  const float descent = NumberProperty(measured, "fontBoundingBoxDescent", actual_descent);
+FontMetrics ResolveWebFontMetrics(const val& context, const Font& font, const std::string& css_font) {
+  float bounds[2]{font.Size() * 0.8F, font.Size() * 0.2F};
+  MeasureWebFontMetrics(context.as_handle(), css_font.c_str(), bounds);
+  const float ascent = bounds[0];
+  const float descent = bounds[1];
   const float leading = std::max(0.0F, font.Size() * 1.2F - ascent - descent);
   return {
       ascent,
@@ -927,58 +1443,60 @@ FontMetrics ResolveWebFontMetrics(val& context, const Font& font) {
   };
 }
 
-void DrawTextDecorations(
-    val& context, float x, float baseline, float width, const TextStyle& style, const FontMetrics& metrics
-) {
-  context.set("fillStyle", CssColor(style.foreground));
-  if (HasTextDecoration(style.decoration, TextDecoration::Underline)) {
-    context.call<void>(
-        "fillRect",
-        x,
-        baseline + metrics.underline_position - metrics.underline_thickness * 0.5F,
-        width,
-        metrics.underline_thickness
-    );
-  }
-  if (HasTextDecoration(style.decoration, TextDecoration::StrikeThrough)) {
-    context.call<void>(
-        "fillRect",
-        x,
-        baseline - metrics.strike_through_position - metrics.strike_through_thickness * 0.5F,
-        width,
-        metrics.strike_through_thickness
-    );
-  }
-}
-
 std::vector<TextOffset> BrowserGraphemeBoundaries(std::string_view text, std::string_view locale) {
-  const TextOffset length = Utf16Length(text).value_or(0);
-  std::vector<TextOffset> result{0};
-  if (length == 0) {
-    return result;
+  const std::optional<TextOffset> utf16_length = Utf16Length(text);
+  if (!utf16_length.has_value()) {
+    return GraphemeBoundaries(text);
   }
-  try {
-    const val segmenter_type = val::global("Intl")["Segmenter"];
-    if (!segmenter_type.isUndefined()) {
-      val options = val::object();
-      options.set("granularity", std::string("grapheme"));
-      const val locale_value = locale.empty() ? val::undefined() : val(std::string(locale));
-      const val segmenter = segmenter_type.new_(locale_value, options);
-      const val segments = val::global("Array").call<val>("from", segmenter.call<val>("segment", std::string(text)));
-      const auto count = segments["length"].as<unsigned int>();
-      for (unsigned int index = 0; index < count; ++index) {
-        const TextOffset offset = segments[index]["index"].as<TextOffset>();
-        if (offset > result.back() && offset < length) {
-          result.push_back(offset);
-        }
+  const TextOffset length = *utf16_length;
+  if (length == 0) {
+    return {0};
+  }
+  if (length <= static_cast<TextOffset>(std::numeric_limits<std::uint32_t>::max() - 2U)) {
+    std::vector<std::uint32_t> raw_offsets(static_cast<std::size_t>(length) + 2U);
+    const std::string locale_storage(locale);
+    const int count = SegmentWebGraphemes(
+        text.data(),
+        text.size(),
+        locale.empty() ? nullptr : locale_storage.c_str(),
+        raw_offsets.data(),
+        static_cast<std::uint32_t>(raw_offsets.size())
+    );
+    if (count > 0) {
+      std::vector<TextOffset> result(static_cast<std::size_t>(count));
+      for (int index = 0; index < count; ++index) {
+        result[static_cast<std::size_t>(index)] = static_cast<TextOffset>(raw_offsets[static_cast<std::size_t>(index)]);
       }
-      result.push_back(length);
       return result;
     }
-  } catch (...) {
   }
-
   return GraphemeBoundaries(text);
+}
+
+std::uint32_t RoundWebBackingExtent(float logical_extent, float display_scale) noexcept {
+  const double scaled = static_cast<double>(logical_extent) * static_cast<double>(display_scale);
+  if (!std::isfinite(scaled) || scaled <= 1.0) {
+    return 1U;
+  }
+  constexpr double max_extent = static_cast<double>(std::numeric_limits<std::uint32_t>::max());
+  if (scaled >= max_extent) {
+    return std::numeric_limits<std::uint32_t>::max();
+  }
+  return static_cast<std::uint32_t>(std::llround(scaled));
+}
+
+// Only the live window's base canvas fills an opaque background every frame; offscreen snapshots and PlatformView
+// overlay slices must retain an alpha channel. An opaque surface enables LCD subpixel text antialiasing on Windows.
+val AcquireCanvas2DContext(const val& canvas, bool opaque) {
+  if (opaque) {
+    val options = val::object();
+    options.set("alpha", false);
+    val context = canvas.call<val>("getContext", std::string("2d"), options);
+    if (!context.isNull() && !context.isUndefined()) {
+      return context;
+    }
+  }
+  return canvas.call<val>("getContext", std::string("2d"));
 }
 
 } // namespace
@@ -1000,31 +1518,35 @@ public:
     mutable std::vector<CaretStop> carets;
   };
 
-  WebTextLayout(val context, const AttributedText& text, Font font, float max_width, TextLayoutOptions options,
-      bool caret_geometry = true)
-      : context_(std::move(context)), text_(text), font_(std::move(font)), options_(std::move(options)),
-        max_width_(max_width) {
+  WebTextLayout(WebRenderer& renderer, val context, const AttributedText& text, Font font, LineHeight line_height,
+      float max_width, TextLayoutOptions options, bool caret_geometry = true)
+      : context_(std::move(context)), text_(text), font_(std::move(font)), line_height_(line_height),
+        options_(std::move(options)), max_width_(max_width) {
     direction_ = ResolveWebTextDirection(text_.PlainText(), options_.shaping.direction);
-    ConfigureContext(context_);
-    font_metrics_ = ResolveWebFontMetrics(context_, font_);
+    font_metrics_ = renderer.Metrics(font_);
     // Geometry depends on effective font runs, not color or link boundaries; merge equal-font neighbors first.
     for (const auto& run : ResolveTextRuns(text_, TextStyle{.font = font_})) {
-      if (!run.inline_object && !font_runs_.empty() && !font_runs_.back().inline_object &&
-          font_runs_.back().style.font == run.style.font) {
-        font_runs_.back().range.end = run.range.end;
+      if (!run.inline_object && !font_runs_.empty() && !font_runs_.back().resolved.inline_object &&
+          font_runs_.back().resolved.style.font == run.style.font) {
+        font_runs_.back().resolved.range.end = run.range.end;
+      } else if (run.inline_object) {
+        font_runs_.push_back({run, {}, {}});
       } else {
-        font_runs_.push_back(run);
+        font_runs_.push_back({run, CssFont(run.style.font), renderer.Metrics(run.style.font)});
       }
     }
     BuildBoundaries();
+    ConfigureContext(context_);
     BuildLines(max_width_, caret_geometry);
+    active_css_font_ = nullptr;
     // Geometry is materialized during construction and must not depend on later changes to the shared Canvas state.
     context_ = val::undefined();
   }
 
-  bool
-  Matches(const AttributedText& text, const Font& font, float max_width, const TextLayoutOptions& options) const noexcept {
-    return options_ == options && max_width_ == max_width && TextLayoutInputsEqual(text_, font_, text, font);
+  bool Matches(const AttributedText& text, const Font& font, LineHeight line_height, float max_width,
+               const TextLayoutOptions& options) const noexcept {
+    return options_ == options && max_width_ == max_width && line_height_ == line_height &&
+           TextLayoutInputsEqual(text_, font_, text, font);
   }
 
   Size Measure() const override {
@@ -1153,13 +1675,21 @@ public:
 
   std::size_t RetainedBytes() const noexcept {
     std::size_t bytes = sizeof(*this) + ParagraphCacheCost(text_) + boundaries_.size() * sizeof(TextOffset);
-    bytes += font_runs_.size() * sizeof(ResolvedTextRun) + lines_.size() * sizeof(Line);
+    bytes += font_runs_.size() * sizeof(FontRun) + lines_.size() * sizeof(Line);
+    for (const FontRun& run : font_runs_) {
+      bytes += run.css_font.capacity();
+    }
     // Charge possible advances and vector capacity up front, even when drawing fills only a few offsets.
     bytes += 2 * (boundaries_.size() + 2 * lines_.size()) * sizeof(CaretStop);
     return bytes;
   }
 
 private:
+  struct FontRun {
+    ResolvedTextRun resolved;
+    std::string css_font;
+    FontMetrics metrics;
+  };
   Rect FragmentRect(const Line& line, float left, float right) const noexcept {
     if (direction_ == TextDirection::RightToLeft) {
       left = line.width - left;
@@ -1169,10 +1699,11 @@ private:
   }
 
   void ConfigureContext(val& context) const {
-    context.set("font", CssFont(font_));
-    context.set("textBaseline", std::string("alphabetic"));
-    context.set("direction", std::string(CssDirection(direction_)));
-    context.set("lang", options_.shaping.locale.empty() ? std::string("inherit") : options_.shaping.locale);
+    ConfigureWebTextContext(
+        context.as_handle(),
+        CssDirection(direction_),
+        options_.shaping.locale.empty() ? "inherit" : options_.shaping.locale.c_str()
+    );
   }
 
   void BuildBoundaries() {
@@ -1188,22 +1719,272 @@ private:
   }
 
   // Shape each font-run prefix as a unit; adding isolated character widths would lose contextual advances.
-  float Width(val& context, TextOffset start, TextOffset end) const {
+  float Width(val& context, TextOffset start, TextOffset end, bool preserve_state = false) const {
+    if (start >= end) {
+      return 0.0F;
+    }
     float width = 0.0F;
-    ConfigureContext(context);
-    auto run = std::lower_bound(font_runs_.begin(), font_runs_.end(), start, [](const auto& item, TextOffset offset) {
-      return item.range.end <= offset;
-    });
-    for (; run != font_runs_.end() && run->range.start < end; ++run) {
-      if (run->inline_object) {
-        width += run->inline_object->width;
+    const char* direction_css = preserve_state ? CssDirection(direction_) : nullptr;
+    const char* lang_css =
+        preserve_state ? (options_.shaping.locale.empty() ? "inherit" : options_.shaping.locale.c_str()) : nullptr;
+    auto run = std::lower_bound(font_runs_.begin(), font_runs_.end(), start,
+        [](const FontRun& item, TextOffset offset) { return item.resolved.range.end <= offset; });
+    for (; run != font_runs_.end() && run->resolved.range.start < end; ++run) {
+      if (run->resolved.inline_object) {
+        width += run->resolved.inline_object->width;
         continue;
       }
-      const TextRange range{std::max(start, run->range.start), std::min(end, run->range.end)};
-      context.set("font", CssFont(run->style.font));
-      width += MeasureWidth(context, text_.TextInRange(range));
+      const char* font_ptr = run->css_font.c_str();
+      if (!preserve_state) {
+        if (active_css_font_ != nullptr && *active_css_font_ == run->css_font) {
+          font_ptr = nullptr;
+        } else {
+          active_css_font_ = &run->css_font;
+        }
+      }
+      const TextRange range{std::max(start, run->resolved.range.start), std::min(end, run->resolved.range.end)};
+      const std::string slice = text_.TextInRange(range);
+      width += MeasureWebTextWidth(
+          context.as_handle(),
+          font_ptr,
+          direction_css,
+          lang_css,
+          slice.data(),
+          slice.size(),
+          preserve_state ? 1 : 0
+      );
     }
     return width;
+  }
+
+  void BuildLines(float max_width, bool caret_geometry) {
+    const TextOffset length = boundaries_.back();
+    const bool constrained = std::isfinite(max_width);
+    if (constrained && max_width <= 0.0F) {
+      metrics_ = {};
+      return;
+    }
+
+    if (!caret_geometry) {
+      BuildLinesFast(max_width, constrained);
+    } else {
+      TextOffset line_start = 0;
+      TextOffset last_break = -1;
+      TextOffset previous = 0;
+      // Prefix advances belong to the current line_start and must be discarded whenever a line break moves it.
+      std::vector<CaretStop> prefixes;
+      const auto objects = text_.InlineObjects();
+      auto object = objects.begin();
+      for (std::size_t index = 1; index < boundaries_.size(); ++index) {
+        TextOffset boundary = boundaries_[index];
+        const std::string cluster = text_.TextInRange({previous, boundary});
+        if (IsWebHardLineBreak(cluster)) {
+          // Scalar fallback may split CRLF; consume it as one hard break without normalizing source offsets.
+          if (cluster == "\r" && index + 1 < boundaries_.size() &&
+              text_.TextInRange({boundary, boundaries_[index + 1]}) == "\n") {
+            boundary = boundaries_[++index];
+          }
+          AddLine(line_start, previous, prefixes, caret_geometry);
+          prefixes.clear();
+          line_start = boundary;
+          last_break = -1;
+          previous = boundary;
+          continue;
+        }
+        const bool is_object = object != objects.end() && object->offset == previous;
+        if (constrained && options_.wrap == TextWrap::Word && line_start < previous) {
+          const float width = Width(context_, line_start, boundary);
+          prefixes.push_back({boundary, width});
+          if (width > max_width) {
+            const TextOffset end = !is_object && last_break > line_start ? last_break : previous;
+            AddLine(line_start, end, prefixes, caret_geometry);
+            prefixes.clear();
+            line_start = end;
+            last_break = -1;
+            // Reconsider the remaining clusters with advances and break opportunities relative to the new line.
+            const auto next = std::lower_bound(boundaries_.begin(), boundaries_.begin() + index, end);
+            index = static_cast<std::size_t>(next - boundaries_.begin());
+            previous = end;
+            continue;
+          }
+        }
+        if (is_object || cluster == " " || cluster == "\t" || cluster == "-") {
+          last_break = boundary;
+        }
+        if (is_object) {
+          ++object;
+        }
+        previous = boundary;
+      }
+      AddLine(line_start, length, prefixes, caret_geometry);
+    }
+
+    const float width =
+        constrained && options_.wrap == TextWrap::Word ? std::min(max_width, widest_line_) : widest_line_;
+    metrics_ = {
+        {std::ceil(width), std::ceil(lines_.back().top + lines_.back().height)},
+        lines_.empty() ? 0.0F : lines_.front().baseline,
+        lines_.empty() ? 0.0F : lines_.back().baseline,
+        lines_.size(),
+    };
+    alignment_width_ = constrained ? max_width : metrics_.size.width;
+  }
+
+  // Measurement and painting do not need per-cluster caret stops: probe whole hard-break segments first, step across
+  // break tokens (including before and after inline objects so object overflow wraps at the object boundary), and
+  // binary-search clusters only inside an overwide unbroken first token. Keep prefixes sorted by offset for AddLine.
+  void BuildLinesFast(float max_width, bool constrained) {
+    const auto objects = text_.InlineObjects();
+    std::vector<CaretStop> prefixes;
+    std::size_t seg_start_idx = 0;
+    while (true) {
+      std::size_t seg_end_idx = seg_start_idx;
+      std::size_t next_seg_start_idx = boundaries_.size();
+      bool has_hard_break = false;
+      while (seg_end_idx + 1 < boundaries_.size()) {
+        const TextOffset prev_offset = boundaries_[seg_end_idx];
+        const TextOffset next_offset = boundaries_[seg_end_idx + 1];
+        const std::string cluster = text_.TextInRange({prev_offset, next_offset});
+        if (IsWebHardLineBreak(cluster)) {
+          has_hard_break = true;
+          next_seg_start_idx = seg_end_idx + 1;
+          if (cluster == "\r" && next_seg_start_idx + 1 < boundaries_.size() &&
+              text_.TextInRange({next_offset, boundaries_[next_seg_start_idx + 1]}) == "\n") {
+            ++next_seg_start_idx;
+          }
+          break;
+        }
+        ++seg_end_idx;
+      }
+
+      if (!constrained || options_.wrap != TextWrap::Word || seg_end_idx - seg_start_idx <= 1) {
+        AddLine(boundaries_[seg_start_idx], boundaries_[seg_end_idx], prefixes, false);
+        prefixes.clear();
+      } else {
+        std::size_t line_start_idx = seg_start_idx;
+        while (line_start_idx < seg_end_idx) {
+          if (seg_end_idx - line_start_idx <= 1) {
+            AddLine(boundaries_[line_start_idx], boundaries_[seg_end_idx], prefixes, false);
+            prefixes.clear();
+            break;
+          }
+          const TextOffset line_start = boundaries_[line_start_idx];
+          const float seg_width = Width(context_, line_start, boundaries_[seg_end_idx]);
+          InsertPrefix(prefixes, boundaries_[seg_end_idx], seg_width);
+          if (seg_width <= max_width) {
+            AddLine(line_start, boundaries_[seg_end_idx], prefixes, false);
+            prefixes.clear();
+            break;
+          }
+
+          TextOffset last_break = -1;
+          std::size_t tok_start_idx = line_start_idx;
+          while (tok_start_idx < seg_end_idx) {
+            std::size_t tok_end_idx = tok_start_idx;
+            bool tok_is_object = false;
+            bool tok_sets_break = false;
+            if (HasInlineObjectAt(objects, boundaries_[tok_start_idx])) {
+              tok_end_idx = tok_start_idx + 1;
+              tok_is_object = true;
+              tok_sets_break = true;
+            } else {
+              std::size_t cursor = tok_start_idx;
+              while (cursor < seg_end_idx) {
+                if (cursor > tok_start_idx && HasInlineObjectAt(objects, boundaries_[cursor])) {
+                  break;
+                }
+                const std::string cluster = text_.TextInRange({boundaries_[cursor], boundaries_[cursor + 1]});
+                ++cursor;
+                if (cluster == " " || cluster == "\t" || cluster == "-") {
+                  tok_sets_break = true;
+                  break;
+                }
+              }
+              tok_end_idx = cursor;
+            }
+
+            if (tok_end_idx == line_start_idx + 1) {
+              if (tok_sets_break) {
+                last_break = boundaries_[tok_end_idx];
+              }
+              tok_start_idx = tok_end_idx;
+              continue;
+            }
+
+            const float tok_width = LookupOrMeasurePrefix(prefixes, line_start, boundaries_[tok_end_idx]);
+            if (tok_width <= max_width) {
+              if (tok_sets_break) {
+                last_break = boundaries_[tok_end_idx];
+              }
+              tok_start_idx = tok_end_idx;
+              continue;
+            }
+
+            std::size_t end_idx = line_start_idx + 1;
+            if (!tok_is_object && last_break > line_start) {
+              const auto found = std::lower_bound(
+                  boundaries_.begin() + static_cast<std::ptrdiff_t>(line_start_idx),
+                  boundaries_.begin() + static_cast<std::ptrdiff_t>(tok_end_idx),
+                  last_break
+              );
+              end_idx = static_cast<std::size_t>(found - boundaries_.begin());
+            } else if (tok_is_object) {
+              end_idx = tok_start_idx;
+            } else {
+              std::size_t low = std::max(tok_start_idx + 1, line_start_idx + 2);
+              std::size_t high = tok_end_idx;
+              while (low < high) {
+                const std::size_t mid = low + (high - low) / 2;
+                if (LookupOrMeasurePrefix(prefixes, line_start, boundaries_[mid]) > max_width) {
+                  high = mid;
+                } else {
+                  low = mid + 1;
+                }
+              }
+              end_idx = low - 1;
+            }
+
+            AddLine(line_start, boundaries_[end_idx], prefixes, false);
+            prefixes.clear();
+            line_start_idx = end_idx;
+            break;
+          }
+        }
+      }
+
+      if (!has_hard_break) {
+        break;
+      }
+      seg_start_idx = next_seg_start_idx;
+    }
+  }
+
+  static bool HasInlineObjectAt(std::span<const TextInlineObject> objects, TextOffset offset) noexcept {
+    if (objects.empty()) {
+      return false;
+    }
+    const auto found = std::lower_bound(objects.begin(), objects.end(), offset,
+        [](const TextInlineObject& item, TextOffset target) { return item.offset < target; });
+    return found != objects.end() && found->offset == offset;
+  }
+
+  static void InsertPrefix(std::vector<CaretStop>& prefixes, TextOffset offset, float advance) {
+    const auto found = std::lower_bound(prefixes.begin(), prefixes.end(), offset,
+        [](const CaretStop& stop, TextOffset target) { return stop.offset < target; });
+    if (found == prefixes.end() || found->offset != offset) {
+      prefixes.insert(found, {offset, advance});
+    }
+  }
+
+  float LookupOrMeasurePrefix(std::vector<CaretStop>& prefixes, TextOffset start, TextOffset offset) const {
+    const auto found = std::lower_bound(prefixes.begin(), prefixes.end(), offset,
+        [](const CaretStop& stop, TextOffset target) { return stop.offset < target; });
+    if (found != prefixes.end() && found->offset == offset) {
+      return found->advance;
+    }
+    const float advance = Width(context_, start, offset);
+    prefixes.insert(found, {offset, advance});
+    return advance;
   }
 
   void AddLine(TextOffset start, TextOffset end, const std::vector<CaretStop>& prefixes, bool caret_geometry) {
@@ -1216,21 +1997,21 @@ private:
     const float width = advance(end);
     float ascent = font_metrics_.ascent + font_metrics_.leading * 0.5F;
     float descent = font_metrics_.descent + font_metrics_.leading * 0.5F;
-    auto run = std::lower_bound(font_runs_.begin(), font_runs_.end(), start, [](const auto& item, TextOffset offset) {
-      return item.range.end <= offset;
-    });
-    for (; run != font_runs_.end() && run->range.start < end; ++run) {
-      if (run->inline_object) {
-        ascent = std::max(ascent, run->inline_object->ascent);
-        descent = std::max(descent, run->inline_object->descent);
+    auto run = std::lower_bound(font_runs_.begin(), font_runs_.end(), start,
+        [](const FontRun& item, TextOffset offset) { return item.resolved.range.end <= offset; });
+    for (; run != font_runs_.end() && run->resolved.range.start < end; ++run) {
+      if (run->resolved.inline_object) {
+        ascent = std::max(ascent, run->resolved.inline_object->ascent);
+        descent = std::max(descent, run->resolved.inline_object->descent);
         continue;
       }
-      const auto metrics = ResolveWebFontMetrics(context_, run->style.font);
-      ascent = std::max(ascent, metrics.ascent + metrics.leading * 0.5F);
-      descent = std::max(descent, metrics.descent + metrics.leading * 0.5F);
+      ascent = std::max(ascent, run->metrics.ascent + run->metrics.leading * 0.5F);
+      descent = std::max(descent, run->metrics.descent + run->metrics.leading * 0.5F);
     }
+    const float natural_height = std::max(1.0F, ascent + descent);
+    const auto resolved_line = ResolveHalfLeading(natural_height, ascent, line_height_, font_.Size());
     const float top = lines_.empty() ? 0.0F : lines_.back().top + lines_.back().height;
-    lines_.push_back({start, end, width, top + ascent, top, std::max(1.0F, ascent + descent), {}});
+    lines_.push_back({start, end, width, top + resolved_line.baseline_offset, top, resolved_line.height, {}});
     Line& line = lines_.back();
     line.carets.push_back({start, 0.0F});
     if (caret_geometry) {
@@ -1252,75 +2033,6 @@ private:
     widest_line_ = std::max(widest_line_, width);
   }
 
-  void BuildLines(float max_width, bool caret_geometry) {
-    const TextOffset length = boundaries_.back();
-    const bool constrained = std::isfinite(max_width);
-    if (constrained && max_width <= 0.0F) {
-      metrics_ = {};
-      return;
-    }
-
-    TextOffset line_start = 0;
-    TextOffset last_break = -1;
-    TextOffset previous = 0;
-    // Prefix advances belong to the current line_start and must be discarded whenever a line break moves it.
-    std::vector<CaretStop> prefixes;
-    const auto objects = text_.InlineObjects();
-    auto object = objects.begin();
-    for (std::size_t index = 1; index < boundaries_.size(); ++index) {
-      TextOffset boundary = boundaries_[index];
-      const std::string cluster = text_.TextInRange({previous, boundary});
-      if (IsWebHardLineBreak(cluster)) {
-        // Scalar fallback may split CRLF; consume it as one hard break without normalizing source offsets.
-        if (cluster == "\r" && index + 1 < boundaries_.size() &&
-            text_.TextInRange({boundary, boundaries_[index + 1]}) == "\n") {
-          boundary = boundaries_[++index];
-        }
-        AddLine(line_start, previous, prefixes, caret_geometry);
-        prefixes.clear();
-        line_start = boundary;
-        last_break = -1;
-        previous = boundary;
-        continue;
-      }
-      const bool is_object = object != objects.end() && object->offset == previous;
-      if (constrained && options_.wrap == TextWrap::Word && line_start < previous) {
-        const float width = Width(context_, line_start, boundary);
-        prefixes.push_back({boundary, width});
-        if (width > max_width) {
-          const TextOffset end = !is_object && last_break > line_start ? last_break : previous;
-          AddLine(line_start, end, prefixes, caret_geometry);
-          prefixes.clear();
-          line_start = end;
-          last_break = -1;
-          // Reconsider the remaining clusters with advances and break opportunities relative to the new line.
-          const auto next = std::lower_bound(boundaries_.begin(), boundaries_.begin() + index, end);
-          index = static_cast<std::size_t>(next - boundaries_.begin());
-          previous = end;
-          continue;
-        }
-      }
-      if (is_object || cluster == " " || cluster == "\t" || cluster == "-") {
-        last_break = boundary;
-      }
-      if (is_object) {
-        ++object;
-      }
-      previous = boundary;
-    }
-    AddLine(line_start, length, prefixes, caret_geometry);
-
-    const float width =
-        constrained && options_.wrap == TextWrap::Word ? std::min(max_width, widest_line_) : widest_line_;
-    metrics_ = {
-        {std::ceil(width), std::ceil(lines_.back().top + lines_.back().height)},
-        lines_.empty() ? 0.0F : lines_.front().baseline,
-        lines_.empty() ? 0.0F : lines_.back().baseline,
-        lines_.size(),
-    };
-    alignment_width_ = constrained ? max_width : metrics_.size.width;
-  }
-
   float LineTop(const Line& line) const noexcept {
     return line.top;
   }
@@ -1333,7 +2045,7 @@ private:
     if (found != line.carets.end() && found->offset == aligned) {
       return found->advance;
     }
-    const float advance = Width(context, line.start, aligned);
+    const float advance = Width(context, line.start, aligned, true);
     line.carets.insert(found, {aligned, advance});
     return advance;
   }
@@ -1375,9 +2087,11 @@ private:
   }
 
   mutable val context_;
+  mutable const std::string* active_css_font_ = nullptr;
   AttributedText text_;
-  std::vector<ResolvedTextRun> font_runs_;
+  std::vector<FontRun> font_runs_;
   Font font_;
+  LineHeight line_height_{};
   TextLayoutOptions options_;
   TextDirection direction_ = TextDirection::LeftToRight;
   FontMetrics font_metrics_;
@@ -1400,15 +2114,11 @@ struct WebRenderer::CachedExternalTexture {
   std::uint64_t draw_epoch = std::numeric_limits<std::uint64_t>::max();
 };
 
-WebRenderer::WebRenderer(std::uintptr_t session_id, val canvas)
-    : canvas_(std::move(canvas)), context_(canvas_.call<val>("getContext", std::string("2d"))),
-      session_id_(session_id) {
-  if (context_.isNull() || context_.isUndefined()) {
-    throw std::runtime_error("HuxerUI Web Canvas 2D context is unavailable");
-  }
-}
-
-WebRenderer::~WebRenderer() = default;
+struct WebRenderer::CachedFontMetrics {
+  Font font;
+  std::string css_font;
+  FontMetrics metrics;
+};
 
 void ResetWebFonts() {
   EM_ASM({
@@ -1421,11 +2131,56 @@ void ResetWebFonts() {
   WebFontOwners().clear();
 }
 
-void WebRenderer::SetViewport(Size viewport, float display_scale) {
-  viewport_ = viewport;
-  display_scale_ = std::max(1.0F, display_scale);
-  canvas_.set("width", static_cast<unsigned int>(std::ceil(viewport.width * display_scale_)));
-  canvas_.set("height", static_cast<unsigned int>(std::ceil(viewport.height * display_scale_)));
+WebViewportMetrics ResolveWebViewportMetrics(Size viewport, float display_scale, std::uint32_t device_pixel_width,
+                                             std::uint32_t device_pixel_height) noexcept {
+  const float width = std::isfinite(viewport.width) ? std::max(0.0F, viewport.width) : 0.0F;
+  const float height = std::isfinite(viewport.height) ? std::max(0.0F, viewport.height) : 0.0F;
+  const float scale = std::isfinite(display_scale) ? std::max(1.0F, display_scale) : 1.0F;
+  if (width <= 0.0F || height <= 0.0F) {
+    return {
+        .viewport = {width, height},
+        .display_scale = scale,
+        .pixel_width = 0,
+        .pixel_height = 0,
+        .scale_x = static_cast<double>(scale),
+        .scale_y = static_cast<double>(scale),
+    };
+  }
+  const std::uint32_t resolved_width =
+      device_pixel_width > 0 ? device_pixel_width : RoundWebBackingExtent(width, scale);
+  const std::uint32_t resolved_height =
+      device_pixel_height > 0 ? device_pixel_height : RoundWebBackingExtent(height, scale);
+  return {
+      .viewport = {width, height},
+      .display_scale = scale,
+      .pixel_width = resolved_width,
+      .pixel_height = resolved_height,
+      .scale_x = static_cast<double>(resolved_width) / static_cast<double>(width),
+      .scale_y = static_cast<double>(resolved_height) / static_cast<double>(height),
+  };
+}
+
+WebRenderer::WebRenderer(std::uintptr_t session_id, val canvas)
+    : canvas_(std::move(canvas)), base_context_(AcquireCanvas2DContext(canvas_, session_id != 0)),
+      context_(base_context_), session_id_(session_id) {
+  if (context_.isNull() || context_.isUndefined()) {
+    throw std::runtime_error("HuxerUI Web Canvas 2D context is unavailable");
+  }
+}
+WebRenderer::~WebRenderer() = default;
+
+void WebRenderer::SetViewport(Size viewport, float display_scale, std::uint32_t pixel_width,
+                              std::uint32_t pixel_height) {
+  const WebViewportMetrics resolved = ResolveWebViewportMetrics(viewport, display_scale, pixel_width, pixel_height);
+  viewport_ = resolved.viewport;
+  display_scale_ = resolved.display_scale;
+  pixel_width_ = resolved.pixel_width;
+  pixel_height_ = resolved.pixel_height;
+  scale_x_ = resolved.scale_x;
+  scale_y_ = resolved.scale_y;
+  // ResizeObserver fires after requestAnimationFrame and before browser compositing; deferring canvas.width/height
+  // updates until DrawTarget paints prevents an {alpha: false} canvas from flashing opaque black until the next rAF.
+  has_viewport_size_ = true;
   force_redraw_ = true;
 }
 
@@ -1436,6 +2191,7 @@ void WebRenderer::Invalidate() noexcept {
 void WebRenderer::InvalidateTextMetrics() noexcept {
   measured_paragraphs_.clear();
   drawn_paragraphs_.clear();
+  font_metrics_.clear();
   paragraph_bytes_ = 0;
   drawn_paragraph_bytes_ = 0;
   Invalidate();
@@ -1495,11 +2251,29 @@ const val* WebRenderer::FrameFor(const std::shared_ptr<ExternalTexture>& texture
   return entry.frame.isNull() || entry.frame.isUndefined() ? nullptr : &entry.frame;
 }
 
+FontMetrics WebRenderer::CachedMetrics(const Font& font) {
+  // Custom fonts switch CssFont() from the fallback stack to huxerui_font_<id> once FontFace loading resolves.
+  const std::string css_font = CssFont(font);
+  for (const CachedFontMetrics& entry : font_metrics_) {
+    if (entry.font == font && entry.css_font == css_font) {
+      return entry.metrics;
+    }
+  }
+  if (font_metrics_.size() >= 128) {
+    font_metrics_.erase(font_metrics_.begin());
+  }
+  const FontMetrics resolved = ResolveWebFontMetrics(base_context_, font, css_font);
+  font_metrics_.push_back({font, css_font, resolved});
+  return resolved;
+}
+
 std::shared_ptr<WebTextLayout> WebRenderer::ParagraphFor(const AttributedText& text, const TextStyle& style,
     float max_width, const TextLayoutOptions& options, bool drawing) {
   auto shaping = options;
   shaping.vertical_align = TextVerticalAlign::Top;
-  const auto matches = [&](const auto& layout) { return layout->Matches(text, style.font, max_width, shaping); };
+  const auto matches = [&](const auto& layout) {
+    return layout->Matches(text, style.font, style.line_height, max_width, shaping);
+  };
   const auto drawn = std::find_if(drawn_paragraphs_.begin(), drawn_paragraphs_.end(), matches);
   if (drawn != drawn_paragraphs_.end()) {
     return *drawn;
@@ -1515,7 +2289,8 @@ std::shared_ptr<WebTextLayout> WebRenderer::ParagraphFor(const AttributedText& t
     return paragraph;
   }
 
-  auto paragraph = std::make_shared<WebTextLayout>(context_, text, style.font, max_width, std::move(shaping), false);
+  auto paragraph = std::make_shared<WebTextLayout>(
+      *this, context_, text, style.font, style.line_height, max_width, std::move(shaping), false);
   constexpr std::size_t maximum_paragraphs = 256;
   const auto bytes = paragraph->RetainedBytes();
   if (bytes > paragraph_cache_budget || (!drawing &&
@@ -1541,21 +2316,22 @@ std::shared_ptr<WebTextLayout> WebRenderer::ParagraphFor(const AttributedText& t
 }
 
 FontMetrics WebRenderer::Metrics(const Font& font) {
-  return ResolveWebFontMetrics(context_, font);
+  return CachedMetrics(font);
 }
 
 TextRunMetrics
 WebRenderer::MeasureRun(std::string_view text, const TextStyle& style, const TextShapingOptions& options) {
-  context_.set("font", CssFont(style.font));
-  context_.set("direction", std::string(CssDirection(ResolveWebTextDirection(text, options.direction))));
-  context_.set("lang", options.locale.empty() ? std::string("inherit") : options.locale);
-  const val measured = context_.call<val>("measureText", std::string(text));
-  const FontMetrics metrics = Metrics(style.font);
-  const float advance = NumberProperty(measured, "width", 0.0F);
-  const float left = NumberProperty(measured, "actualBoundingBoxLeft", 0.0F);
-  const float right = NumberProperty(measured, "actualBoundingBoxRight", advance);
-  const float ascent = NumberProperty(measured, "actualBoundingBoxAscent", metrics.ascent);
-  const float descent = NumberProperty(measured, "actualBoundingBoxDescent", metrics.descent);
+  const FontMetrics metrics = CachedMetrics(style.font);
+  const std::string css_font = CssFont(style.font);
+  const char* direction_css = CssDirection(ResolveWebTextDirection(text, options.direction));
+  const char* lang_css = options.locale.empty() ? "inherit" : options.locale.c_str();
+  float raw[5]{0.0F, 0.0F, 0.0F, metrics.ascent, metrics.descent};
+  MeasureWebTextRun(context_.as_handle(), css_font.c_str(), direction_css, lang_css, text.data(), text.size(), raw);
+  const float advance = raw[0];
+  const float left = raw[1];
+  const float right = raw[2];
+  const float ascent = raw[3];
+  const float descent = raw[4];
   Rect visual_bounds{-left, -ascent, left + right, ascent + descent};
   const auto include_decoration = [&](float center, float thickness) {
     const float top = center - thickness * 0.5F;
@@ -1590,7 +2366,7 @@ TextLayoutMetrics WebRenderer::MeasureText(const AttributedText& text, const Tex
 
 std::unique_ptr<TextLayoutBackend> WebRenderer::CreatePlatformTextLayout(
     const AttributedText& text, const TextStyle& style, float max_width, const TextLayoutOptions& options) {
-  return std::make_unique<WebTextLayout>(context_, text, style.font, max_width, options);
+  return std::make_unique<WebTextLayout>(*this, context_, text, style.font, style.line_height, max_width, options);
 }
 
 struct WebRenderer::CommandRange {
@@ -1601,6 +2377,142 @@ struct WebRenderer::CommandRange {
   std::size_t batch_index = 0;
   std::size_t draw_index = 0;
 };
+
+void WebRenderer::ResetCommandBuffer() {
+  command_ops_.clear();
+  command_floats_.clear();
+  command_strings_.assign({'i', 'n', 'h', 'e', 'r', 'i', 't', '\0'});
+  frame_fonts_.clear();
+}
+
+void WebRenderer::FlushCommands() {
+  if (command_ops_.empty()) {
+    return;
+  }
+  ++command_flush_count_;
+  ExecuteWebPaintCommands(
+      context_.as_handle(),
+      command_ops_.data(),
+      static_cast<std::uint32_t>(command_ops_.size()),
+      command_floats_.empty() ? nullptr : command_floats_.data(),
+      command_strings_.data(),
+      scale_x_,
+      scale_y_
+  );
+  ResetCommandBuffer();
+}
+
+std::uint32_t WebRenderer::InternFrameString(std::string_view value) {
+  if (value.empty() || value == "inherit") {
+    return 0U;
+  }
+  const auto offset = static_cast<std::uint32_t>(command_strings_.size());
+  command_strings_.insert(command_strings_.end(), value.begin(), value.end());
+  command_strings_.push_back('\0');
+  return offset;
+}
+
+std::uint32_t WebRenderer::InternFrameFont(const Font& font) {
+  std::string css_font = CssFont(font);
+  for (const auto& [existing, offset] : frame_fonts_) {
+    if (existing == css_font) {
+      return offset;
+    }
+  }
+  const std::uint32_t offset = InternFrameString(css_font);
+  frame_fonts_.emplace_back(std::move(css_font), offset);
+  return offset;
+}
+
+void WebRenderer::EncodeBrush(Rect bounds, const Brush& brush, bool stroke) {
+  std::visit(
+      [this, bounds, stroke](const auto& value) {
+        using Value = std::decay_t<decltype(value)>;
+        if constexpr (std::same_as<Value, Color>) {
+          command_ops_.insert(command_ops_.end(), {
+              static_cast<std::uint32_t>(stroke ? PaintOp::SetSolidStroke : PaintOp::SetSolidFill),
+              PackColorRgb(value),
+              PackColorAlpha10k(value),
+          });
+        } else if constexpr (std::same_as<Value, LinearGradient>) {
+          const Transform2D transform = ResolveGradientTransform(bounds, value);
+          command_ops_.insert(command_ops_.end(), {
+              static_cast<std::uint32_t>(stroke ? PaintOp::SetLinearGradientStroke : PaintOp::SetLinearGradientFill),
+              static_cast<std::uint32_t>(value.stops.size()),
+          });
+          command_floats_.insert(command_floats_.end(), {
+              transform.m11, transform.m12, transform.m21, transform.m22,
+              transform.translate_x, transform.translate_y,
+              value.start.x, value.start.y, value.end.x, value.end.y,
+          });
+          for (const GradientStop& stop : value.stops) {
+            command_ops_.insert(command_ops_.end(), {PackColorRgb(stop.color), PackColorAlpha10k(stop.color)});
+            command_floats_.push_back(stop.offset);
+          }
+        } else {
+          const Transform2D transform = ResolveGradientTransform(bounds, value);
+          command_ops_.insert(command_ops_.end(), {
+              static_cast<std::uint32_t>(stroke ? PaintOp::SetRadialGradientStroke : PaintOp::SetRadialGradientFill),
+              static_cast<std::uint32_t>(value.stops.size()),
+          });
+          command_floats_.insert(command_floats_.end(), {
+              transform.m11, transform.m12, transform.m21, transform.m22,
+              transform.translate_x, transform.translate_y,
+              value.center.x, value.center.y, value.radius.width,
+          });
+          for (const GradientStop& stop : value.stops) {
+            command_ops_.insert(command_ops_.end(), {PackColorRgb(stop.color), PackColorAlpha10k(stop.color)});
+            command_floats_.push_back(stop.offset);
+          }
+        }
+      },
+      brush.Get()
+  );
+}
+
+void WebRenderer::EncodeStrokeStyle(const StrokeStyle& style) {
+  command_ops_.insert(command_ops_.end(), {
+      PackStrokeCapJoin(style),
+      static_cast<std::uint32_t>(style.dash_pattern.size()),
+  });
+  command_floats_.insert(command_floats_.end(), {style.width, style.miter_limit, style.dash_offset});
+  command_floats_.insert(command_floats_.end(), style.dash_pattern.begin(), style.dash_pattern.end());
+}
+
+void WebRenderer::EncodePath(const Path& path) {
+  const auto& elements = InternalAccess::Elements(path);
+  command_ops_.push_back(static_cast<std::uint32_t>(elements.size()));
+  for (const PathElement& element : elements) {
+    switch (element.verb) {
+    case PathVerb::MoveTo:
+      command_ops_.push_back(0U);
+      command_floats_.insert(command_floats_.end(), {element.points[0].x, element.points[0].y});
+      break;
+    case PathVerb::LineTo:
+      command_ops_.push_back(1U);
+      command_floats_.insert(command_floats_.end(), {element.points[0].x, element.points[0].y});
+      break;
+    case PathVerb::QuadraticTo:
+      command_ops_.push_back(2U);
+      command_floats_.insert(command_floats_.end(), {
+          element.points[0].x, element.points[0].y,
+          element.points[1].x, element.points[1].y,
+      });
+      break;
+    case PathVerb::CubicTo:
+      command_ops_.push_back(3U);
+      command_floats_.insert(command_floats_.end(), {
+          element.points[0].x, element.points[0].y,
+          element.points[1].x, element.points[1].y,
+          element.points[2].x, element.points[2].y,
+      });
+      break;
+    case PathVerb::Close:
+      command_ops_.push_back(4U);
+      break;
+    }
+  }
+}
 
 void WebRenderer::ReplayDrawing(const Drawing& drawing, CommandRange* range) {
   for (const PaintCommand& command : drawing.Commands()) {
@@ -1635,9 +2547,28 @@ void WebRenderer::RenderSceneNode(const RenderNode& node, CommandRange* range, b
 
   Rect sample;
   if (apply_opacity && opacity < 1.0F && range != nullptr) {
-    sample = BackdropGroupBounds(node, std::span{range->batches}.subspan(range->batch_index), display_scale_);
+    const auto remaining = std::span{range->batches}.subspan(range->batch_index);
+    sample = BackdropGroupBounds(node, remaining, static_cast<float>(scale_x_));
+    if (scale_y_ != scale_x_) {
+      const Rect sample_y = BackdropGroupBounds(node, remaining, static_cast<float>(scale_y_));
+      if (!sample_y.IsEmpty()) {
+        if (sample.IsEmpty()) {
+          sample = sample_y;
+        } else {
+          const float left = std::min(sample.x, sample_y.x);
+          const float top = std::min(sample.y, sample_y.y);
+          const float right = std::max(sample.x + sample.width, sample_y.x + sample_y.width);
+          const float bottom = std::max(sample.y + sample.height, sample_y.y + sample_y.height);
+          sample = {left, top, right - left, bottom - top};
+        }
+      }
+    }
+    const float target_width = static_cast<float>(context_["canvas"]["width"].as<unsigned int>());
+    const float target_height = static_cast<float>(context_["canvas"]["height"].as<unsigned int>());
+    sample = sample.Intersection({0.0F, 0.0F, target_width, target_height});
   }
   if (!sample.IsEmpty()) {
+    FlushCommands();
     val canvas = val::global("document").call<val>("createElement", std::string("canvas"));
     canvas.set("width", context_["canvas"]["width"]);
     canvas.set("height", context_["canvas"]["height"]);
@@ -1648,7 +2579,9 @@ void WebRenderer::RenderSceneNode(const RenderNode& node, CommandRange* range, b
                           sample.x, sample.y, sample.width, sample.height);
       context_.call<void>("setTransform", parent.call<val>("getTransform"));
       RenderSceneNode(node, range, false);
+      FlushCommands();
     } catch (...) {
+      ResetCommandBuffer();
       context_ = std::move(parent);
       throw;
     }
@@ -1658,12 +2591,26 @@ void WebRenderer::RenderSceneNode(const RenderNode& node, CommandRange* range, b
     return;
   }
 
-  context_.call<void>("save");
   Transform2D transform = node.transform;
   transform.translate_x += node.offset.x;
   transform.translate_y += node.offset.y;
-  ApplyTransform(context_, transform);
-  context_.set("globalAlpha", context_["globalAlpha"].as<double>() * (apply_opacity ? opacity : 1.0F));
+  const bool has_transform = !transform.IsIdentity();
+  const bool has_opacity = apply_opacity && opacity < 1.0F;
+  const bool needs_save = has_transform || has_opacity;
+  if (needs_save) {
+    command_ops_.push_back(static_cast<std::uint32_t>(PaintOp::Save));
+    if (has_transform) {
+      command_ops_.push_back(static_cast<std::uint32_t>(PaintOp::Transform));
+      command_floats_.insert(command_floats_.end(), {
+          transform.m11, transform.m12, transform.m21, transform.m22,
+          transform.translate_x, transform.translate_y,
+      });
+    }
+    if (has_opacity) {
+      command_ops_.push_back(static_cast<std::uint32_t>(PaintOp::MultiplyAlpha));
+      command_floats_.push_back(opacity);
+    }
+  }
 
   ReplayDrawing(node.content, range);
   for (const RenderClip& clip : node.child_clips) {
@@ -1684,21 +2631,29 @@ void WebRenderer::RenderSceneNode(const RenderNode& node, CommandRange* range, b
     RenderCommand(PopClipCommand{});
   }
   ReplayDrawing(node.foreground, range);
-  context_.call<void>("restore");
+  if (needs_save) {
+    command_ops_.push_back(static_cast<std::uint32_t>(PaintOp::Restore));
+  }
 }
 
 void WebRenderer::RenderCommand(const DrawRectCommand& command) {
   if (command.rect.IsEmpty()) {
     return;
   }
-  context_.set("fillStyle", CreateBrushStyle(context_, command.rect, command.brush));
+  EncodeBrush(command.rect, command.brush, false);
   if (command.corner_radii == CornerRadii{}) {
-    context_.call<void>("fillRect", command.rect.x, command.rect.y, command.rect.width, command.rect.height);
+    command_ops_.push_back(static_cast<std::uint32_t>(PaintOp::FillRect));
+    command_floats_.insert(command_floats_.end(), {
+        command.rect.x, command.rect.y, command.rect.width, command.rect.height,
+    });
     return;
   }
-  context_.call<void>("beginPath");
-  AddRoundedRect(context_, command.rect, command.corner_radii);
-  context_.call<void>("fill");
+  command_ops_.push_back(static_cast<std::uint32_t>(PaintOp::FillRoundedRect));
+  command_floats_.insert(command_floats_.end(), {
+      command.rect.x, command.rect.y, command.rect.width, command.rect.height,
+      command.corner_radii.top_left, command.corner_radii.top_right,
+      command.corner_radii.bottom_right, command.corner_radii.bottom_left,
+  });
 }
 
 void WebRenderer::RenderCommand(const DrawTextCommand& command, const TextLayoutBackend* prepared) {
@@ -1716,43 +2671,154 @@ void WebRenderer::RenderCommand(const DrawTextCommand& command, const TextLayout
   } else if (command.options.vertical_align == TextVerticalAlign::Bottom) {
     vertical_offset = remaining_height;
   }
-  context_.call<void>("save");
-  context_.call<void>("beginPath");
-  context_.call<void>("rect", command.rect.x, command.rect.y, command.rect.width, command.rect.height);
-  context_.call<void>("clip");
-  context_.set("font", CssFont(command.style.font));
-  context_.set("textBaseline", std::string("alphabetic"));
-  context_.set("textAlign", std::string("left"));
-  context_.set("direction", std::string(CssDirection(layout.Direction())));
-  context_.set("lang",
-      command.options.shaping.locale.empty() ? std::string("inherit") : command.options.shaping.locale);
+  const std::uint32_t base_font_offset = InternFrameFont(command.style.font);
+  const std::uint32_t rtl = layout.Direction() == TextDirection::RightToLeft ? 1U : 0U;
+  const std::uint32_t lang_offset = InternFrameString(command.options.shaping.locale);
+  command_ops_.insert(command_ops_.end(), {
+      static_cast<std::uint32_t>(PaintOp::Save),
+      static_cast<std::uint32_t>(PaintOp::SetupParagraph),
+      base_font_offset,
+      rtl,
+      lang_offset,
+  });
+  command_floats_.insert(command_floats_.end(), {
+      command.rect.x, command.rect.y, command.rect.width, command.rect.height,
+  });
   // Cached geometry ignores paint-only changes, so replay resolves appearance from the current command.
   const auto runs = ResolveTextRuns(command.text, command.style);
+  const float origin_x = command.rect.x + command.paragraph_offset.x;
+  const float origin_y = command.rect.y + command.paragraph_offset.y + vertical_offset;
+  const auto draw_capsule = [&](float left, float right, float ascent, float descent, float baseline_y,
+                                const TextSpanBackground& bg) {
+    const Rect box{
+        left - bg.outset.left,
+        baseline_y - ascent - bg.outset.top,
+        (right - left) + bg.outset.Horizontal(),
+        (ascent + descent) + bg.outset.Vertical(),
+    };
+    if (box.width <= 0.0F || box.height <= 0.0F) {
+      return;
+    }
+    const float radius = std::clamp(bg.corner_radius, 0.0F, 0.5F * std::min(box.width, box.height));
+    if (bg.color.alpha > 0.0F) {
+      command_ops_.insert(command_ops_.end(), {
+          static_cast<std::uint32_t>(PaintOp::SetSolidFill),
+          PackColorRgb(bg.color),
+          PackColorAlpha10k(bg.color),
+      });
+      if (radius > 0.0F) {
+        command_ops_.push_back(static_cast<std::uint32_t>(PaintOp::FillRoundedRect));
+        command_floats_.insert(command_floats_.end(), {
+            box.x, box.y, box.width, box.height, radius, radius, radius, radius,
+        });
+      } else {
+        command_ops_.push_back(static_cast<std::uint32_t>(PaintOp::FillRect));
+        command_floats_.insert(command_floats_.end(), {box.x, box.y, box.width, box.height});
+      }
+    }
+    if (bg.border_color.alpha > 0.0F && bg.border_width > 0.0F) {
+      const float stroke_w = std::min({bg.border_width, box.width, box.height});
+      const float inset = stroke_w * 0.5F;
+      const Rect stroke_box{box.x + inset, box.y + inset,
+                            std::max(0.0F, box.width - stroke_w), std::max(0.0F, box.height - stroke_w)};
+      const float stroke_r =
+          std::clamp(radius - inset, 0.0F, 0.5F * std::min(stroke_box.width, stroke_box.height));
+      command_ops_.insert(command_ops_.end(), {
+          static_cast<std::uint32_t>(PaintOp::StrokeCapsuleOutline),
+          PackColorRgb(bg.border_color),
+          PackColorAlpha10k(bg.border_color),
+      });
+      command_floats_.insert(command_floats_.end(), {
+          stroke_box.x, stroke_box.y, stroke_box.width, stroke_box.height, stroke_r, stroke_w,
+      });
+    }
+  };
   for (const WebTextLayout::Line& line : layout.Lines()) {
+    const float baseline_y = origin_y + line.baseline;
+    struct PendingCapsule {
+      TextSpanBackground bg{};
+      float left = 0.0F;
+      float right = 0.0F;
+      float ascent = 0.0F;
+      float descent = 0.0F;
+      bool active = false;
+    } pending;
+    const auto flush_pending = [&] {
+      if (pending.active) {
+        draw_capsule(pending.left, pending.right, pending.ascent, pending.descent, baseline_y, pending.bg);
+        pending.active = false;
+      }
+    };
+    auto bg_run = std::lower_bound(runs.begin(), runs.end(), line.start, [](const auto& item, TextOffset offset) {
+      return item.range.end <= offset;
+    });
+    for (; bg_run != runs.end() && bg_run->range.start < line.end; ++bg_run) {
+      if (!bg_run->background.IsVisible()) {
+        flush_pending();
+        continue;
+      }
+      const TextRange range{std::max(line.start, bg_run->range.start), std::min(line.end, bg_run->range.end)};
+      const Rect fragment =
+          resolved ? layout.FragmentRect(line, range) : layout.PaintFragmentRect(context_, line, range);
+      const float frag_left = origin_x + fragment.x;
+      const float frag_right = frag_left + fragment.width;
+      const FontMetrics metrics = CachedMetrics(bg_run->style.font);
+      const float run_ascent = bg_run->inline_object ? bg_run->inline_object->ascent
+                                                     : metrics.ascent + metrics.leading * 0.5F;
+      const float run_descent = bg_run->inline_object ? bg_run->inline_object->descent
+                                                      : metrics.descent + metrics.leading * 0.5F;
+      if (pending.active && pending.bg == bg_run->background &&
+          (std::abs(frag_left - pending.right) <= 0.5F || std::abs(pending.left - frag_right) <= 0.5F)) {
+        pending.left = std::min(pending.left, frag_left);
+        pending.right = std::max(pending.right, frag_right);
+        pending.ascent = std::max(pending.ascent, run_ascent);
+        pending.descent = std::max(pending.descent, run_descent);
+      } else {
+        flush_pending();
+        pending = {bg_run->background, frag_left, frag_right, run_ascent, run_descent, true};
+      }
+    }
+    flush_pending();
+
     auto run = std::lower_bound(runs.begin(), runs.end(), line.start, [](const auto& item, TextOffset offset) {
       return item.range.end <= offset;
     });
     for (; run != runs.end() && run->range.start < line.end; ++run) {
-      const TextRange range{std::max(line.start, run->range.start), std::min(line.end, run->range.end)};
-      const Rect fragment =
-          resolved ? layout.FragmentRect(line, range) : layout.PaintFragmentRect(context_, line, range);
-      const float x = command.rect.x + command.paragraph_offset.x + fragment.x;
-      const float y = command.rect.y + command.paragraph_offset.y + vertical_offset;
-      if (run->background.alpha > 0.0F) {
-        context_.set("fillStyle", CssColor(run->background));
-        context_.call<void>("fillRect", x, y + fragment.y, fragment.width, fragment.height);
-      }
       if (run->inline_object) {
         continue;
       }
-      context_.set("font", CssFont(run->style.font));
-      context_.set("fillStyle", CssColor(run->style.foreground));
-      context_.call<void>("fillText", command.text.TextInRange(range), x, y + line.baseline);
-      DrawTextDecorations(context_, x, y + line.baseline, fragment.width, run->style,
-          ResolveWebFontMetrics(context_, run->style.font));
+      const TextRange range{std::max(line.start, run->range.start), std::min(line.end, run->range.end)};
+      const Rect fragment =
+          resolved ? layout.FragmentRect(line, range) : layout.PaintFragmentRect(context_, line, range);
+      const float x = origin_x + fragment.x;
+      const std::string slice = command.text.TextInRange(range);
+      const auto text_offset = static_cast<std::uint32_t>(command_strings_.size());
+      command_strings_.insert(command_strings_.end(), slice.begin(), slice.end());
+      command_strings_.push_back('\0');
+      const std::uint32_t font_offset =
+          run->style.font == command.style.font ? base_font_offset : InternFrameFont(run->style.font);
+      command_ops_.insert(command_ops_.end(), {
+          static_cast<std::uint32_t>(PaintOp::FillParagraphText),
+          PackColorRgb(run->style.foreground),
+          PackColorAlpha10k(run->style.foreground),
+          font_offset,
+          text_offset,
+      });
+      command_floats_.insert(command_floats_.end(), {x, baseline_y});
+      if (run->style.decoration != TextDecoration::None) {
+        AppendTextDecorationOps(
+            command_ops_,
+            command_floats_,
+            x,
+            baseline_y,
+            fragment.width,
+            run->style,
+            CachedMetrics(run->style.font)
+        );
+      }
     }
   }
-  context_.call<void>("restore");
+  command_ops_.push_back(static_cast<std::uint32_t>(PaintOp::Restore));
 }
 
 void WebRenderer::RenderCommand(const DrawTextRunsCommand& command) {
@@ -1760,23 +2826,46 @@ void WebRenderer::RenderCommand(const DrawTextRunsCommand& command) {
     if (run.text.empty() || run.style.foreground.alpha <= 0.0F) {
       continue;
     }
-    context_.set("font", CssFont(run.style.font));
-    context_.set("textBaseline", std::string("alphabetic"));
-    context_.set("textAlign", std::string("left"));
-    context_.set("direction", std::string(CssDirection(ResolveWebTextDirection(run.text, run.shaping.direction))));
-    context_.set("lang", run.shaping.locale.empty() ? std::string("inherit") : run.shaping.locale);
-    context_.set("fillStyle", CssColor(run.style.foreground));
+    const TextDirection direction = ResolveWebTextDirection(run.text, run.shaping.direction);
+    const std::uint32_t font_offset = InternFrameFont(run.style.font);
+    const std::uint32_t rtl = direction == TextDirection::RightToLeft ? 1U : 0U;
+    const std::uint32_t lang_offset = InternFrameString(run.shaping.locale);
     const bool decorated = run.style.decoration != TextDecoration::None;
-    const float width = decorated ? MeasureWidth(context_, run.text) : 0.0F;
-    context_.call<void>("fillText", run.text, run.baseline_origin.x, run.baseline_origin.y);
+    float width = 0.0F;
     if (decorated) {
-      DrawTextDecorations(
-          context_,
+      const std::string css_font = CssFont(run.style.font);
+      width = MeasureWebTextWidth(
+          context_.as_handle(),
+          css_font.c_str(),
+          CssDirection(direction),
+          run.shaping.locale.empty() ? "inherit" : run.shaping.locale.c_str(),
+          run.text.data(),
+          run.text.size(),
+          1
+      );
+    }
+    const auto text_offset = static_cast<std::uint32_t>(command_strings_.size());
+    command_strings_.insert(command_strings_.end(), run.text.begin(), run.text.end());
+    command_strings_.push_back('\0');
+    command_ops_.insert(command_ops_.end(), {
+        static_cast<std::uint32_t>(PaintOp::FillTextRun),
+        PackColorRgb(run.style.foreground),
+        PackColorAlpha10k(run.style.foreground),
+        font_offset,
+        rtl,
+        lang_offset,
+        text_offset,
+    });
+    command_floats_.insert(command_floats_.end(), {run.baseline_origin.x, run.baseline_origin.y});
+    if (decorated) {
+      AppendTextDecorationOps(
+          command_ops_,
+          command_floats_,
           run.baseline_origin.x,
           run.baseline_origin.y,
           width,
           run.style,
-          ResolveWebFontMetrics(context_, run.style.font)
+          CachedMetrics(run.style.font)
       );
     }
   }
@@ -1808,6 +2897,7 @@ void WebRenderer::RenderCommand(const DrawImageCommand& command) {
       return;
     }
   }
+  FlushCommands();
   context_.call<void>("save");
   context_.set("globalAlpha", context_["globalAlpha"].as<double>() * command.opacity);
   context_.set("imageSmoothingEnabled", command.sampling == ImageSampling::Linear);
@@ -1840,6 +2930,7 @@ void WebRenderer::RenderCommand(const DrawExternalTextureCommand& command) {
   }
   const float scale_x = frame_width / intrinsic_size.width;
   const float scale_y = frame_height / intrinsic_size.height;
+  FlushCommands();
   context_.call<void>("save");
   context_.set("globalAlpha", context_["globalAlpha"].as<double>() * command.opacity);
   context_.set("imageSmoothingEnabled", command.sampling == ImageSampling::Linear);
@@ -1859,48 +2950,51 @@ void WebRenderer::RenderCommand(const DrawExternalTextureCommand& command) {
 }
 
 void WebRenderer::RenderCommand(const DrawCircleCommand& command) {
-  context_.call<void>("beginPath");
-  context_.call<void>("arc", command.center.x, command.center.y, command.radius, 0.0, std::numbers::pi * 2.0);
-  context_.set("fillStyle", CssColor(command.color));
-  context_.call<void>("fill");
+  command_ops_.insert(command_ops_.end(), {
+      static_cast<std::uint32_t>(PaintOp::FillCircle),
+      PackColorRgb(command.color),
+      PackColorAlpha10k(command.color),
+  });
+  command_floats_.insert(command_floats_.end(), {command.center.x, command.center.y, command.radius});
 }
 
 void WebRenderer::RenderCommand(const DrawLineCommand& command) {
   if (command.start == command.end || command.style.width <= 0.0F) {
     return;
   }
-  context_.call<void>("save");
-  context_.call<void>("beginPath");
-  context_.call<void>("moveTo", command.start.x, command.start.y);
-  context_.call<void>("lineTo", command.end.x, command.end.y);
-  context_.set("strokeStyle", CssColor(command.color));
-  ApplyStrokeStyle(context_, command.style);
-  context_.call<void>("stroke");
-  context_.call<void>("restore");
+  command_ops_.insert(command_ops_.end(), {
+      static_cast<std::uint32_t>(PaintOp::DrawLine),
+      PackColorRgb(command.color),
+      PackColorAlpha10k(command.color),
+  });
+  command_floats_.insert(command_floats_.end(), {
+      command.start.x, command.start.y, command.end.x, command.end.y,
+  });
+  EncodeStrokeStyle(command.style);
 }
 
 void WebRenderer::RenderCommand(const DrawArcCommand& command) {
   if (command.radius <= 0.0F || command.style.width <= 0.0F || command.sweep_angle == 0.0F) {
     return;
   }
-  context_.call<void>("save");
-  context_.call<void>("beginPath");
-  context_.call<void>(
-      "arc",
+  std::uint32_t flags = command.sweep_angle < 0.0F ? 1U : 0U;
+  if (std::abs(command.sweep_angle) >= 2.0F * std::numbers::pi_v<float> - 0.0001F) {
+    flags |= 2U;
+  }
+  command_ops_.insert(command_ops_.end(), {
+      static_cast<std::uint32_t>(PaintOp::DrawArc),
+      PackColorRgb(command.color),
+      PackColorAlpha10k(command.color),
+      flags,
+  });
+  command_floats_.insert(command_floats_.end(), {
       command.center.x,
       command.center.y,
       command.radius,
       command.start_angle,
       command.start_angle + command.sweep_angle,
-      command.sweep_angle < 0.0F
-  );
-  if (std::abs(command.sweep_angle) >= 2.0F * std::numbers::pi_v<float> - 0.0001F) {
-    context_.call<void>("closePath");
-  }
-  context_.set("strokeStyle", CssColor(command.color));
-  ApplyStrokeStyle(context_, command.style);
-  context_.call<void>("stroke");
-  context_.call<void>("restore");
+  });
+  EncodeStrokeStyle(command.style);
 }
 
 void WebRenderer::RenderCommand(const DrawBorderCommand& command) {
@@ -1924,13 +3018,19 @@ void WebRenderer::RenderCommand(const DrawBorderCommand& command) {
       std::max(0.0F, command.rect.width - command.style.width),
       std::max(0.0F, command.rect.height - command.style.width),
   };
-  context_.call<void>("save");
-  context_.call<void>("beginPath");
-  AddRoundedRect(context_, rect, std::max(0.0F, command.corner_radii.top_left - inset));
-  context_.set("strokeStyle", CssColor(command.color));
-  ApplyStrokeStyle(context_, command.style);
-  context_.call<void>("stroke");
-  context_.call<void>("restore");
+  command_ops_.insert(command_ops_.end(), {
+      static_cast<std::uint32_t>(PaintOp::StrokeRoundedRect),
+      PackColorRgb(command.color),
+      PackColorAlpha10k(command.color),
+  });
+  command_floats_.insert(command_floats_.end(), {
+      rect.x,
+      rect.y,
+      rect.width,
+      rect.height,
+      std::max(0.0F, command.corner_radii.top_left - inset),
+  });
+  EncodeStrokeStyle(command.style);
 }
 
 void WebRenderer::RenderCommand(const DrawShadowCommand& command) {
@@ -1938,6 +3038,7 @@ void WebRenderer::RenderCommand(const DrawShadowCommand& command) {
   if (resolved.IsEmpty() || command.color.alpha <= 0.0F) {
     return;
   }
+  FlushCommands();
   val caster = val::global("Path2D").new_();
   val excluded_path = val::global("Path2D").new_();
   AddRoundedRect(caster, resolved.caster, resolved.corner_radii);
@@ -1956,6 +3057,7 @@ void WebRenderer::RenderBackdrop(const DrawBackdropCommand& command, CommandRang
     backdrop_ = val::take_ownership(CreateWebBackdrop());
   }
   if (!backdrop_.isNull()) {
+    FlushCommands();
     if (range.draw_index == 0) {
       const auto& filter = command.filter;
       std::string_view source;
@@ -2007,29 +3109,31 @@ void WebRenderer::RenderCommand(const FillPathCommand& command) {
   if (command.path.IsEmpty()) {
     return;
   }
-  context_.call<void>("beginPath");
-  AddPath(context_, command.path);
-  context_.set("fillStyle", CreateBrushStyle(context_, command.brush_bounds, command.brush));
-  context_.call<void>("fill", std::string(command.fill_rule == PathFillRule::EvenOdd ? "evenodd" : "nonzero"));
+  EncodeBrush(command.brush_bounds, command.brush, false);
+  command_ops_.insert(command_ops_.end(), {
+      static_cast<std::uint32_t>(PaintOp::FillPath),
+      command.fill_rule == PathFillRule::EvenOdd ? 1U : 0U,
+  });
+  EncodePath(command.path);
 }
 
 void WebRenderer::RenderCommand(const StrokePathCommand& command) {
   if (command.path.IsEmpty() || command.style.width <= 0.0F) {
     return;
   }
-  context_.call<void>("save");
-  context_.call<void>("beginPath");
-  AddPath(context_, command.path);
-  context_.set("strokeStyle", CreateBrushStyle(context_, command.brush_bounds, command.brush));
-  ApplyStrokeStyle(context_, command.style);
-  context_.call<void>("stroke");
-  context_.call<void>("restore");
+  command_ops_.push_back(static_cast<std::uint32_t>(PaintOp::Save));
+  EncodeBrush(command.brush_bounds, command.brush, true);
+  command_ops_.push_back(static_cast<std::uint32_t>(PaintOp::StrokePath));
+  EncodeStrokeStyle(command.style);
+  EncodePath(command.path);
+  command_ops_.push_back(static_cast<std::uint32_t>(PaintOp::Restore));
 }
 
 void WebRenderer::RenderCommand(const DrawPathShadowCommand& command) {
   if (command.color.alpha <= 0.0F || command.path.IsEmpty()) {
     return;
   }
+  FlushCommands();
   val caster = val::global("Path2D").new_();
   AddPath(caster, command.path);
   val excluded_path = caster;
@@ -2049,30 +3153,49 @@ void WebRenderer::RenderCommand(const DrawPathShadowCommand& command) {
 }
 
 void WebRenderer::RenderCommand(const PushClipCommand& command) {
-  context_.call<void>("save");
-  context_.call<void>("beginPath");
-  AddRoundedRect(context_, command.rect, command.corner_radii);
-  context_.call<void>("clip");
+  command_ops_.push_back(static_cast<std::uint32_t>(PaintOp::Save));
+  if (command.corner_radii == CornerRadii{}) {
+    command_ops_.insert(command_ops_.end(), {static_cast<std::uint32_t>(PaintOp::ClipRects), 1U});
+    command_floats_.insert(command_floats_.end(), {
+        command.rect.x, command.rect.y, command.rect.width, command.rect.height,
+    });
+    return;
+  }
+  command_ops_.push_back(static_cast<std::uint32_t>(PaintOp::ClipRoundedRect));
+  command_floats_.insert(command_floats_.end(), {
+      command.rect.x, command.rect.y, command.rect.width, command.rect.height,
+      command.corner_radii.top_left, command.corner_radii.top_right,
+      command.corner_radii.bottom_right, command.corner_radii.bottom_left,
+  });
 }
 
 void WebRenderer::RenderCommand(const PushPathClipCommand& command) {
-  context_.call<void>("save");
-  context_.call<void>("beginPath");
-  AddPath(context_, command.path);
-  context_.call<void>("clip", std::string(command.fill_rule == PathFillRule::EvenOdd ? "evenodd" : "nonzero"));
+  command_ops_.insert(command_ops_.end(), {
+      static_cast<std::uint32_t>(PaintOp::Save),
+      static_cast<std::uint32_t>(PaintOp::ClipPath),
+      command.fill_rule == PathFillRule::EvenOdd ? 1U : 0U,
+  });
+  EncodePath(command.path);
 }
 
 void WebRenderer::RenderCommand(const PopClipCommand&) {
-  context_.call<void>("restore");
+  command_ops_.push_back(static_cast<std::uint32_t>(PaintOp::Restore));
 }
 
 void WebRenderer::RenderCommand(const PushTransformCommand& command) {
-  context_.call<void>("save");
-  ApplyTransform(context_, command.transform);
+  command_ops_.insert(command_ops_.end(), {
+      static_cast<std::uint32_t>(PaintOp::Save),
+      static_cast<std::uint32_t>(PaintOp::Transform),
+  });
+  command_floats_.insert(command_floats_.end(), {
+      command.transform.m11, command.transform.m12,
+      command.transform.m21, command.transform.m22,
+      command.transform.translate_x, command.transform.translate_y,
+  });
 }
 
 void WebRenderer::RenderCommand(const PopTransformCommand&) {
-  context_.call<void>("restore");
+  command_ops_.push_back(static_cast<std::uint32_t>(PaintOp::Restore));
 }
 
 void WebRenderer::RenderCommand(const PlacePlatformViewCommand&) {
@@ -2089,6 +3212,11 @@ Bitmap WebRenderer::Rasterize(const RenderFrame& frame, Rect bounds, float scale
   const auto height = static_cast<unsigned int>(pixels.height);
   viewport_ = {bounds.width, bounds.height};
   display_scale_ = scale;
+  pixel_width_ = width;
+  pixel_height_ = height;
+  scale_x_ = static_cast<double>(scale);
+  scale_y_ = static_cast<double>(scale);
+  has_viewport_size_ = false;
   canvas_.set("width", width);
   canvas_.set("height", height);
   offscreen_image_unavailable_ = false;
@@ -2125,16 +3253,36 @@ void WebRenderer::DrawTarget(
     const val& canvas, const RenderFrame& frame, CommandRange* range, bool draw_background, bool force_redraw
 ) {
   val previous_context = context_;
-  context_ = canvas.call<val>("getContext", std::string("2d"));
+  context_ = canvas.strictlyEquals(canvas_) ? base_context_ : canvas.call<val>("getContext", std::string("2d"));
   if (context_.isNull() || context_.isUndefined()) {
     context_ = std::move(previous_context);
     throw std::runtime_error("HuxerUI Web Canvas 2D context is unavailable");
+  }
+
+  if (has_viewport_size_) {
+    const val current_width = canvas["width"];
+    const val current_height = canvas["height"];
+    const bool width_matches =
+        !current_width.isUndefined() && !current_width.isNull() && current_width.as<unsigned int>() == pixel_width_;
+    const bool height_matches =
+        !current_height.isUndefined() && !current_height.isNull() && current_height.as<unsigned int>() == pixel_height_;
+    if (!width_matches || !height_matches) {
+      val target_canvas = canvas;
+      target_canvas.set("width", pixel_width_);
+      target_canvas.set("height", pixel_height_);
+      force_redraw = true;
+    }
+    if (pixel_width_ == 0 || pixel_height_ == 0) {
+      context_ = std::move(previous_context);
+      return;
+    }
   }
 
   if (!force_redraw && !frame.damage.full && frame.damage.rects.empty()) {
     context_ = std::move(previous_context);
     return;
   }
+  const float min_scale = static_cast<float>(std::max(1e-4, std::min(scale_x_, scale_y_)));
   // Pixels outside a dirty region still include last frame's foreground and cannot serve as the backdrop unless the
   // dirty region is expanded across every overlapping backdrop batch's sample bounds.
   CommandRange whole{0, std::numeric_limits<std::size_t>::max(), 0};
@@ -2142,8 +3290,7 @@ void WebRenderer::DrawTarget(
     if (range == nullptr) {
       range = &whole;
     }
-    range->batches = PlanBackdropBatches(*frame.scene.root, range->first, range->end - range->first,
-        1.0F / display_scale_);
+    range->batches = PlanBackdropBatches(*frame.scene.root, range->first, range->end - range->first, 1.0F / min_scale);
   }
   const Rect viewport_bounds{0.0F, 0.0F, viewport_.width, viewport_.height};
   const bool full_redraw = force_redraw || frame.damage.full;
@@ -2169,7 +3316,7 @@ void WebRenderer::DrawTarget(
     if (!damage_union.has_value()) {
       range->batches.clear();
     } else if (const auto repaint =
-                   PlanBackdropRepaint(range->batches, *damage_union, viewport_bounds, display_scale_)) {
+                   PlanBackdropRepaint(range->batches, *damage_union, viewport_bounds, min_scale)) {
       regions = {*repaint};
     }
   }
@@ -2179,39 +3326,63 @@ void WebRenderer::DrawTarget(
     return;
   }
 
+  const std::uint64_t initial_flushes = command_flush_count_;
   try {
-    context_.call<void>("save");
-    context_.call<void>("setTransform", 1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
-    context_.call<void>("beginPath");
-    const double display_scale = display_scale_;
+    ResetCommandBuffer();
+    command_ops_.insert(command_ops_.end(), {
+        static_cast<std::uint32_t>(PaintOp::Save),
+        static_cast<std::uint32_t>(PaintOp::SetIdentityTransform),
+    });
     for (const Rect& region : regions) {
-      const double left = std::floor(static_cast<double>(region.x) * display_scale);
-      const double top = std::floor(static_cast<double>(region.y) * display_scale);
-      const double right = std::ceil(static_cast<double>(region.x + region.width) * display_scale);
-      const double bottom = std::ceil(static_cast<double>(region.y + region.height) * display_scale);
-      context_.call<void>("clearRect", left, top, right - left, bottom - top);
-      context_.call<void>("rect", left, top, right - left, bottom - top);
+      if (!draw_background) {
+        const float left = static_cast<float>(std::floor(static_cast<double>(region.x) * scale_x_));
+        const float top = static_cast<float>(std::floor(static_cast<double>(region.y) * scale_y_));
+        const float right = static_cast<float>(std::ceil(static_cast<double>(region.x + region.width) * scale_x_));
+        const float bottom = static_cast<float>(std::ceil(static_cast<double>(region.y + region.height) * scale_y_));
+        command_ops_.push_back(static_cast<std::uint32_t>(PaintOp::ClearRect));
+        command_floats_.insert(command_floats_.end(), {left, top, right - left, bottom - top});
+      }
     }
-    context_.call<void>("clip");
+    command_ops_.insert(command_ops_.end(), {
+        static_cast<std::uint32_t>(PaintOp::ClipRects),
+        static_cast<std::uint32_t>(regions.size()),
+    });
+    for (const Rect& region : regions) {
+      const float left = static_cast<float>(std::floor(static_cast<double>(region.x) * scale_x_));
+      const float top = static_cast<float>(std::floor(static_cast<double>(region.y) * scale_y_));
+      const float right = static_cast<float>(std::ceil(static_cast<double>(region.x + region.width) * scale_x_));
+      const float bottom = static_cast<float>(std::ceil(static_cast<double>(region.y + region.height) * scale_y_));
+      command_floats_.insert(command_floats_.end(), {left, top, right - left, bottom - top});
+    }
     if (draw_background) {
-      context_.set("fillStyle", CssColor(Color::Rgb(247, 248, 250)));
-      context_.call<void>(
-          "fillRect",
-          0.0,
-          0.0,
-          std::ceil(static_cast<double>(viewport_.width) * display_scale),
-          std::ceil(static_cast<double>(viewport_.height) * display_scale)
-      );
+      const float fill_width = static_cast<float>(
+          pixel_width_ > 0 ? static_cast<double>(pixel_width_)
+                           : std::ceil(static_cast<double>(viewport_.width) * scale_x_));
+      const float fill_height = static_cast<float>(
+          pixel_height_ > 0 ? static_cast<double>(pixel_height_)
+                            : std::ceil(static_cast<double>(viewport_.height) * scale_y_));
+      constexpr Color background = Color::Rgb(247, 248, 250);
+      command_ops_.insert(command_ops_.end(), {
+          static_cast<std::uint32_t>(PaintOp::SetSolidFill),
+          PackColorRgb(background),
+          PackColorAlpha10k(background),
+          static_cast<std::uint32_t>(PaintOp::FillRect),
+      });
+      command_floats_.insert(command_floats_.end(), {0.0F, 0.0F, fill_width, fill_height});
     }
-    context_.call<void>("setTransform", display_scale, 0.0, 0.0, display_scale, 0.0, 0.0);
+    command_ops_.push_back(static_cast<std::uint32_t>(PaintOp::SetViewportTransform));
     if (frame.scene.root != nullptr) {
       RenderSceneNode(*frame.scene.root, range);
     }
-    context_.call<void>("restore");
+    command_ops_.push_back(static_cast<std::uint32_t>(PaintOp::Restore));
+    FlushCommands();
   } catch (...) {
-    try {
-      context_.call<void>("restore");
-    } catch (...) {
+    ResetCommandBuffer();
+    if (command_flush_count_ != initial_flushes) {
+      try {
+        context_.call<void>("restore");
+      } catch (...) {
+      }
     }
     context_ = std::move(previous_context);
     throw;

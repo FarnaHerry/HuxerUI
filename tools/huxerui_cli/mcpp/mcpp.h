@@ -26,6 +26,16 @@ struct CommandOptions {
   std::vector<std::string> abis = {};
 };
 
+/// Package naming metadata declared in `mcpp.toml`.
+struct PackageMetadata {
+  /// `[package] name` (or `fallback` when omitted).
+  std::string name;
+  /// `[package.metadata.huxerui] name` display title (or `name` when omitted).
+  std::string display_name;
+  /// `[package] version`, or empty when omitted.
+  std::string version = {};
+};
+
 /// The mcpp target triple of a platform's canonical ABI, such as `x86_64-linux-android` for Android `x86_64`.
 /// @throws std::invalid_argument for an ABI the mcpp integration does not build, naming why.
 std::string AbiTriple(std::string_view platform, std::string_view abi);
@@ -77,22 +87,32 @@ ProcessCommand LaunchCommand(const CommandOptions& options, std::string_view run
 /// @throws std::runtime_error when the output carries no launch envelope.
 std::filesystem::path ParseLaunchProgram(std::string_view output);
 
-/// The mcpp package format a platform's distributable is written in.
+/// Resolves the CLI output format for an mcpp project.
 /// @param platform HuxerUI platform identifier.
 /// @param requested The `--format` the caller selected, or empty for the platform's default.
-/// @return The format: `appimage`, `deb`, or `rpm` on Linux, `setup` on Windows, `dmg` on macOS, `web` on the Web,
-///         `apk` on Android, and `app` on iOS.
+/// @return The requested format or the platform default.
 /// @throws std::runtime_error for a platform mcpp has no package format for.
 std::string PackageFormat(std::string_view platform, std::string_view requested);
 
-/// The `mcpp pack` command that writes a platform's distributable and reports it as JSON on standard output.
+/// Reads `[package]` and `[package.metadata.huxerui]` naming metadata from `mcpp.toml`.
+PackageMetadata ReadPackageMetadata(std::string_view manifest, std::string_view fallback);
+
+/// Derives `<name>-<version>` from `[package]` in `mcpp.toml`, falling back to `fallback` when `name` is absent.
+std::string PackageArchiveStem(std::string_view manifest, std::string_view fallback);
+
+/// Commands that prepare separate programs required by a package before the final pack.
+std::vector<ProcessCommand> PreparePackCommands(const CommandOptions& options, std::string_view format);
+
+/// Plans an `mcpp pack` command that reports its output as JSON.
+/// For Windows `exe`, the CLI embeds resources after mcpp stages a static build with `--pkg-format dir`.
+/// For macOS `dmg` and `zip`, the CLI packages the bundle produced with `--pkg-format app`.
 ProcessCommand PackCommand(const CommandOptions& options, std::string_view format);
 
-/// One distributable `mcpp pack` reported.
+/// A file or staging directory reported by `mcpp pack`.
 struct PackedArtifact {
   /// Absolute path of the file or directory.
   std::filesystem::path path;
-  /// `file` or `dir`.
+  /// Artifact type reported by mcpp, such as `file` or `directory`.
   std::string type;
 };
 

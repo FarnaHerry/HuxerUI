@@ -11,7 +11,9 @@ mcpp build                                           # build the framework
 cd buildtools/mcpp/examples/01-import && mcpp build  # build an application
 ```
 
-No system packages need to be preinstalled on Linux. By default, mcpp provisions the GTK 4 stack on demand from the xlings payloads declared in root `mcpp.toml`. To build against the distribution's installed GTK 4 development packages instead (for example, when producing lightweight `.deb` or `.rpm` packages), select the host sysroot:
+By default, mcpp provisions GTK 4 and `xim:graphics` on demand on Linux. GPU acceleration depends on the available drivers. Run `GSK_DEBUG=renderer mcpp run` from an application directory to check which renderer GTK selected.
+
+To build against the distribution's installed GTK 4 development packages instead (for example, when producing lightweight `.deb` or `.rpm` packages), select the host sysroot:
 
 ```bash
 mcpp build --sysroot path:/
@@ -24,24 +26,31 @@ On native Linux builds, `--sysroot path:/` and `--sysroot glibc@system` select t
 | Path | Contents |
 | --- | --- |
 | `huxerui-build-rules/` | `huxerui.rules`, the module a consumer's `build.mcpp` imports. |
-| `huxerui-source-select/` | Pure helper logic (globbing, composable pre-filtering, header scanning) split out for `mcpp test`. |
-| `huxerui-tools/` | `huxerui-build-check` (CMake/mcpp parity checker) and `huxerui-module-gen` (generates `modules/huxerui.cppm`). |
+| `huxerui-build-support/` | Shared source selection, composable detection and module scanning. |
+| `huxerui-tools/` | `huxerui-build-check` (CMake/mcpp parity checker) and `huxerui-module-gen` (generates the interfaces in `modules/`). |
+| `testing-consumer/` | Windowless UI test using `import huxerui.testing;` and `mcpp test --features huxerui/testing`. |
 
 Outside this directory, `../../modules/huxerui.cppm` is the generated C++20 module interface, `../../tools/{codegen,resource_compiler}/mcpp.toml` expose `hcg` and `hrc` as mcpp packages, and root `mcpp.toml` and `build.mcpp` define the framework package, Linux dependencies, and built-in resource header generation.
 
 ## Writing an application
 
-Declare `huxerui` in `mcpp.toml` and call `huxerui::rules::configure(...)` from `build.mcpp`:
+Declare `huxerui` in `mcpp.toml` and call `huxerui::rules::configure()` from `build.mcpp`:
 
 ```toml
+[package.metadata.huxerui]
+resources = "resources"
+
 [dependencies]
 huxerui = { path = "../../.." }     # or a published version
+
+[build]
+sources = []
 ```
 
 ```cpp
 import mcpp;
 import huxerui.rules;
-int main() { return huxerui::rules::configure({ .resources = "resources" }) ? 0 : 1; }
+int main() { return huxerui::rules::configure() ? 0 : 1; }
 ```
 
 `configure()` registers the composable transform (`hcg`) and resource compiler (`hrc`) as build-graph edges. Platform libraries, HuxerUI linkage, and include paths propagate automatically through the dependency edge, so applications never restate them. See [`examples/`](examples/) for four worked applications.

@@ -7,6 +7,7 @@
 #include <cmath>
 #include <optional>
 #include <numeric>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -774,10 +775,10 @@ void HideRenderTree(MountedNode& node) {
   node.render_structure_dirty = false;
 }
 
-void RecordNodePaint(MountedNode& node) {
-  RenderNode& render_node = node.render_node;
-  bool changed = false;
-  if (node.content_paint_dirty) {
+enum class PaintPhase { Content, Foreground };
+
+void RecordOriginal(MountedNode& node, PaintPhase phase, Drawing& drawing) {
+  if (phase == PaintPhase::Content) {
     HUXERUI_PROFILE_SCOPE(profile_content, PaintContent, node.identity);
     HUXERUI_PROFILE_COUNT(PaintRecords);
     const Rect bounds = node.bounds;
@@ -790,7 +791,7 @@ void RecordNodePaint(MountedNode& node) {
                                      }
                                    : bounds;
     PaintContext content = InternalAccess::CreatePaintContext(
-        render_node.content, canvas_bounds,
+        drawing, canvas_bounds,
         node.kind == NodeKind::Canvas ? node.properties.text_layout_options.shaping.locale : std::string{}
     );
     std::optional<VisualFill> background = node.properties.background;
@@ -805,7 +806,8 @@ void RecordNodePaint(MountedNode& node) {
     if (node.resolved_foreground) {
       text_style.foreground = *node.resolved_foreground;
     }
-    const auto& [border, radii, shadow] = node.resolved_surface;
+    const CornerRadii& radii = node.resolved_surface.corner_radii;
+    const std::optional<Shadow>& shadow = node.resolved_surface.shadow;
     if (shadow && shadow->color.alpha > 0.0F) {
       content.DrawShadow(bounds, shadow->color, shadow->offset, shadow->blur_radius, shadow->spread, radii);
     }
@@ -820,16 +822,19 @@ void RecordNodePaint(MountedNode& node) {
       PaintVisualFill(content, node.kind == NodeKind::Divider ? node.ContentBounds() : bounds, *background, radii);
     }
     PaintNodeExtensionsBehindContent(node, content);
-    if (border && border->color.alpha > 0.0F && border->width > 0.0F) {
-      content.DrawBorder(bounds, border->color, StrokeStyle{.width = border->width}, radii);
-    }
     if (node.kind == NodeKind::Text) {
       if (node.image_properties.HasValue() || node.layout_values.contains(typeid(LabelContentMetrics))) {
         PaintLabelContent(node, content, text_style);
-      } else if (const auto& paragraph = node.cached_paragraph_layout; paragraph && paragraph->HasOverflowPolicy()) {
+      } else if (const auto& paragraph = node.cached_paragraph_layout;
+                 paragraph && node.ui_window != nullptr &&
+                 paragraph->CanDraw(*node.ui_window, node.ContentBounds().width, node.text, text_style,
+                                    node.properties.text_layout_options)) {
         paragraph->Draw(*node.ui_window, content, node.ContentBounds(), node.text, text_style,
                         node.properties.text_layout_options.vertical_align);
       } else {
+        if (node.cached_paragraph_layout && !node.cached_paragraph_layout->HasOverflowPolicy()) {
+          node.cached_paragraph_layout.reset();
+        }
         content.DrawText(node.ContentBounds(), node.text, text_style, node.properties.text_layout_options);
       }
     } else if (node.kind == NodeKind::IconButton || (node.kind == NodeKind::Chip && node.image_properties.HasValue())) {
@@ -855,29 +860,169 @@ void RecordNodePaint(MountedNode& node) {
       }
     }
     content.Finish();
-    node.content_paint_dirty = false;
-    changed = true;
-  }
-
-  if (node.foreground_paint_dirty) {
+  } else {
     HUXERUI_PROFILE_SCOPE(profile_foreground, PaintForeground, node.identity);
     HUXERUI_PROFILE_COUNT(PaintRecords);
-    PaintContext foreground{render_node.foreground, node.bounds};
+    const Rect bounds = node.bounds;
+    PaintContext foreground{drawing, bounds};
+    if (const std::optional<Border>& border = node.resolved_surface.border) {
+      PaintSurfaceBorder(foreground, bounds, *border, node.resolved_surface.corner_radii);
+    }
     PaintNodeExtensionsAboveContent(node, foreground);
     PaintFocusRing(node, foreground);
     foreground.Finish();
-    node.foreground_paint_dirty = false;
-    changed = true;
   }
-
-  if (changed) { ++render_node.revision; }
 }
+
+struct PaintInterceptor {
+  MountedNode* root = nullptr;
+  NodeExtension* extension = nullptr;
+};
 
 } // namespace
 
-void PaintNodeWithinClip(huxerui::ViewNode& mounted_node, const Rect& clip, const RenderNode* extra_child,
-                         ForegroundContext inherited_foreground) {
-  auto& node = static_cast<detail::MountedNode&>(mounted_node);
+// A clean original stays in the scene until the callback releases its borrowed references. Otherwise record the
+// replacement directly into the scene and use the same scratch slot for an original only if it is requested.
+struct PaintInterception {
+  struct Phase {
+    PaintPhase phase;
+    Drawing& output;
+    bool original_in_output;
+    std::optional<Drawing> scratch{};
+    std::optional<PaintContext> painter{};
+
+    bool IsOriginal(const Drawing& drawing) const {
+      return original_in_output ? &output == &drawing : scratch && &*scratch == &drawing;
+    }
+
+    const Drawing& Original(MountedNode& node) {
+      if (original_in_output) return output;
+      if (!scratch) RecordOriginal(node, phase, scratch.emplace());
+      return *scratch;
+    }
+  };
+
+  MountedNode& node;
+  const ViewNode& root;
+  bool source_dirty;
+  Phase content;
+  Phase foreground;
+  bool subtree = false;
+  bool reuse_output = false;
+
+  PaintContext& Replace(Phase& phase, bool replace_subtree = false) {
+    if (reuse_output || (replace_subtree != subtree && (content.painter || foreground.painter))) {
+      throw std::logic_error("HuxerUI cannot combine incompatible paint replacements");
+    }
+    subtree = replace_subtree;
+    if (!phase.painter) {
+      phase.painter.emplace(phase.original_in_output ? phase.scratch.emplace() : phase.output, node.bounds);
+    }
+    return *phase.painter;
+  }
+
+  void Commit(Phase& phase) {
+    if (phase.painter) {
+      phase.painter->Finish();
+      if (!phase.original_in_output) return;
+    } else if (subtree) {
+      if (phase.output.Commands().empty()) return;
+      phase.scratch.emplace();
+    } else if (phase.original_in_output) {
+      return;
+    } else if (!phase.scratch) {
+      RecordOriginal(node, phase.phase, phase.output);
+      return;
+    }
+    // Damage and fragment instances compare the revision of the published drawing, even across source switches.
+    phase.scratch->revision_ = phase.output.Revision() + 1;
+    phase.output = std::move(*phase.scratch);
+  }
+
+  static void Record(MountedNode& node, PaintInterceptor selected) {
+    static std::atomic<std::uint64_t> next_id{1};
+    auto& extension = *selected.extension;
+    if (!extension.interceptor_id_) extension.interceptor_id_ = next_id.fetch_add(1, std::memory_order_relaxed);
+    if (!node.paint_interception_cache) node.paint_interception_cache = std::make_unique<PaintInterceptionCache>();
+    auto& previous = *node.paint_interception_cache;
+    const auto& root = *selected.root;
+    // Movement and animation can change the replacement while the target's original local geometry remains reusable.
+    const bool source_dirty = previous.interceptor_id != extension.interceptor_id_ || node.content_paint_dirty ||
+                              node.foreground_paint_dirty;
+    if (!source_dirty && previous.interceptor_revision == extension.interceptor_revision_ &&
+        previous.root_bounds == root.bounds && previous.root_to_window == root.presentation.resolved_transform &&
+        previous.target_to_window == node.presentation.resolved_transform) {
+      return;
+    }
+
+    auto& output = node.render_node;
+    PaintInterception paint{
+        node, root, source_dirty,
+        {PaintPhase::Content, output.content, !previous.content_replaced && !node.content_paint_dirty},
+        {PaintPhase::Foreground, output.foreground, !previous.foreground_replaced && !node.foreground_paint_dirty},
+    };
+    // An exception during recording must never leave a partially written output eligible for reuse.
+    node.content_paint_dirty = node.foreground_paint_dirty = true;
+    PaintInterceptContext context{paint};
+    extension.InterceptPaint(node, context);
+    if (!paint.reuse_output) {
+      const auto content_revision = output.content.Revision();
+      const auto foreground_revision = output.foreground.Revision();
+      paint.Commit(paint.content);
+      paint.Commit(paint.foreground);
+      if (output.content.Revision() != content_revision || output.foreground.Revision() != foreground_revision) {
+        ++output.revision;
+      }
+      previous.content_replaced = paint.content.painter.has_value();
+      // Subtree replacement occupies the content slot and suppresses the original foreground.
+      previous.foreground_replaced = paint.subtree || paint.foreground.painter.has_value();
+      previous.subtree_replaced = paint.subtree;
+    }
+    previous.interceptor_id = extension.interceptor_id_;
+    previous.interceptor_revision = extension.interceptor_revision_;
+    previous.root_to_window = root.presentation.resolved_transform;
+    previous.root_bounds = root.bounds;
+    previous.target_to_window = node.presentation.resolved_transform;
+    node.content_paint_dirty = node.foreground_paint_dirty = false;
+  }
+};
+
+namespace {
+
+// The last local declaration wins for this node. Only a subtree declaration changes what children inherit.
+PaintInterceptor SelectInterceptor(MountedNode& node, PaintInterceptor& inherited) {
+  PaintInterceptor selected = inherited;
+  for (const auto& entry : node.extensions) {
+    const auto scope = entry.extension->PaintInterceptScope();
+    if (scope == NodeExtension::PaintScope::None) continue;
+    selected = {&node, entry.extension.get()};
+    if (scope == NodeExtension::PaintScope::Subtree) inherited = selected;
+  }
+  return selected;
+}
+
+PaintInterceptor RecordNodePaint(MountedNode& node, PaintInterceptor inherited) {
+  if (const auto selected = SelectInterceptor(node, inherited); selected.extension) {
+    PaintInterception::Record(node, selected);
+    return inherited;
+  }
+
+  if (node.paint_interception_cache) {
+    node.content_paint_dirty |= node.paint_interception_cache->content_replaced;
+    node.foreground_paint_dirty |= node.paint_interception_cache->foreground_replaced;
+    node.paint_interception_cache.reset();
+  }
+  if (node.content_paint_dirty || node.foreground_paint_dirty) {
+    if (node.content_paint_dirty) RecordOriginal(node, PaintPhase::Content, node.render_node.content);
+    if (node.foreground_paint_dirty) RecordOriginal(node, PaintPhase::Foreground, node.render_node.foreground);
+    node.content_paint_dirty = node.foreground_paint_dirty = false;
+    ++node.render_node.revision;
+  }
+  return inherited;
+}
+
+void PaintNodeWithinClip(MountedNode& node, const Rect& clip, const RenderNode* extra_child,
+                         ForegroundContext inherited_foreground, PaintInterceptor inherited) {
   HUXERUI_PROFILE_COMPONENT(node);
   RenderNode& render_node = node.render_node;
   const Transform2D local_transform = ResolveLocalTransform(node.presentation);
@@ -896,7 +1041,8 @@ void PaintNodeWithinClip(huxerui::ViewNode& mounted_node, const Rect& clip, cons
   }
 
   const ForegroundContext foreground = ResolveForeground(node, inherited_foreground);
-  RecordNodePaint(node);
+  const auto interceptor = RecordNodePaint(node, inherited);
+  const bool subtree_replaced = node.paint_interception_cache && node.paint_interception_cache->subtree_replaced;
   bool changed = false;
 
   std::optional<Rect> own_paint_bounds;
@@ -907,25 +1053,29 @@ void PaintNodeWithinClip(huxerui::ViewNode& mounted_node, const Rect& clip, cons
 
   bool descendants_need_link_reset = false;
   std::vector<const RenderNode*> children;
-  children.reserve(node.children.size());
+  if (!subtree_replaced) children.reserve(node.children.size());
   for (std::size_t index = 0; index < node.children.size(); ++index) {
     MountedNode& child = ChildInPaintOrder(node, index);
+    if (subtree_replaced) {
+      HideRenderTree(child);
+      continue;
+    }
     if (child.participates_in_layout) {
-      PaintNodeWithinClip(child, child_clip, nullptr, foreground);
+      PaintNodeWithinClip(child, child_clip, nullptr, foreground, interceptor);
     } else {
       HideRenderTree(child);
     }
     descendants_need_link_reset = descendants_need_link_reset || child.render_structure_dirty;
     children.push_back(&child.render_node);
   }
-  if (!node.presentation.children_fragments.empty()) {
+  if (!subtree_replaced && !node.presentation.children_fragments.empty()) {
     if (!node.fragment_render_group) { node.fragment_render_group = std::make_unique<FragmentRenderGroup>(); }
     node.fragment_render_group->Update(children, node.presentation.children_fragments);
     children = node.fragment_render_group->roots;
   } else {
     node.fragment_render_group.reset();
   }
-  if (node.presentation.overlay) { children.push_back(node.presentation.overlay); }
+  if (!subtree_replaced && node.presentation.overlay) { children.push_back(node.presentation.overlay); }
   if (extra_child != nullptr) {
     children.push_back(extra_child);
   }
@@ -973,6 +1123,8 @@ void PaintNodeWithinClip(huxerui::ViewNode& mounted_node, const Rect& clip, cons
   node.render_structure_dirty = node.fragment_render_group || descendants_need_link_reset;
 }
 
+} // namespace
+
 void PaintVisualFill(PaintContext& context, Rect bounds, const VisualFill& fill, CornerRadii corner_radii,
                      float opacity) {
   opacity = std::clamp(opacity, 0.0F, 1.0F);
@@ -1015,6 +1167,72 @@ void PaintVisualFill(PaintContext& context, Rect bounds, const VisualFill& fill,
   );
 }
 
+void PaintSurfaceBorder(PaintContext& context, Rect bounds, const Border& border, CornerRadii corner_radii) {
+  if (!border.IsVisible() || bounds.IsEmpty()) {
+    return;
+  }
+  if (border.IsUniform()) {
+    if (border.widths.top > 0.0F) {
+      context.DrawBorder(bounds, border.color, StrokeStyle{.width = border.widths.top}, corner_radii);
+    }
+    return;
+  }
+  const float top = std::max(0.0F, border.widths.top);
+  const float right = std::max(0.0F, border.widths.right);
+  const float bottom = std::max(0.0F, border.widths.bottom);
+  const float left = std::max(0.0F, border.widths.left);
+  const CornerRadii outer = NormalizeCornerRadii(bounds, corner_radii);
+  const bool has_radii = outer != CornerRadii{};
+  const float inner_width = bounds.width - left - right;
+  const float inner_height = bounds.height - top - bottom;
+  if (inner_width <= 0.0F || inner_height <= 0.0F) {
+    context.DrawRect(bounds, border.color, outer);
+    return;
+  }
+  const int active_edges =
+      (top > 0.0F ? 1 : 0) + (right > 0.0F ? 1 : 0) + (bottom > 0.0F ? 1 : 0) + (left > 0.0F ? 1 : 0);
+  if (active_edges == 1) {
+    if (has_radii) {
+      context.PushClip(bounds, outer);
+    }
+    if (top > 0.0F) {
+      context.DrawRect({bounds.x, bounds.y, bounds.width, std::min(top, bounds.height)}, border.color);
+    } else if (right > 0.0F) {
+      const float w = std::min(right, bounds.width);
+      context.DrawRect({bounds.x + bounds.width - w, bounds.y, w, bounds.height}, border.color);
+    } else if (bottom > 0.0F) {
+      const float h = std::min(bottom, bounds.height);
+      context.DrawRect({bounds.x, bounds.y + bounds.height - h, bounds.width, h}, border.color);
+    } else {
+      context.DrawRect({bounds.x, bounds.y, std::min(left, bounds.width), bounds.height}, border.color);
+    }
+    if (has_radii) {
+      context.PopClip();
+    }
+    return;
+  }
+  const Rect inner{bounds.x + left, bounds.y + top, inner_width, inner_height};
+  const CornerRadii inner_radii{
+      (left > 0.0F && top > 0.0F) ? std::max(0.0F, outer.top_left - std::max(left, top)) : 0.0F,
+      (right > 0.0F && top > 0.0F) ? std::max(0.0F, outer.top_right - std::max(right, top)) : 0.0F,
+      (right > 0.0F && bottom > 0.0F) ? std::max(0.0F, outer.bottom_right - std::max(right, bottom)) : 0.0F,
+      (left > 0.0F && bottom > 0.0F) ? std::max(0.0F, outer.bottom_left - std::max(left, bottom)) : 0.0F,
+  };
+  Path ring = Path::RoundedRect(inner, inner_radii);
+  ring.MoveTo({bounds.x, bounds.y})
+      .LineTo({bounds.x + bounds.width, bounds.y})
+      .LineTo({bounds.x + bounds.width, bounds.y + bounds.height})
+      .LineTo({bounds.x, bounds.y + bounds.height})
+      .Close();
+  if (has_radii) {
+    context.PushClip(bounds, outer);
+  }
+  context.FillPath(std::move(ring), border.color, PathFillRule::EvenOdd);
+  if (has_radii) {
+    context.PopClip();
+  }
+}
+
 std::shared_ptr<FrozenScene> FreezeRenderScene(const RenderNode* root) {
   auto frozen = std::make_shared<FrozenScene>();
   if (root == nullptr) {
@@ -1029,14 +1247,29 @@ std::shared_ptr<FrozenScene> CaptureRenderSubtree(MountedNode& source, bool reco
   static std::atomic<std::uint64_t> next_identity{0xD000000000000000ULL};
   auto scene = std::make_shared<FrozenScene>();
   bool supported = true;
-  const auto capture = [&](auto&& self, MountedNode& node, bool root) -> const RenderNode* {
+  // A shared marker can start below an interceptor, before the main scene has been recorded.
+  PaintInterceptor inherited;
+  std::vector<MountedNode*> path;
+  auto* window_root = const_cast<MountedNode*>(InternalAccess::MountedRoot(*source.ui_window));
+  if (window_root && FindNodePath(*window_root, source.identity, path)) {
+    for (auto* ancestor : path) {
+      if (ancestor == &source) break;
+      if (record) {
+        const auto selected = SelectInterceptor(*ancestor, inherited);
+        if (!selected.extension) continue;
+        PaintInterception::Record(*ancestor, selected);
+      }
+      if (ancestor->paint_interception_cache && ancestor->paint_interception_cache->subtree_replaced) return nullptr;
+    }
+  }
+  const auto capture = [&](auto&& self, MountedNode& node, bool root, PaintInterceptor active) -> const RenderNode* {
     HUXERUI_PROFILE_COMPONENT(node);
     if (!node.participates_in_layout) { return nullptr; }
     if (node.kind == NodeKind::PlatformView || !node.presentation.children_fragments.empty()) {
       supported = false;
       return nullptr;
     }
-    if (record) { RecordNodePaint(node); }
+    if (record) active = RecordNodePaint(node, active);
     if (node.render_node.content.HasExternalTextureCommands() || node.render_node.foreground.HasExternalTextureCommands()) {
       supported = false;
       return nullptr;
@@ -1052,14 +1285,18 @@ std::shared_ptr<FrozenScene> CaptureRenderSubtree(MountedNode& source, bool reco
     result.content = node.render_node.content;
     result.foreground = node.render_node.foreground;
     scene->nodes.push_back(std::move(copy));
-    for (std::size_t index = 0; index < node.children.size(); ++index) {
-      if (const auto* child = self(self, ChildInPaintOrder(node, index), false)) { result.children.push_back(child); }
+    if (!node.paint_interception_cache || !node.paint_interception_cache->subtree_replaced) {
+      for (std::size_t index = 0; index < node.children.size(); ++index) {
+        if (const auto* child = self(self, ChildInPaintOrder(node, index), false, active)) {
+          result.children.push_back(child);
+        }
+      }
     }
     result.visible = result.opacity > 0.0F && (!result.content.Bounds().IsEmpty() || !result.foreground.Bounds().IsEmpty() ||
         std::any_of(result.children.begin(), result.children.end(), [](const RenderNode* child) { return child->visible; }));
     return &result;
   };
-  scene->root = capture(capture, source, true);
+  scene->root = capture(capture, source, true, inherited);
   return supported && scene->root && scene->root->visible ? scene : nullptr;
 }
 
@@ -1072,7 +1309,7 @@ void ResolvePresentationTree(MountedNode& node, const std::optional<Rect>& keybo
 }
 
 void UpdateRenderScene(MountedNode& node, Rect clip, const RenderNode* overlay) {
-  PaintNodeWithinClip(node, clip, overlay, {});
+  PaintNodeWithinClip(node, clip, overlay, {}, {});
 }
 
 bool RenderSceneHasBackdrop(const RenderNode* root) {
@@ -1578,3 +1815,76 @@ void DeactivateExternalTextures(
 }
 
 } // namespace huxerui::detail
+
+namespace huxerui {
+
+const ViewNode& PaintInterceptContext::Root() const noexcept {
+  return paint_.root;
+}
+
+bool PaintInterceptContext::IsSourceDirty() const noexcept {
+  return paint_.source_dirty;
+}
+
+const Drawing& PaintInterceptContext::OriginalContent() {
+  return paint_.content.Original(paint_.node);
+}
+
+const Drawing& PaintInterceptContext::OriginalForeground() {
+  return paint_.foreground.Original(paint_.node);
+}
+
+std::vector<Rect> PaintInterceptContext::TextLineBounds(const Drawing& drawing, std::size_t command_index) {
+  if ((!paint_.content.IsOriginal(drawing) && !paint_.foreground.IsOriginal(drawing)) ||
+      command_index >= drawing.Commands().size()) {
+    throw std::invalid_argument("HuxerUI text line bounds require a valid original drawing command");
+  }
+  const auto& command = drawing.Commands()[command_index];
+  const auto* text = std::get_if<DrawTextCommand>(&command);
+  if (!text) throw std::invalid_argument("HuxerUI text line bounds require a DrawTextCommand");
+  if (text->rect.IsEmpty()) return {};
+
+  const auto bounds = [&](std::span<const TextLineMetrics> lines, float height) {
+    Point origin{text->rect.x + text->paragraph_offset.x, text->rect.y + text->paragraph_offset.y};
+    const float extra = std::max(0.0F, text->rect.height - height);
+    if (text->options.vertical_align == TextVerticalAlign::Center) {
+      origin.y += extra * 0.5F;
+    } else if (text->options.vertical_align == TextVerticalAlign::Bottom) {
+      origin.y += extra;
+    }
+    std::vector<Rect> result;
+    result.reserve(lines.size());
+    for (const auto& line : lines) {
+      const Rect& rect = line.bounds;
+      result.push_back({rect.x + origin.x, rect.y + origin.y, rect.width, rect.height});
+    }
+    return result;
+  };
+  if (const auto* prepared = detail::InternalAccess::TextLayoutForPaint(drawing, command)) {
+    return bounds(prepared->LineMetrics(), prepared->Measure().height);
+  }
+  const auto layout = paint_.node.ui_window->CreateTextLayout(text->text, text->style, text->rect.width, text->options);
+  return bounds(layout.Lines(), layout.Metrics().size.height);
+}
+
+PaintContext& PaintInterceptContext::ReplaceContent() {
+  return paint_.Replace(paint_.content);
+}
+
+PaintContext& PaintInterceptContext::ReplaceForeground() {
+  return paint_.Replace(paint_.foreground);
+}
+
+PaintContext& PaintInterceptContext::ReplaceSubtree() {
+  return paint_.Replace(paint_.content, true);
+}
+
+bool PaintInterceptContext::TryReuse() {
+  if (paint_.content.painter || paint_.foreground.painter) {
+    throw std::logic_error("HuxerUI cannot reuse intercepted paint after starting a replacement");
+  }
+  paint_.reuse_output = !paint_.source_dirty;
+  return paint_.reuse_output;
+}
+
+} // namespace huxerui

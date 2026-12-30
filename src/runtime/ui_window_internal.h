@@ -18,14 +18,14 @@
 
 #include <huxerui/animation.h>
 #include <huxerui/app.h>
-#include <huxerui/clipboard.h>
 #include <huxerui/event.h>
 #include <huxerui/environment.h>
-#include <huxerui/file_drop.h>
+#include <huxerui/external_drop.h>
 #include <huxerui/gesture.h>
 #include <huxerui/lifecycle.h>
 #include <huxerui/modifier.h>
 #include <huxerui/platform_registry.h>
+#include <huxerui/presentation.h>
 #include <huxerui/state.h>
 #include <huxerui/task.h>
 #include <huxerui/view.h>
@@ -52,28 +52,32 @@ struct SystemThemeEnvironment {
   bool operator==(const SystemThemeEnvironment&) const = default;
 };
 
-class FileDropReceiver final {
+class ExternalDropReceiver final {
 public:
-  explicit FileDropReceiver(UiWindow::State& runtime_state) : runtime_state_(runtime_state) {}
-  ~FileDropReceiver();
+  explicit ExternalDropReceiver(UiWindow::State& runtime_state) : runtime_state_(runtime_state) {}
+  ~ExternalDropReceiver();
 
-  bool HandleFileDragEntered(std::uint64_t session, FileDropOffer offer, Point position);
+  bool HandleExternalDragEntered(std::uint64_t session, ExternalDropOffer offer, Point position,
+                                 detail::DropFormats formats);
 
-  bool HandleFileDragMoved(std::uint64_t session, FileDropOffer offer, Point position);
+  bool HandleExternalDragMoved(std::uint64_t session, ExternalDropOffer offer, Point position,
+                               detail::DropFormats formats);
 
-  void HandleFileDragExited(std::uint64_t session);
+  void HandleExternalDragExited(std::uint64_t session);
 
-  bool HandleFileDrop(std::uint64_t session, FileDropOffer offer, Point position, FileDropPreparation prepare);
+  bool HandleExternalDrop(std::uint64_t session, ExternalDropOffer offer, Point position,
+                          detail::FileDropPreparation prepare, detail::ContentDropPreparation content,
+                          detail::DropFormats formats);
 
-  void AdvanceFileDrop(const FrameInfo& frame);
+  void AdvanceExternalDrop(const FrameInfo& frame);
 
-  void DisconnectFileDrop() noexcept;
+  void DisconnectExternalDrop() noexcept;
 
 private:
   struct State;
-  void RefreshFileDropTarget(bool emit_moved);
+  void RefreshExternalDropTarget(bool emit_moved);
 
-  void FinishFileDrop(std::uint64_t operation, IoResult<std::vector<FileReference>> result);
+  void FinishExternalDrop(std::uint64_t operation, DropResult result);
 
   UiWindow::State& runtime_state_;
   std::shared_ptr<State> state_;
@@ -190,10 +194,33 @@ struct LayerTransitionState {
   bool target_visible = true;
   // A transition attached to content that is already visible starts settled and is retained only for its later exit.
   bool enter_on_mount = true;
-  float hidden_opacity = 0.0F;
-  AnimationSpec enter = TweenSpec{.duration = 0.2};
-  AnimationSpec exit = TweenSpec{.duration = 0.14};
+  PresentationMotion motion;
+  std::optional<ScrimMotion> scrim_motion;
   std::function<void()> on_exit_complete;
+  float drag_fraction = 0.0F;
+
+  // The layer advances before content sampling. A sheet dismissed during sampling can start its exit
+  // at the same timestamp without advancing elapsed time twice.
+  bool Advance(const FrameInfo& frame);
+
+  TransitionSample Sample(const ViewNode& node, TransformOrigin origin) const;
+
+  float Progress() const { return progress_.Value(); }
+
+  float ScrimOpacity() const;
+
+  bool FadesTogether() const;
+
+private:
+  const PresentationEffect& Effect() const { return entering_ ? motion.enter : motion.exit; }
+
+  MotionController progress_;
+  std::vector<std::pair<MotionTracks::Channel, MotionController>> overrides_;
+  std::optional<MotionController> scrim_;
+  bool initialized_ = false;
+  bool visible_ = false;
+  bool entering_ = true;
+  bool running_ = false;
 };
 
 struct LayerPlacement {
@@ -205,6 +232,7 @@ struct LayerPlacement {
   float viewport_margin = 0.0F;
   Point offset;
   LayerSafeAreaPolicy safe_area_policy = LayerSafeAreaPolicy::Constrain;
+  bool constrain_to_anchor_side = false;
 
   // BottomCenter uses these fields for surfaces that fill compact viewports but retain a desktop width limit.
   bool fill_cross_axis = false;
@@ -269,7 +297,7 @@ struct LayerEntry {
 };
 
 struct SceneTransitionRequest {
-  TransitionSpec transition;
+  Transition transition;
   std::optional<Point> origin;
 };
 
@@ -556,29 +584,6 @@ struct UiWindow::State {
 
   [[noreturn]] void PropagateCompositionFailure(const char* operation, std::optional<std::size_t> item = std::nullopt);
 
-  struct TouchpadVelocitySample {
-    double timestamp = 0.0;
-    float delta = 0.0F;
-  };
-
-  struct TouchpadAxisVelocitySamples {
-    static constexpr std::size_t capacity = 24;
-
-    void Record(double timestamp, float delta) noexcept;
-    [[nodiscard]] float EstimateVelocity(double release_timestamp) const noexcept;
-
-    std::array<TouchpadVelocitySample, capacity> samples{};
-    std::size_t count = 0;
-  };
-
-  struct TouchpadScrollSession {
-    bool active = false;
-    std::vector<std::uint64_t> route;
-    std::vector<std::uint64_t> horizontal_nodes;
-    std::vector<std::uint64_t> vertical_nodes;
-    std::unordered_map<std::uint64_t, std::array<TouchpadAxisVelocitySamples, 2>> samples;
-  };
-
   UiWindow& owner_;
   std::shared_ptr<detail::ApplicationRuntimeState> application_;
   std::shared_ptr<detail::UiExecutionState> ui_execution_;
@@ -611,9 +616,8 @@ struct UiWindow::State {
   std::unique_ptr<detail::PointerInteraction> pointer_;
   std::unique_ptr<detail::SemanticTree> semantics_;
   GestureSettings gesture_settings_;
-  ScrollPhysics default_scroll_physics_;
+  detail::ResolvedScrollPhysics default_scroll_physics_;
   std::unique_ptr<detail::MountedNode> mounted_root_;
-  TouchpadScrollSession touchpad_scroll_;
   std::vector<std::weak_ptr<detail::RecomposeScope>> lifecycle_commits_;
   std::vector<detail::LifecycleCleanup> retired_lifecycle_cleanups_;
   std::vector<std::shared_ptr<detail::TaskScopeImpl>> retired_task_scopes_;
@@ -635,7 +639,7 @@ struct UiWindow::State {
   std::uint64_t next_node_identity_ = 1;
   std::uint64_t next_press_id_ = 1;
   std::optional<Point> current_interaction_origin_;
-  std::unique_ptr<detail::FileDropReceiver> file_drop_;
+  std::unique_ptr<detail::ExternalDropReceiver> external_drop_;
   std::optional<std::uint64_t> focused_node_identity_;
   bool focus_reveal_pending_ = false;
   bool focus_visible_ = false;

@@ -8,6 +8,7 @@ import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
+import android.graphics.Color;
 import android.graphics.DashPathEffect;
 import android.graphics.Matrix;
 import android.graphics.Paint;
@@ -18,6 +19,8 @@ import android.graphics.LinearGradient;
 import android.graphics.RadialGradient;
 import android.graphics.Shader;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
 import android.os.SystemClock;
 import android.os.Build;
 import android.os.Bundle;
@@ -31,13 +34,16 @@ import android.util.AttributeSet;
 import android.util.LongSparseArray;
 import android.util.LruCache;
 import android.util.SparseIntArray;
+import android.util.TypedValue;
 import android.view.KeyEvent;
 import android.view.DragEvent;
 import android.view.MotionEvent;
 import android.view.PointerIcon;
 import android.view.Surface;
 import android.view.SurfaceView;
+import android.view.VelocityTracker;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.ViewParent;
 import android.view.ViewTreeObserver;
@@ -143,7 +149,7 @@ public final class HuxerUIView extends ViewGroup {
 
     /** Supplies a drag grant from the owning Activity without assuming the View's Context is an Activity. */
     public interface FileDropPermissionRequester {
-        /** Returns an owned grant to close after its last file reference, or null when access is unavailable. */
+        /** Returns a grant held through the last file reference or pending content read, or null if unavailable. */
         AutoCloseable request(DragEvent event);
     }
 
@@ -180,6 +186,7 @@ public final class HuxerUIView extends ViewGroup {
             return Math.min(bitmap.getAllocationByteCount(), IMAGE_CACHE_BUDGET);
         }
     };
+    private HuxerUIShadowRenderer shadowRenderer;
     private final Matrix transform = new Matrix();
     private final float[] transformValues = new float[9];
     private float[] pixelTranslations = new float[32];
@@ -204,52 +211,37 @@ public final class HuxerUIView extends ViewGroup {
 
     private final SparseIntArray pointerButtons = new SparseIntArray();
     private float density;
-    private final ViewTreeObserver.OnPreDrawListener textInputGeometryListener = this::updateTextInputGeometry;
+    private int windowClearColor;
+    private final ViewTreeObserver.OnPreDrawListener preDrawListener = this::prepareDraw;
     private final ViewTreeObserver.OnGlobalFocusChangeListener platformViewFocusListener =
             this::synchronizePlatformViewFocus;
-    private final Runnable frameCallback = new Runnable() {
-        @Override
-        public void run() {
-            frameScheduled = false;
-            frameTime = 0L;
-            if (nativeHandle != 0L) {
-                byte[] semantics = nativeCommitFrame(nativeHandle);
-                boolean platformViewStructureChanged = platformAccessibilityStructureChanged;
-                platformAccessibilityStructureChanged = false;
-                if (semantics != null) {
-                    accessibilityProvider.commitFrame(semantics, platformViewStructureChanged);
-                } else if (platformViewStructureChanged) {
-                    accessibilityProvider.commitPlatformViews();
-                }
-            }
-        }
-    };
+    private final Runnable frameCallback = this::runScheduledFrame;
 
     private long nativeHandle;
     private boolean frameScheduled;
     private long frameTime;
     private HuxerUIInputConnection inputConnection;
     private long keyboardRequestGeneration;
-    private HuxerUIShadowRenderer shadowRenderer;
     private int resizeImeInsetBottom;
     private int keyboardInsetBottom;
-    private int legacyRootSafeInsetBottom;
-    private int keyboardAnimationInsetBottom;
-    private boolean keyboardAnimating;
+    private int keyboardAnimationInsetBottom = -1;
+    private boolean resizeForKeyboard;
     private final int[] locationInWindow = new int[2];
     private int safeInsetLeft;
     private int safeInsetTop;
     private int safeInsetRight;
     private int safeInsetBottom;
+    private int legacyRootSafeInsetBottom;
     private SystemBarsController systemBarsController;
     private ActivityResultHost activityResultHost;
     private HuxerUIActivityResultLauncher activityResults = new HuxerUIActivityResultLauncher(null);
     private boolean activityResultResumed;
     private FileDropPermissionRequester fileDropPermissionRequester;
-    private long fileDropSession;
-    private boolean fileDropStarted;
-    private boolean fileDropHover;
-    private String[] fileDropTypes = new String[0];
+    private HuxerUIExternalDrop.Source externalDragSource;
+    private long externalDropSession;
+    private boolean externalDropStarted;
+    private boolean externalDropHover;
+    private String[] externalDropTypes = new String[0];
     private HuxerUIApplication.PermissionLauncher permissionLauncher;
     private long presentationIdentity = 1;
     private long[] platformComposition = EMPTY_PLATFORM_COMPOSITION;
@@ -257,17 +249,13 @@ public final class HuxerUIView extends ViewGroup {
     private boolean applyingPlatformViewFocus;
     private boolean platformAccessibilityStructureChanged;
     private long touchPlatformViewIdentity;
+    private VelocityTracker scrollTracker;
+    private float lastScrollX;
+    private float lastScrollY;
     private boolean platformTabKeyHandled;
     private HuxerUIApplicationActivation startupApplicationActivation;
     private final ArrayList<HuxerUIApplicationActivation> pendingApplicationActivations = new ArrayList<>();
     private WindowLifecycleState windowLifecycleState = WindowLifecycleState.ACTIVE;
-
-    private boolean updateTextInputGeometry() {
-        if (inputConnection != null) {
-            inputConnection.updateCursorAnchorPosition();
-        }
-        return true;
-    }
 
     public HuxerUIView(Context context) {
         this(context, null);
@@ -299,94 +287,135 @@ public final class HuxerUIView extends ViewGroup {
         systemBarsController = controller;
     }
 
-    /** Installs the Activity-owned external file drop permission hook; null disables new external file drags. */
+    /**
+     * Supplies temporary URI access for dropped files and content streams such as images and custom formats.
+     * Passing null disables file reception and leaves streams subject to existing permissions.
+     * Inline text, HTML and links do not require a grant.
+     */
     public void setFileDropPermissionRequester(FileDropPermissionRequester requester) {
-        endFileDropHover();
-        fileDropStarted = false;
+        endExternalDropHover();
+        externalDropStarted = false;
         fileDropPermissionRequester = requester;
     }
 
-    private void endFileDropHover() {
-        if (fileDropHover) {
-            fileDropHover = false;
+    private void endExternalDropHover() {
+        if (externalDropHover) {
+            externalDropHover = false;
             if (nativeHandle != 0L) {
                 try {
-                    nativeFileDrag(nativeHandle, fileDropSession, 2, 0, 0, null, null);
+                    nativeExternalDrag(nativeHandle, externalDropSession, 2, 0, 0, null, null);
                 } catch (RuntimeException ignored) {
                 }
             }
         }
     }
 
-    private boolean updateFileDropHover(DragEvent event) {
-        int phase = fileDropHover ? 1 : 0;
-        if (!fileDropHover) {
-            ++fileDropSession;
-            fileDropHover = true;
+    private boolean updateExternalDropHover(DragEvent event) {
+        int phase = externalDropHover ? 1 : 0;
+        if (!externalDropHover) {
+            ++externalDropSession;
+            externalDropHover = true;
         }
-        return nativeFileDrag(nativeHandle, fileDropSession, phase,
-                event.getX() / density, event.getY() / density, fileDropTypes, null);
+        return nativeExternalDrag(nativeHandle, externalDropSession, phase,
+                event.getX() / density, event.getY() / density, externalDropTypes, null);
+    }
+
+    private boolean beginFileDrag(long id, String[] values) {
+        if (Build.VERSION.SDK_INT < 24 || externalDragSource != null) return false;
+        externalDragSource = new HuxerUIExternalDrop.Source(id);
+        if (externalDragSource.begin(this, values)) return true;
+        externalDragSource.finish(false);
+        externalDragSource = null;
+        return false;
+    }
+
+    private boolean beginContentDrag(long id, byte[] text, byte[] html, String[] types, byte[][] bytes) {
+        if (Build.VERSION.SDK_INT < 24 || externalDragSource != null) return false;
+        externalDragSource = new HuxerUIExternalDrop.Source(id);
+        if (externalDragSource.beginContent(this, text, html, types, bytes)) return true;
+        externalDragSource.finish(false);
+        externalDragSource = null;
+        return false;
+    }
+
+    private void cancelExternalDrag() {
+        if (Build.VERSION.SDK_INT < 24 || externalDragSource == null) return;
+        HuxerUIExternalDrop.Source source = externalDragSource;
+        externalDragSource = null;
+        source.finish(false);
+        if (isAttachedToWindow()) cancelDragAndDrop();
+    }
+
+    private void endExternalDrag(boolean copied) {
+        HuxerUIExternalDrop.Source source = externalDragSource;
+        if (source == null) return;
+        externalDragSource = null;
+        source.finish(copied && !source.droppedLocally);
+        if (nativeHandle != 0L) nativeLocalDrag(nativeHandle, source.id, DragEvent.ACTION_DRAG_ENDED, 0, 0, copied);
     }
 
     @Override
     public boolean onDragEvent(DragEvent event) {
-        if (Build.VERSION.SDK_INT < 24 || nativeHandle == 0L || fileDropPermissionRequester == null) {
-            return false;
-        }
+        if (Build.VERSION.SDK_INT < 24 || nativeHandle == 0L) return false;
         try {
+            if (event.getLocalState() instanceof HuxerUIExternalDrop.Source) {
+                if (event.getLocalState() != externalDragSource) return false;
+                if (event.getAction() == DragEvent.ACTION_DRAG_STARTED) return true;
+                if (event.getAction() == DragEvent.ACTION_DRAG_ENDED) {
+                    endExternalDrag(event.getResult());
+                    return true;
+                }
+                HuxerUIExternalDrop.Source source = externalDragSource;
+                boolean accepted = nativeLocalDrag(nativeHandle, source.id, event.getAction(),
+                        event.getX() / density, event.getY() / density, false);
+                if (event.getAction() == DragEvent.ACTION_DROP) source.droppedLocally = accepted;
+                return accepted;
+            }
             switch (event.getAction()) {
                 case DragEvent.ACTION_DRAG_STARTED:
-                    endFileDropHover();
+                    endExternalDropHover();
                     ClipDescription description = event.getClipDescription();
-                    fileDropStarted = description != null && description.getMimeTypeCount() > 0;
-                    if (fileDropStarted) {
-                        fileDropTypes = new String[description.getMimeTypeCount()];
-                        for (int index = 0; index < fileDropTypes.length; ++index) {
-                            fileDropTypes[index] = description.getMimeType(index);
+                    externalDropStarted = description != null && description.getMimeTypeCount() > 0;
+                    if (externalDropStarted) {
+                        externalDropTypes = new String[description.getMimeTypeCount()];
+                        for (int index = 0; index < externalDropTypes.length; ++index) {
+                            externalDropTypes[index] = description.getMimeType(index);
                         }
                     }
-                    return fileDropStarted;
+                    return externalDropStarted;
                 case DragEvent.ACTION_DRAG_ENTERED:
                 case DragEvent.ACTION_DRAG_LOCATION:
-                    return fileDropStarted && updateFileDropHover(event);
+                    return externalDropStarted && updateExternalDropHover(event);
                 case DragEvent.ACTION_DRAG_EXITED:
-                    endFileDropHover();
-                    return fileDropStarted;
+                    endExternalDropHover();
+                    return externalDropStarted;
                 case DragEvent.ACTION_DROP:
-                    if (!fileDropStarted || !updateFileDropHover(event)) {
-                        endFileDropHover();
+                    if (!externalDropStarted || !updateExternalDropHover(event)) {
+                        endExternalDropHover();
                         return false;
                     }
-                    AutoCloseable permission = fileDropPermissionRequester.request(event);
-                    if (permission == null) {
-                        endFileDropHover();
-                        return false;
-                    }
-                    HuxerUIFileDrop.Access access = new HuxerUIFileDrop.Access(permission);
+                    HuxerUIExternalDrop.Incoming incoming =
+                            new HuxerUIExternalDrop.Incoming(getContext(), event, fileDropPermissionRequester);
                     boolean accepted = false;
                     try {
-                        HuxerUIFileDrop.Operation operation =
-                                new HuxerUIFileDrop.Operation(getContext(), event.getClipData(), access);
-                        accepted = nativeFileDrag(nativeHandle, fileDropSession, 3,
-                                event.getX() / density, event.getY() / density, fileDropTypes, operation);
+                        accepted = nativeExternalDrag(nativeHandle, externalDropSession, 3,
+                                event.getX() / density, event.getY() / density, externalDropTypes, incoming);
                         return accepted;
                     } finally {
-                        endFileDropHover();
-                        if (!accepted) {
-                            access.close();
-                        }
+                        endExternalDropHover();
+                        if (!accepted && incoming.access != null) incoming.access.close();
                     }
                 case DragEvent.ACTION_DRAG_ENDED:
-                    endFileDropHover();
-                    fileDropStarted = false;
-                    fileDropTypes = new String[0];
+                    endExternalDropHover();
+                    externalDropStarted = false;
+                    externalDropTypes = new String[0];
                     return true;
                 default:
                     return false;
             }
         } catch (RuntimeException exception) {
-            endFileDropHover();
-            fileDropStarted = false;
+            endExternalDropHover();
+            externalDropStarted = false;
             return false;
         }
     }
@@ -563,8 +592,9 @@ public final class HuxerUIView extends ViewGroup {
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
+        windowClearColor = resolveWindowClearColor();
         ViewTreeObserver observer = getViewTreeObserver();
-        observer.addOnPreDrawListener(textInputGeometryListener);
+        observer.addOnPreDrawListener(preDrawListener);
         observer.addOnGlobalFocusChangeListener(platformViewFocusListener);
         requestFocus();
         if (nativeHandle == 0L) {
@@ -577,7 +607,9 @@ public final class HuxerUIView extends ViewGroup {
             application = HuxerUIApplication.initialize(getContext(), startupApplicationActivation, true);
             application.attach(this);
             updateWindowLifecycle();
-            nativeHandle = nativeCreate(this, windowLifecycleState.nativeValue);
+            ViewConfiguration config = ViewConfiguration.get(getContext());
+            nativeHandle = nativeCreate(this, windowLifecycleState.nativeValue, ViewConfiguration.getScrollFriction(),
+                    config.getScaledMinimumFlingVelocity() / density, config.getScaledMaximumFlingVelocity() / density);
             if (applicationAlreadyRunning && startupApplicationActivation != null) {
                 application.dispatchActivation(startupApplicationActivation);
             }
@@ -590,18 +622,20 @@ public final class HuxerUIView extends ViewGroup {
             pendingApplicationActivations.clear();
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            Api30.observeKeyboardAnimation(this);
+            setWindowInsetsAnimationCallback(new KeyboardAnimation(this));
         }
         requestApplyInsets();
     }
 
     @Override
     protected void onDetachedFromWindow() {
-        endFileDropHover();
-        fileDropStarted = false;
+        releaseScrollTracker();
+        endExternalDrag(false);
+        endExternalDropHover();
+        externalDropStarted = false;
         ViewTreeObserver observer = getViewTreeObserver();
         if (observer.isAlive()) {
-            observer.removeOnPreDrawListener(textInputGeometryListener);
+            observer.removeOnPreDrawListener(preDrawListener);
             observer.removeOnGlobalFocusChangeListener(platformViewFocusListener);
         }
         removeCallbacks(frameCallback);
@@ -623,7 +657,7 @@ public final class HuxerUIView extends ViewGroup {
         releaseWindow();
         resizeImeInsetBottom = 0;
         keyboardInsetBottom = 0;
-        keyboardAnimating = false;
+        keyboardAnimationInsetBottom = -1;
         if (application != null) application.detach(this);
         application = null;
         accessibilityProvider.reset();
@@ -647,11 +681,16 @@ public final class HuxerUIView extends ViewGroup {
         clearRenderNodeCache();
         if (nativeHandle != 0L) {
             float displayScale = resourceScale();
-            if (density != displayScale) {
+            int clearColor = resolveWindowClearColor();
+            if (density != displayScale || windowClearColor != clearColor) {
                 backdropRenderer = null;
                 if (backdropLayer != null) backdropLayer.deactivate();
                 backdropBootstrap = null;
                 clearBackdropFallbackPools();
+                windowClearColor = clearColor;
+                invalidate();
+            }
+            if (density != displayScale) {
                 density = displayScale;
                 if (shadowRenderer != null) {
                     shadowRenderer.clear();
@@ -736,12 +775,21 @@ public final class HuxerUIView extends ViewGroup {
         return super.onApplyWindowInsets(insets);
     }
 
+    private boolean prepareDraw() {
+        // A paused or rounded IME animation may have no new inset to deliver this frame.
+        if (resizeForKeyboard && keyboardAnimationInsetBottom >= 0) commitDueFrame();
+        if (inputConnection != null) {
+            inputConnection.updateCursorAnchorPosition();
+        }
+        return true;
+    }
+
     @Override
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
         backdropActive = false;
         captureBackdropBootstrap = false;
-        canvas.drawColor(0xFFF7F8FA);
+        canvas.drawColor(windowClearColor);
         if (nativeHandle == 0L || textureLayers.size() != 0) {
             return;
         }
@@ -834,6 +882,19 @@ public final class HuxerUIView extends ViewGroup {
             return false;
         }
         int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            releaseScrollTracker();
+            if (Build.VERSION.SDK_INT >= 34
+                    && event.getClassification() == MotionEvent.CLASSIFICATION_TWO_FINGER_SWIPE) {
+                scrollTracker = VelocityTracker.obtain();
+                lastScrollX = event.getX();
+                lastScrollY = event.getY();
+            }
+        }
+        if (scrollTracker != null) {
+            sendScrollGesture(event);
+            return true;
+        }
         int actionIndex = event.getActionIndex();
         if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
             requestFocus();
@@ -903,11 +964,15 @@ public final class HuxerUIView extends ViewGroup {
         if (action == MotionEvent.ACTION_SCROLL) {
             float horizontal = event.getAxisValue(MotionEvent.AXIS_HSCROLL);
             float vertical = event.getAxisValue(MotionEvent.AXIS_VSCROLL);
-            int metaState = event.getMetaState();
-            if (nativeScroll(nativeHandle, event.getX() / density, event.getY() / density,
-                    -horizontal * SCROLL_STEP, -vertical * SCROLL_STEP,
-                    (metaState & KeyEvent.META_SHIFT_ON) != 0, (metaState & KeyEvent.META_CTRL_ON) != 0,
-                    (metaState & KeyEvent.META_ALT_ON) != 0, (metaState & KeyEvent.META_META_ON) != 0)) {
+            float stepX = SCROLL_STEP;
+            float stepY = SCROLL_STEP;
+            if (Build.VERSION.SDK_INT >= 26) {
+                ViewConfiguration config = ViewConfiguration.get(getContext());
+                stepX = config.getScaledHorizontalScrollFactor() / density;
+                stepY = config.getScaledVerticalScrollFactor() / density;
+            }
+            // Android reports positive wheel deltas to the right and up.
+            if (sendScroll(event, horizontal * stepX, -vertical * stepY, 0.0F, 0.0F)) {
                 return true;
             }
             return super.onGenericMotionEvent(event);
@@ -1099,6 +1164,22 @@ public final class HuxerUIView extends ViewGroup {
                 == Configuration.UI_MODE_NIGHT_YES;
     }
 
+    int resolveWindowClearColor() {
+        Drawable background = getRootView().getBackground();
+        if (background instanceof ColorDrawable) {
+            int color = ((ColorDrawable) background).getColor();
+            if (Color.alpha(color) == 255) return color;
+        }
+        // A themed window may wrap its solid background in an inset drawable.
+        TypedValue value = new TypedValue();
+        for (int attribute : new int[] {android.R.attr.windowBackground, android.R.attr.colorBackground}) {
+            if (getContext().getTheme().resolveAttribute(attribute, value, true)
+                    && value.type >= TypedValue.TYPE_FIRST_COLOR_INT && value.type <= TypedValue.TYPE_LAST_COLOR_INT
+                    && Color.alpha(value.data) == 255) return value.data;
+        }
+        return systemDarkTheme() ? 0xFF131315 : 0xFFF7F8FA;
+    }
+
     private byte[] resourceLocale() {
         Configuration configuration = getResources().getConfiguration();
         Locale locale = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && !configuration.getLocales().isEmpty()
@@ -1114,6 +1195,11 @@ public final class HuxerUIView extends ViewGroup {
         return getResources().getDisplayMetrics().density;
     }
 
+    int resizeImeInset(int height, int bottomGap) {
+        return keyboardAnimationInsetBottom < 0 ? resizeImeInsetBottom
+                : Math.min(height, Math.max(0, keyboardAnimationInsetBottom - bottomGap));
+    }
+
     private void resizeRuntime(int width, int height) {
         if (nativeHandle == 0L) {
             return;
@@ -1122,46 +1208,61 @@ public final class HuxerUIView extends ViewGroup {
         int viewBottomInWindow = locationInWindow[1] + height;
         int rootHeight = getRootView() == this ? height : getRootView().getHeight();
         int bottomGap = Math.max(0, rootHeight - viewBottomInWindow);
-        int rootKeyboardInset = keyboardAnimating ? keyboardAnimationInsetBottom : keyboardInsetBottom;
-        int keyboardOverlap = Math.min(height, Math.max(0, rootKeyboardInset - bottomGap));
+        int resizeInset = resizeImeInset(height, bottomGap);
+        int keyboardOverlap = keyboardAnimationInsetBottom >= 0 ? resizeInset
+                : Math.min(height, Math.max(0, keyboardInsetBottom - bottomGap));
         int overlaySafeBottom = Math.max(safeInsetBottom, legacyRootSafeInsetBottom - bottomGap);
-        nativeResize(nativeHandle, width / density, height / density, safeInsetLeft / density,
+        resizeForKeyboard = nativeResize(nativeHandle, width / density, height / density, safeInsetLeft / density,
                 safeInsetTop / density, safeInsetRight / density, safeInsetBottom / density,
-                resizeImeInsetBottom / density, keyboardOverlap / density, overlaySafeBottom / density);
+                resizeInset / density, keyboardOverlap / density, overlaySafeBottom / density);
     }
 
-    private static final class Api30 {
-        static void observeKeyboardAnimation(HuxerUIView host) {
-            host.setWindowInsetsAnimationCallback(new WindowInsetsAnimation.Callback(
-                    WindowInsetsAnimation.Callback.DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
-                @Override
-                public void onPrepare(WindowInsetsAnimation animation) {
-                    if ((animation.getTypeMask() & WindowInsets.Type.ime()) != 0 && !host.keyboardAnimating) {
-                        host.keyboardAnimationInsetBottom = host.keyboardInsetBottom;
-                        host.keyboardAnimating = true;
-                    }
-                }
+    private void updateKeyboardAnimation(int inset) {
+        if (keyboardAnimationInsetBottom == inset) return;
+        keyboardAnimationInsetBottom = inset;
+        resizeRuntime(getWidth(), getHeight());
+        if (resizeForKeyboard) commitDueFrame();
+    }
 
-                @Override
-                public WindowInsets onProgress(WindowInsets insets, List<WindowInsetsAnimation> running) {
-                    for (WindowInsetsAnimation animation : running) {
-                        if ((animation.getTypeMask() & WindowInsets.Type.ime()) != 0) {
-                            host.keyboardAnimationInsetBottom = insets.getInsets(WindowInsets.Type.ime()).bottom;
-                            host.resizeRuntime(host.getWidth(), host.getHeight());
-                            break;
-                        }
-                    }
-                    return insets;
-                }
+    static final class KeyboardAnimation extends WindowInsetsAnimation.Callback {
+        private final HuxerUIView host;
+        private WindowInsetsAnimation current;
+        private boolean started;
 
-                @Override
-                public void onEnd(WindowInsetsAnimation animation) {
-                    if ((animation.getTypeMask() & WindowInsets.Type.ime()) != 0) {
-                        host.keyboardAnimating = false;
-                        host.resizeRuntime(host.getWidth(), host.getHeight());
-                    }
-                }
-            });
+        KeyboardAnimation(HuxerUIView host) {
+            super(DISPATCH_MODE_CONTINUE_ON_SUBTREE);
+            this.host = host;
+        }
+
+        @Override
+        public void onPrepare(WindowInsetsAnimation animation) {
+            if ((animation.getTypeMask() & WindowInsets.Type.ime()) == 0) return;
+            current = animation;
+            started = false;
+            // onApplyWindowInsets reports the destination before the keyboard has moved.
+            if (host.keyboardAnimationInsetBottom < 0) host.keyboardAnimationInsetBottom = host.keyboardInsetBottom;
+            if (Build.VERSION.SDK_INT == Build.VERSION_CODES.R) {
+                // Android 11 omits onEnd when an animation is cancelled before its first progress callback.
+                host.postOnAnimation(() -> host.post(() -> {
+                    if (current == animation && !started) onEnd(animation);
+                }));
+            }
+        }
+
+        @Override
+        public WindowInsets onProgress(WindowInsets insets, List<WindowInsetsAnimation> running) {
+            if (current != null && running.contains(current)) {
+                started = true;
+                host.updateKeyboardAnimation(insets.getInsets(WindowInsets.Type.ime()).bottom);
+            }
+            return insets;
+        }
+
+        @Override
+        public void onEnd(WindowInsetsAnimation animation) {
+            if (current != animation) return;
+            current = null;
+            host.updateKeyboardAnimation(-1);
         }
     }
 
@@ -1270,6 +1371,42 @@ public final class HuxerUIView extends ViewGroup {
             return POINTER_DEVICE_PEN;
         }
         return POINTER_DEVICE_TOUCH;
+    }
+
+    private void releaseScrollTracker() {
+        if (scrollTracker != null) {
+            scrollTracker.recycle();
+            scrollTracker = null;
+        }
+    }
+
+    private void sendScrollGesture(MotionEvent event) {
+        // Android reports a classified two-finger swipe as one moving pointer. Position differences
+        // include batched moves and follow the display orientation, just like the tracked velocity.
+        int action = event.getActionMasked();
+        scrollTracker.addMovement(event);
+        float dx = lastScrollX - event.getX();
+        float dy = lastScrollY - event.getY();
+        lastScrollX = event.getX();
+        lastScrollY = event.getY();
+        float vx = 0.0F;
+        float vy = 0.0F;
+        if (action == MotionEvent.ACTION_UP) {
+            scrollTracker.computeCurrentVelocity(1000);
+            vx = -scrollTracker.getXVelocity() / density;
+            vy = -scrollTracker.getYVelocity() / density;
+        }
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            releaseScrollTracker();
+        }
+        sendScroll(event, dx / density, dy / density, vx, vy);
+    }
+
+    private boolean sendScroll(MotionEvent event, float dx, float dy, float vx, float vy) {
+        int metaState = event.getMetaState();
+        return nativeScroll(nativeHandle, event.getActionMasked(), event.getX() / density, event.getY() / density,
+                dx, dy, vx, vy, (metaState & KeyEvent.META_SHIFT_ON) != 0, (metaState & KeyEvent.META_CTRL_ON) != 0,
+                (metaState & KeyEvent.META_ALT_ON) != 0, (metaState & KeyEvent.META_META_ON) != 0);
     }
 
     private boolean sendKey(KeyEvent event, boolean down) {
@@ -1579,6 +1716,36 @@ public final class HuxerUIView extends ViewGroup {
         }
     }
 
+    private void runScheduledFrame() {
+        // Choreographer runs animation callbacks before IME progress. Committing now would queue the old
+        // viewport for painting and defer this frame's resize until the next vsync.
+        if (resizeForKeyboard && keyboardAnimationInsetBottom >= 0) {
+            invalidate();
+            return;
+        }
+        commitFrame();
+    }
+
+    private void commitDueFrame() {
+        if (!frameScheduled || frameTime > SystemClock.uptimeMillis()) return;
+        removeCallbacks(frameCallback);
+        commitFrame();
+    }
+
+    private void commitFrame() {
+        frameScheduled = false;
+        frameTime = 0L;
+        if (nativeHandle == 0L) return;
+        byte[] semantics = nativeCommitFrame(nativeHandle);
+        boolean platformViewStructureChanged = platformAccessibilityStructureChanged;
+        platformAccessibilityStructureChanged = false;
+        if (semantics != null) {
+            accessibilityProvider.commitFrame(semantics, platformViewStructureChanged);
+        } else if (platformViewStructureChanged) {
+            accessibilityProvider.commitPlatformViews();
+        }
+    }
+
     private void setHuxerUIPointerCursor(int kind) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
             return;
@@ -1784,15 +1951,20 @@ public final class HuxerUIView extends ViewGroup {
     }
 
 
-    private CharSequence attributedText(String text, byte[] attributes) {
+    private HuxerUITextLayout.AttributedParagraph attributedText(String text, byte[] attributes) {
         if (attributes.length == 0) {
-            return text;
+            return new HuxerUITextLayout.AttributedParagraph(text, HuxerUITextLayout.EMPTY_BACKGROUNDS);
         }
         SpannableString result = new SpannableString(text);
         // Decode the AndroidTextAttributes record layout; start/end are UTF-16 indices, not UTF-8 byte positions.
         ByteBuffer data = ByteBuffer.wrap(attributes).order(ByteOrder.LITTLE_ENDIAN);
-        if (data.remaining() < Integer.BYTES) {
+        if (data.remaining() < 8) {
             throw new IllegalArgumentException("HuxerUI received malformed paragraph attributes");
+        }
+        float minLineHeight = data.getFloat();
+        if (minLineHeight > 0.0F) {
+            result.setSpan(new HuxerUITextLayout.ParagraphLineHeightSpan(minLineHeight), 0, result.length(),
+                    Spanned.SPAN_INCLUSIVE_INCLUSIVE);
         }
         int objectCount = data.getInt();
         if (objectCount < 0 || objectCount > data.remaining() / 16) {
@@ -1809,8 +1981,10 @@ public final class HuxerUIView extends ViewGroup {
             result.setSpan(new HuxerUITextLayout.InlineObjectSpan(width, ascent, descent),
                     offset, offset + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         }
+        ArrayList<HuxerUITextLayout.SpanBackground> backgrounds = null;
+        TextPaint metricPaint = null;
         while (data.hasRemaining()) {
-            if (data.remaining() < 40) {
+            if (data.remaining() < 68) {
                 throw new IllegalArgumentException("HuxerUI received malformed paragraph attributes");
             }
             int start = data.getInt();
@@ -1820,8 +1994,15 @@ public final class HuxerUIView extends ViewGroup {
             int weight = data.getInt();
             int slant = data.getInt();
             int foreground = data.getInt();
-            int background = data.getInt();
             int decoration = data.getInt();
+            int backgroundColor = data.getInt();
+            int borderColor = data.getInt();
+            float borderWidth = data.getFloat();
+            float cornerRadius = data.getFloat();
+            float outsetLeft = data.getFloat();
+            float outsetTop = data.getFloat();
+            float outsetRight = data.getFloat();
+            float outsetBottom = data.getFloat();
             int familyLength = data.getInt();
             if (start < 0 || end < start || end > text.length() || familyLength < 0 || familyLength > data.remaining()) {
                 throw new IllegalArgumentException("HuxerUI received malformed paragraph attribute range");
@@ -1830,10 +2011,48 @@ public final class HuxerUIView extends ViewGroup {
             data.get(name);
             Typeface font = resolveTypeface(family, new String(name, StandardCharsets.UTF_8), weight, slant);
             result.setSpan(new ParagraphFontSpan(font, size), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            result.setSpan(new ParagraphPaintSpan(foreground, background, decoration), start, end,
+            result.setSpan(new ParagraphPaintSpan(foreground, decoration), start, end,
                     Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            if (start < end && ((backgroundColor >>> 24) != 0 || ((borderColor >>> 24) != 0 && borderWidth > 0.0F))) {
+                float runAscent;
+                float runDescent;
+                HuxerUITextLayout.InlineObjectSpan[] inlineObjects =
+                        (end == start + 1 && text.charAt(start) == '\uFFFC')
+                        ? result.getSpans(start, end, HuxerUITextLayout.InlineObjectSpan.class)
+                        : null;
+                if (inlineObjects != null && inlineObjects.length == 1) {
+                    runAscent = inlineObjects[0].rawAscent();
+                    runDescent = inlineObjects[0].rawDescent();
+                } else {
+                    if (metricPaint == null) {
+                        metricPaint = new TextPaint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
+                    }
+                    metricPaint.setTypeface(font);
+                    metricPaint.setTextSize(size);
+                    Paint.FontMetrics fm = metricPaint.getFontMetrics();
+                    runAscent = -fm.ascent;
+                    runDescent = fm.descent;
+                }
+                if (backgrounds == null) {
+                    backgrounds = new ArrayList<>();
+                }
+                HuxerUITextLayout.SpanBackground previous = backgrounds.isEmpty()
+                        ? null : backgrounds.get(backgrounds.size() - 1);
+                if (previous != null && previous.end == start
+                        && previous.sameAppearance(backgroundColor, borderColor, borderWidth, cornerRadius,
+                                outsetLeft, outsetTop, outsetRight, outsetBottom)) {
+                    previous.extend(end, runAscent, runDescent);
+                } else {
+                    backgrounds.add(new HuxerUITextLayout.SpanBackground(start, end, backgroundColor, borderColor,
+                            borderWidth, cornerRadius, outsetLeft, outsetTop, outsetRight, outsetBottom,
+                            runAscent, runDescent));
+                }
+            }
         }
-        return result;
+        HuxerUITextLayout.SpanBackground[] resolvedBackgrounds = backgrounds == null
+                ? HuxerUITextLayout.EMPTY_BACKGROUNDS
+                : backgrounds.toArray(new HuxerUITextLayout.SpanBackground[0]);
+        return new HuxerUITextLayout.AttributedParagraph(result, resolvedBackgrounds);
     }
 
     // Keep font metrics separate from paint-only overrides so appearance does not create metric-affecting spans.
@@ -1860,19 +2079,16 @@ public final class HuxerUIView extends ViewGroup {
 
     private static final class ParagraphPaintSpan extends CharacterStyle {
         private final int foreground;
-        private final int background;
         private final int decoration;
 
-        ParagraphPaintSpan(int foreground, int background, int decoration) {
+        ParagraphPaintSpan(int foreground, int decoration) {
             this.foreground = foreground;
-            this.background = background;
             this.decoration = decoration;
         }
 
         @Override
         public void updateDrawState(TextPaint paint) {
             paint.setColor(foreground);
-            paint.bgColor = background;
             paint.setUnderlineText((decoration & TEXT_DECORATION_UNDERLINE) != 0);
             paint.setStrikeThruText((decoration & TEXT_DECORATION_STRIKE_THROUGH) != 0);
         }
@@ -2249,7 +2465,7 @@ public final class HuxerUIView extends ViewGroup {
 
     private boolean beginHardwareBackdrop(Canvas canvas, boolean background) {
         if (Build.VERSION.SDK_INT < 31 || !canvas.isHardwareAccelerated()) return false;
-        if (backdropRenderer == null) backdropRenderer = new HuxerUIBackdropRenderer(density);
+        if (backdropRenderer == null) backdropRenderer = new HuxerUIBackdropRenderer(density, windowClearColor);
         backdropRenderer.beginSlice(background);
         return true;
     }
@@ -2460,7 +2676,8 @@ public final class HuxerUIView extends ViewGroup {
 
     private Canvas beginBackdropCanvas(Canvas parent, int layer, int x, int y, int width, int height) {
         return ensureBackdropFallback().beginCanvas(
-                parent, getWidth(), getHeight(), density, layer, captureBackdropBootstrap, x, y, width, height);
+                parent, getWidth(), getHeight(), density, layer, windowClearColor, captureBackdropBootstrap,
+                x, y, width, height);
     }
 
     private void finishBackdropCanvas(Canvas parent, Canvas capture, float opacity) {
@@ -2935,6 +3152,7 @@ public final class HuxerUIView extends ViewGroup {
      * Cancels scheduled frames and retires the original native UiWindow on the main thread.
      */
     void releaseWindow() {
+        endExternalDrag(false);
         if (backdropLayer != null) backdropLayer.deactivate();
         backdropBootstrap = null;
         backdropRenderer = null;
@@ -2958,7 +3176,8 @@ public final class HuxerUIView extends ViewGroup {
         if (application != null) application.dispatchActivation(activation);
     }
 
-    private static native long nativeCreate(HuxerUIView view, int lifecycleState);
+    private static native long nativeCreate(HuxerUIView view, int lifecycleState, float friction,
+            float minimumFlingVelocity, float maximumFlingVelocity);
     /**
      * Publishes native attachment activity without changing the application's aggregate lifecycle.
      * @param handle Original native UiWindow handle.
@@ -2969,7 +3188,7 @@ public final class HuxerUIView extends ViewGroup {
     private static native void nativeDestroy(long handle);
     private static native byte[] nativeFontBytes(long identity);
 
-    private static native void nativeResize(
+    private static native boolean nativeResize(
             long handle, float width, float height, float safeLeft, float safeTop, float safeRight, float safeBottom,
             float resizeImeInset, float keyboardOverlap, float overlaySafeBottom);
 
@@ -3004,14 +3223,16 @@ public final class HuxerUIView extends ViewGroup {
 
     private static native boolean nativeMoveFocusFromPlatformView(long handle, long identity, boolean reverse);
 
-    private static native boolean nativeFileDrag(long handle, long session, int phase, float x, float y,
-            String[] contentTypes, HuxerUIFileDrop.Operation operation);
+    private static native boolean nativeLocalDrag(long handle, long id, int action, float x, float y, boolean copied);
+
+    private static native boolean nativeExternalDrag(long handle, long session, int phase, float x, float y,
+            String[] contentTypes, HuxerUIExternalDrop.Incoming incoming);
 
     private static native void nativePointer(long handle, int type, int deviceKind, long pointerId, float x, float y,
             int changedButton, int pressedButtons, boolean shift, boolean control, boolean alt, boolean meta);
 
-    private static native boolean nativeScroll(long handle, float x, float y, float deltaX, float deltaY,
-            boolean shift, boolean control, boolean alt, boolean meta);
+    private static native boolean nativeScroll(long handle, int action, float x, float y, float deltaX, float deltaY,
+            float velocityX, float velocityY, boolean shift, boolean control, boolean alt, boolean meta);
 
     private static native boolean nativeKey(long handle, boolean down, int keyCode, byte[] text, boolean shift,
             boolean control, boolean alt, boolean meta, boolean repeat);

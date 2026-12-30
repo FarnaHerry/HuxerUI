@@ -486,10 +486,10 @@ TEST_CASE("Pager uses direct drag without mapping wheel input and honors DragEna
   runtime.BuildFrame();
   REQUIRE(pager_proposals == std::vector<std::size_t>{2});
   REQUIRE(runtime.HandleScrollInput({
-      {50.0F, 40.0F}, -60.0F, 0.0F, {}, ScrollInputKind::Touchpad, ScrollInputPhase::Update,
+      {50.0F, 40.0F}, -60.0F, 0.0F, {}, ScrollInputKind::Gesture, ScrollPhase::Update,
   }) == Point{});
   static_cast<void>(runtime.HandleScrollInput({
-      {50.0F, 40.0F}, 0.0F, 0.0F, {}, ScrollInputKind::Touchpad, ScrollInputPhase::End,
+      {50.0F, 40.0F}, 0.0F, 0.0F, {}, ScrollInputKind::Gesture, ScrollPhase::End,
   }));
   REQUIRE(pager_proposals == std::vector<std::size_t>{2});
 }
@@ -502,18 +502,18 @@ TEST_CASE("Pager follows continuous touchpad input and settles through controlle
   UiWindow runtime{InteractivePagerApp, platform};
   runtime.SetWindowMetrics({.viewport = {100.0F, 80.0F}});
   runtime.BuildFrame();
-  const auto input = [&](ScrollInputPhase phase, float delta_x) {
+  const auto input = [&](ScrollPhase phase, float delta_x) {
     return runtime.HandleScrollInput({
-        {50.0F, 40.0F}, delta_x, 0.0F, {}, ScrollInputKind::Touchpad, phase,
+        {50.0F, 40.0F}, delta_x, 0.0F, {}, ScrollInputKind::Gesture, phase,
     });
   };
 
-  REQUIRE(input(ScrollInputPhase::Begin, 0.0F) == Point{});
-  REQUIRE(input(ScrollInputPhase::Update, 60.0F) == Point{60.0F, 0.0F});
+  REQUIRE(input(ScrollPhase::Begin, 0.0F) == Point{});
+  REQUIRE(input(ScrollPhase::Update, 60.0F) == Point{60.0F, 0.0F});
   runtime.BuildFrame();
   REQUIRE(runtime.RootNode()->children[2]->PresentationBounds().x == Catch::Approx(40.0F));
   REQUIRE(pager_proposals.empty());
-  REQUIRE(input(ScrollInputPhase::End, 0.0F) == Point{});
+  REQUIRE(input(ScrollPhase::End, 0.0F) == Point{});
   runtime.BuildFrame();
   REQUIRE(pager_proposals == std::vector<std::size_t>{2});
   REQUIRE(interactive_pager_page.Get() == 2);
@@ -534,18 +534,18 @@ TEST_CASE("Pager touchpad input rebounds on short, reversed, canceled, and rejec
   UiWindow runtime{InteractivePagerApp, platform};
   runtime.SetWindowMetrics({.viewport = {100.0F, 80.0F}});
   runtime.BuildFrame();
-  const auto input = [&](ScrollInputPhase phase, float delta_x) {
+  const auto input = [&](ScrollPhase phase, float delta_x) {
     return runtime.HandleScrollInput({
-        {50.0F, 40.0F}, delta_x, 0.0F, {}, ScrollInputKind::Touchpad, phase,
+        {50.0F, 40.0F}, delta_x, 0.0F, {}, ScrollInputKind::Gesture, phase,
     });
   };
 
-  static_cast<void>(input(ScrollInputPhase::Begin, 0.0F));
-  static_cast<void>(input(ScrollInputPhase::Update, scenario == "short" ? 20.0F : 60.0F));
+  static_cast<void>(input(ScrollPhase::Begin, 0.0F));
+  static_cast<void>(input(ScrollPhase::Update, scenario == "short" ? 20.0F : 60.0F));
   if (scenario == "reversed") {
-    static_cast<void>(input(ScrollInputPhase::Update, -50.0F));
+    static_cast<void>(input(ScrollPhase::Update, -50.0F));
   }
-  static_cast<void>(input(scenario == "canceled" ? ScrollInputPhase::Cancel : ScrollInputPhase::End, 0.0F));
+  static_cast<void>(input(scenario == "canceled" ? ScrollPhase::Cancel : ScrollPhase::End, 0.0F));
   for (int frame = 0; frame < 6; ++frame) {
     runtime.BuildFrame();
     platform.AdvanceTime(0.25);
@@ -564,17 +564,19 @@ TEST_CASE("Pager touchpad velocity can commit below the distance threshold") {
   UiWindow runtime{InteractivePagerApp, platform};
   runtime.SetWindowMetrics({.viewport = {100.0F, 80.0F}});
   runtime.BuildFrame();
-  const auto input = [&](ScrollInputPhase phase, float delta_x) {
+  const auto input = [&](ScrollPhase phase, float delta_x) {
     return runtime.HandleScrollInput({
-        {50.0F, 40.0F}, delta_x, 0.0F, {}, ScrollInputKind::Touchpad, phase,
+        {50.0F, 40.0F}, delta_x, 0.0F, {}, ScrollInputKind::Gesture, phase,
     });
   };
 
-  static_cast<void>(input(ScrollInputPhase::Begin, 0.0F));
-  static_cast<void>(input(ScrollInputPhase::Update, 10.0F));
+  static_cast<void>(input(ScrollPhase::Begin, 0.0F));
+  static_cast<void>(input(ScrollPhase::Update, 10.0F));
   platform.AdvanceTime(0.01);
-  static_cast<void>(input(ScrollInputPhase::Update, 10.0F));
-  static_cast<void>(input(ScrollInputPhase::End, 0.0F));
+  static_cast<void>(input(ScrollPhase::Update, 10.0F));
+  static_cast<void>(runtime.HandleScrollInput({
+      {50.0F, 40.0F}, 0.0F, 0.0F, {}, ScrollInputKind::Gesture, ScrollPhase::End, {1000.0F, 0.0F},
+  }));
   runtime.BuildFrame();
   REQUIRE(pager_proposals == std::vector<std::size_t>{2});
 }
@@ -586,26 +588,26 @@ TEST_CASE("Pager touchpad input reverses an unfinished settle animation without 
   UiWindow runtime{InteractivePagerApp, platform};
   runtime.SetWindowMetrics({.viewport = {100.0F, 80.0F}});
   runtime.BuildFrame();
-  const auto input = [&](ScrollInputPhase phase, float delta_x) {
+  const auto input = [&](ScrollPhase phase, float delta_x) {
     return runtime.HandleScrollInput({
-        {50.0F, 40.0F}, delta_x, 0.0F, {}, ScrollInputKind::Touchpad, phase,
+        {50.0F, 40.0F}, delta_x, 0.0F, {}, ScrollInputKind::Gesture, phase,
     });
   };
 
-  static_cast<void>(input(ScrollInputPhase::Begin, 0.0F));
-  static_cast<void>(input(ScrollInputPhase::Update, 60.0F));
-  static_cast<void>(input(ScrollInputPhase::End, 0.0F));
+  static_cast<void>(input(ScrollPhase::Begin, 0.0F));
+  static_cast<void>(input(ScrollPhase::Update, 60.0F));
+  static_cast<void>(input(ScrollPhase::End, 0.0F));
   runtime.BuildFrame();
   runtime.BuildFrame();
   platform.AdvanceTime(0.05);
   runtime.BuildFrame();
   REQUIRE(pager_proposals == std::vector<std::size_t>{2});
   const float before = runtime.RootNode()->children[2]->PresentationBounds().x;
-  static_cast<void>(input(ScrollInputPhase::Begin, 0.0F));
-  REQUIRE(input(ScrollInputPhase::Update, -60.0F) == Point{-60.0F, 0.0F});
+  static_cast<void>(input(ScrollPhase::Begin, 0.0F));
+  REQUIRE(input(ScrollPhase::Update, -60.0F) == Point{-60.0F, 0.0F});
   runtime.BuildFrame();
   REQUIRE(runtime.RootNode()->children[2]->PresentationBounds().x == Catch::Approx(before + 60.0F));
-  static_cast<void>(input(ScrollInputPhase::End, 0.0F));
+  static_cast<void>(input(ScrollPhase::End, 0.0F));
   runtime.BuildFrame();
   REQUIRE(pager_proposals == std::vector<std::size_t>{2, 1});
   REQUIRE(interactive_pager_page.Get() == 1);
@@ -617,21 +619,21 @@ TEST_CASE("Nested horizontal touchpad scrolling passes only boundary remainder t
   UiWindow runtime{NestedTouchpadPagerApp, platform};
   runtime.SetWindowMetrics({.viewport = {100.0F, 80.0F}});
   runtime.BuildFrame();
-  const auto input = [&](ScrollInputPhase phase, float delta_x, float delta_y = 0.0F) {
+  const auto input = [&](ScrollPhase phase, float delta_x, float delta_y = 0.0F) {
     return runtime.HandleScrollInput({
-        {50.0F, 40.0F}, delta_x, delta_y, {}, ScrollInputKind::Touchpad, phase,
+        {50.0F, 40.0F}, delta_x, delta_y, {}, ScrollInputKind::Gesture, phase,
     });
   };
 
-  static_cast<void>(input(ScrollInputPhase::Begin, 0.0F));
-  REQUIRE(input(ScrollInputPhase::Update, 40.0F) == Point{40.0F, 0.0F});
+  static_cast<void>(input(ScrollPhase::Begin, 0.0F));
+  REQUIRE(input(ScrollPhase::Update, 40.0F) == Point{40.0F, 0.0F});
   REQUIRE(pager_inner_scroll.Offset() == 40.0F);
   REQUIRE(runtime.RootNode()->scroll_state->offset_x == 100.0F);
-  REQUIRE(input(ScrollInputPhase::Update, 40.0F) == Point{40.0F, 0.0F});
+  REQUIRE(input(ScrollPhase::Update, 40.0F) == Point{40.0F, 0.0F});
   REQUIRE(pager_inner_scroll.Offset() == 60.0F);
   REQUIRE(runtime.RootNode()->scroll_state->offset_x == 120.0F);
-  REQUIRE(input(ScrollInputPhase::Update, 0.0F, 30.0F) == Point{});
-  static_cast<void>(input(ScrollInputPhase::End, 0.0F));
+  REQUIRE(input(ScrollPhase::Update, 0.0F, 30.0F) == Point{});
+  static_cast<void>(input(ScrollPhase::End, 0.0F));
   runtime.BuildFrame();
   REQUIRE(pager_proposals.empty());
 }
@@ -650,65 +652,67 @@ TEST_CASE("Pager leaves edge touchpad displacement and ordinary wheel input unco
   runtime.BuildFrame();
   runtime.BuildFrame();
   static_cast<void>(runtime.HandleScrollInput({
-      {50.0F, 40.0F}, 0.0F, 0.0F, {}, ScrollInputKind::Touchpad, ScrollInputPhase::Begin,
+      {50.0F, 40.0F}, 0.0F, 0.0F, {}, ScrollInputKind::Gesture, ScrollPhase::Begin,
   }));
   REQUIRE(runtime.HandleScrollInput({
-      {50.0F, 40.0F}, -40.0F, 0.0F, {}, ScrollInputKind::Touchpad, ScrollInputPhase::Update,
+      {50.0F, 40.0F}, -40.0F, 0.0F, {}, ScrollInputKind::Gesture, ScrollPhase::Update,
   }) == Point{});
   static_cast<void>(runtime.HandleScrollInput({
-      {50.0F, 40.0F}, 0.0F, 0.0F, {}, ScrollInputKind::Touchpad, ScrollInputPhase::End,
+      {50.0F, 40.0F}, 0.0F, 0.0F, {}, ScrollInputKind::Gesture, ScrollPhase::End,
   }));
   REQUIRE(pager_proposals.empty());
 }
 
-TEST_CASE("Touchpad release velocity uses a recent sliding window instead of the last sample alone") {
-  SECTION("trailing micro-delta preserves flick velocity") {
+TEST_CASE("Gesture end uses platform release velocity independently of update timing") {
+  SECTION("the supplied flick velocity takes precedence over a small final delta") {
     pager_proposals.clear();
     accept_pager_proposals = true;
     TestPlatform platform;
     UiWindow runtime{InteractivePagerApp, platform};
     runtime.SetWindowMetrics({.viewport = {100.0F, 80.0F}});
     runtime.BuildFrame();
-    const auto input = [&](ScrollInputPhase phase, float delta_x) {
+    const auto input = [&](ScrollPhase phase, float delta_x) {
       return runtime.HandleScrollInput({
-          {50.0F, 40.0F}, delta_x, 0.0F, {}, ScrollInputKind::Touchpad, phase,
+          {50.0F, 40.0F}, delta_x, 0.0F, {}, ScrollInputKind::Gesture, phase,
       });
     };
 
-    static_cast<void>(input(ScrollInputPhase::Begin, 0.0F));
-    static_cast<void>(input(ScrollInputPhase::Update, 6.0F));
+    static_cast<void>(input(ScrollPhase::Begin, 0.0F));
+    static_cast<void>(input(ScrollPhase::Update, 6.0F));
     platform.AdvanceTime(0.008);
-    static_cast<void>(input(ScrollInputPhase::Update, 6.0F));
+    static_cast<void>(input(ScrollPhase::Update, 6.0F));
     platform.AdvanceTime(0.008);
-    static_cast<void>(input(ScrollInputPhase::Update, 6.0F));
+    static_cast<void>(input(ScrollPhase::Update, 6.0F));
     platform.AdvanceTime(0.008);
     // A single tiny lift-off delta (125 DIP/s on its own) must not erase the preceding brisk flick.
-    static_cast<void>(input(ScrollInputPhase::Update, 1.0F));
-    static_cast<void>(input(ScrollInputPhase::End, 0.0F));
+    static_cast<void>(input(ScrollPhase::Update, 1.0F));
+    static_cast<void>(runtime.HandleScrollInput({
+        {50.0F, 40.0F}, 0.0F, 0.0F, {}, ScrollInputKind::Gesture, ScrollPhase::End, {750.0F, 0.0F},
+    }));
     runtime.BuildFrame();
     REQUIRE(pager_proposals == std::vector<std::size_t>{2});
     REQUIRE(interactive_pager_page.Get() == 2);
   }
 
-  SECTION("holding still before release clears stale flick velocity") {
+  SECTION("zero release velocity does not reuse earlier motion") {
     pager_proposals.clear();
     accept_pager_proposals = true;
     TestPlatform platform;
     UiWindow runtime{InteractivePagerApp, platform};
     runtime.SetWindowMetrics({.viewport = {100.0F, 80.0F}});
     runtime.BuildFrame();
-    const auto input = [&](ScrollInputPhase phase, float delta_x) {
+    const auto input = [&](ScrollPhase phase, float delta_x) {
       return runtime.HandleScrollInput({
-          {50.0F, 40.0F}, delta_x, 0.0F, {}, ScrollInputKind::Touchpad, phase,
+          {50.0F, 40.0F}, delta_x, 0.0F, {}, ScrollInputKind::Gesture, phase,
       });
     };
 
-    static_cast<void>(input(ScrollInputPhase::Begin, 0.0F));
-    static_cast<void>(input(ScrollInputPhase::Update, 10.0F));
+    static_cast<void>(input(ScrollPhase::Begin, 0.0F));
+    static_cast<void>(input(ScrollPhase::Update, 10.0F));
     platform.AdvanceTime(0.01);
-    static_cast<void>(input(ScrollInputPhase::Update, 10.0F));
+    static_cast<void>(input(ScrollPhase::Update, 10.0F));
     platform.AdvanceTime(0.1);
-    static_cast<void>(input(ScrollInputPhase::End, 0.0F));
+    static_cast<void>(input(ScrollPhase::End, 0.0F));
     for (int frame = 0; frame < 6; ++frame) {
       runtime.BuildFrame();
       platform.AdvanceTime(0.25);
@@ -717,28 +721,28 @@ TEST_CASE("Touchpad release velocity uses a recent sliding window instead of the
     REQUIRE(interactive_pager_page.Get() == 1);
   }
 
-  SECTION("reversing direction before release overrides earlier forward momentum") {
+  SECTION("a reversal without release velocity settles from net displacement") {
     pager_proposals.clear();
     accept_pager_proposals = true;
     TestPlatform platform;
     UiWindow runtime{InteractivePagerApp, platform};
     runtime.SetWindowMetrics({.viewport = {100.0F, 80.0F}});
     runtime.BuildFrame();
-    const auto input = [&](ScrollInputPhase phase, float delta_x) {
+    const auto input = [&](ScrollPhase phase, float delta_x) {
       return runtime.HandleScrollInput({
-          {50.0F, 40.0F}, delta_x, 0.0F, {}, ScrollInputKind::Touchpad, phase,
+          {50.0F, 40.0F}, delta_x, 0.0F, {}, ScrollInputKind::Gesture, phase,
       });
     };
 
-    static_cast<void>(input(ScrollInputPhase::Begin, 0.0F));
-    static_cast<void>(input(ScrollInputPhase::Update, 18.0F));
+    static_cast<void>(input(ScrollPhase::Begin, 0.0F));
+    static_cast<void>(input(ScrollPhase::Update, 18.0F));
     platform.AdvanceTime(0.01);
-    static_cast<void>(input(ScrollInputPhase::Update, 18.0F));
+    static_cast<void>(input(ScrollPhase::Update, 18.0F));
     platform.AdvanceTime(0.02);
-    static_cast<void>(input(ScrollInputPhase::Update, -13.0F));
+    static_cast<void>(input(ScrollPhase::Update, -13.0F));
     platform.AdvanceTime(0.02);
-    static_cast<void>(input(ScrollInputPhase::Update, -13.0F));
-    static_cast<void>(input(ScrollInputPhase::End, 0.0F));
+    static_cast<void>(input(ScrollPhase::Update, -13.0F));
+    static_cast<void>(input(ScrollPhase::End, 0.0F));
     for (int frame = 0; frame < 6; ++frame) {
       runtime.BuildFrame();
       platform.AdvanceTime(0.25);
@@ -747,26 +751,28 @@ TEST_CASE("Touchpad release velocity uses a recent sliding window instead of the
     REQUIRE(interactive_pager_page.Get() == 1);
   }
 
-  SECTION("same-timestamp updates coalesce without dropping displacement") {
+  SECTION("a gesture can end with velocity after same-timestamp updates") {
     pager_proposals.clear();
     accept_pager_proposals = true;
     TestPlatform platform;
     UiWindow runtime{InteractivePagerApp, platform};
     runtime.SetWindowMetrics({.viewport = {100.0F, 80.0F}});
     runtime.BuildFrame();
-    const auto input = [&](ScrollInputPhase phase, float delta_x) {
+    const auto input = [&](ScrollPhase phase, float delta_x) {
       return runtime.HandleScrollInput({
-          {50.0F, 40.0F}, delta_x, 0.0F, {}, ScrollInputKind::Touchpad, phase,
+          {50.0F, 40.0F}, delta_x, 0.0F, {}, ScrollInputKind::Gesture, phase,
       });
     };
 
-    static_cast<void>(input(ScrollInputPhase::Begin, 0.0F));
-    static_cast<void>(input(ScrollInputPhase::Update, 5.0F));
-    static_cast<void>(input(ScrollInputPhase::Update, 5.0F));
+    static_cast<void>(input(ScrollPhase::Begin, 0.0F));
+    static_cast<void>(input(ScrollPhase::Update, 5.0F));
+    static_cast<void>(input(ScrollPhase::Update, 5.0F));
     platform.AdvanceTime(0.01);
-    static_cast<void>(input(ScrollInputPhase::Update, 4.0F));
-    static_cast<void>(input(ScrollInputPhase::Update, 5.0F));
-    static_cast<void>(input(ScrollInputPhase::End, 0.0F));
+    static_cast<void>(input(ScrollPhase::Update, 4.0F));
+    static_cast<void>(input(ScrollPhase::Update, 5.0F));
+    static_cast<void>(runtime.HandleScrollInput({
+        {50.0F, 40.0F}, 0.0F, 0.0F, {}, ScrollInputKind::Gesture, ScrollPhase::End, {900.0F, 0.0F},
+    }));
     runtime.BuildFrame();
     REQUIRE(pager_proposals == std::vector<std::size_t>{2});
     REQUIRE(interactive_pager_page.Get() == 2);
@@ -784,27 +790,27 @@ TEST_CASE("Touchpad release velocity uses a recent sliding window instead of the
     runtime.BuildFrame();
 
     static_cast<void>(runtime.HandleScrollInput({
-        {50.0F, 50.0F}, 0.0F, 0.0F, {}, ScrollInputKind::Touchpad, ScrollInputPhase::Begin,
+        {50.0F, 50.0F}, 0.0F, 0.0F, {}, ScrollInputKind::Gesture, ScrollPhase::Begin,
     }));
     static_cast<void>(runtime.HandleScrollInput({
-        {50.0F, 50.0F}, 20.0F, 1.0F, {}, ScrollInputKind::Touchpad, ScrollInputPhase::Update,
-    }));
-    platform.AdvanceTime(0.01);
-    static_cast<void>(runtime.HandleScrollInput({
-        {50.0F, 50.0F}, 20.0F, 1.0F, {}, ScrollInputKind::Touchpad, ScrollInputPhase::Update,
+        {50.0F, 50.0F}, 20.0F, 1.0F, {}, ScrollInputKind::Gesture, ScrollPhase::Update,
     }));
     platform.AdvanceTime(0.01);
     static_cast<void>(runtime.HandleScrollInput({
-        {50.0F, 50.0F}, 20.0F, 1.0F, {}, ScrollInputKind::Touchpad, ScrollInputPhase::Update,
+        {50.0F, 50.0F}, 20.0F, 1.0F, {}, ScrollInputKind::Gesture, ScrollPhase::Update,
+    }));
+    platform.AdvanceTime(0.01);
+    static_cast<void>(runtime.HandleScrollInput({
+        {50.0F, 50.0F}, 20.0F, 1.0F, {}, ScrollInputKind::Gesture, ScrollPhase::Update,
     }));
     static_cast<void>(runtime.HandleScrollInput({
-        {50.0F, 50.0F}, 0.0F, 0.0F, {}, ScrollInputKind::Touchpad, ScrollInputPhase::End,
+        {50.0F, 50.0F}, 0.0F, 0.0F, {}, ScrollInputKind::Gesture, ScrollPhase::End, {2000.0F, 100.0F},
     }));
 
     std::optional<float> horizontal_velocity;
     std::optional<float> vertical_velocity;
     for (const ScrollActivity& activity : touchpad_scroll_activities) {
-      if (activity.source == ScrollSource::Touchpad && activity.phase == ScrollPhase::End) {
+      if (activity.source == ScrollSource::Gesture && activity.phase == ScrollPhase::End) {
         if (activity.axis == Axis::Horizontal) {
           horizontal_velocity = activity.release_velocity;
         } else {
@@ -852,20 +858,20 @@ TEST_CASE("Touchpad End isolates Pager from subsequent system Wheel inertia whil
 
   // Direct finger contact moves both the horizontal Pager and inner vertical ScrollView.
   REQUIRE(runtime.HandleScrollInput({
-      {50.0F, 40.0F}, 0.0F, 0.0F, {}, ScrollInputKind::Touchpad, ScrollInputPhase::Begin,
+      {50.0F, 40.0F}, 0.0F, 0.0F, {}, ScrollInputKind::Gesture, ScrollPhase::Begin,
   }) == Point{});
   REQUIRE(runtime.HandleScrollInput({
-      {50.0F, 40.0F}, 35.0F, 20.0F, {}, ScrollInputKind::Touchpad, ScrollInputPhase::Update,
+      {50.0F, 40.0F}, 35.0F, 20.0F, {}, ScrollInputKind::Gesture, ScrollPhase::Update,
   }) == Point{35.0F, 20.0F});
   REQUIRE(page_scroll.Offset() == Catch::Approx(20.0F));
   REQUIRE(runtime.HandleScrollInput({
-      {50.0F, 40.0F}, 0.0F, 0.0F, {}, ScrollInputKind::Touchpad, ScrollInputPhase::End,
+      {50.0F, 40.0F}, 0.0F, 0.0F, {}, ScrollInputKind::Gesture, ScrollPhase::End,
   }) == Point{});
 
   // Immediately after finger lift, system inertia arrives as Wheel updates.
   // Horizontal inertia must be ignored by Pager, while vertical inertia still coasts the ScrollView.
   REQUIRE(runtime.HandleScrollInput({
-      {50.0F, 40.0F}, -30.0F, 25.0F, {}, ScrollInputKind::Wheel, ScrollInputPhase::Update,
+      {50.0F, 40.0F}, -30.0F, 25.0F, {}, ScrollInputKind::Wheel, ScrollPhase::Update,
   }) == Point{0.0F, 25.0F});
   REQUIRE(page_scroll.Offset() == Catch::Approx(45.0F));
 
@@ -875,7 +881,7 @@ TEST_CASE("Touchpad End isolates Pager from subsequent system Wheel inertia whil
 
   // Additional horizontal Wheel inertia during settle animation must never pull Pager back.
   REQUIRE(runtime.HandleScrollInput({
-      {50.0F, 40.0F}, -50.0F, 0.0F, {}, ScrollInputKind::Wheel, ScrollInputPhase::Update,
+      {50.0F, 40.0F}, -50.0F, 0.0F, {}, ScrollInputKind::Wheel, ScrollPhase::Update,
   }) == Point{});
   for (int frame = 0; frame < 6; ++frame) {
     platform.AdvanceTime(0.25);
@@ -891,16 +897,16 @@ TEST_CASE("Touchpad End isolates Pager from subsequent system Wheel inertia whil
     platform.AdvanceTime(0.25);
   }
   REQUIRE(runtime.HandleScrollInput({
-      {50.0F, 40.0F}, 0.0F, 15.0F, {}, ScrollInputKind::Wheel, ScrollInputPhase::Update,
+      {50.0F, 40.0F}, 0.0F, 15.0F, {}, ScrollInputKind::Wheel, ScrollPhase::Update,
   }) == Point{0.0F, 15.0F});
   REQUIRE(runtime.HandleScrollInput({
-      {50.0F, 40.0F}, 0.0F, 0.0F, {}, ScrollInputKind::Touchpad, ScrollInputPhase::Begin,
+      {50.0F, 40.0F}, 0.0F, 0.0F, {}, ScrollInputKind::Gesture, ScrollPhase::Begin,
   }) == Point{});
   REQUIRE(runtime.HandleScrollInput({
-      {50.0F, 40.0F}, -40.0F, 0.0F, {}, ScrollInputKind::Touchpad, ScrollInputPhase::Update,
+      {50.0F, 40.0F}, -40.0F, 0.0F, {}, ScrollInputKind::Gesture, ScrollPhase::Update,
   }) == Point{-40.0F, 0.0F});
   REQUIRE(runtime.HandleScrollInput({
-      {50.0F, 40.0F}, 0.0F, 0.0F, {}, ScrollInputKind::Touchpad, ScrollInputPhase::End,
+      {50.0F, 40.0F}, 0.0F, 0.0F, {}, ScrollInputKind::Gesture, ScrollPhase::End,
   }) == Point{});
   runtime.BuildFrame();
   REQUIRE(pager_proposals == std::vector<std::size_t>{2, 0});
@@ -918,13 +924,13 @@ TEST_CASE("Touchpad cancellation and interleaved discrete wheel input reset stat
 
   // Simulates focus loss or window deactivation mid-gesture via Touchpad Cancel.
   static_cast<void>(runtime.HandleScrollInput({
-      {50.0F, 40.0F}, 0.0F, 0.0F, {}, ScrollInputKind::Touchpad, ScrollInputPhase::Begin,
+      {50.0F, 40.0F}, 0.0F, 0.0F, {}, ScrollInputKind::Gesture, ScrollPhase::Begin,
   }));
   REQUIRE(runtime.HandleScrollInput({
-      {50.0F, 40.0F}, 45.0F, 0.0F, {}, ScrollInputKind::Touchpad, ScrollInputPhase::Update,
+      {50.0F, 40.0F}, 45.0F, 0.0F, {}, ScrollInputKind::Gesture, ScrollPhase::Update,
   }) == Point{45.0F, 0.0F});
   static_cast<void>(runtime.HandleScrollInput({
-      {50.0F, 40.0F}, 0.0F, 0.0F, {}, ScrollInputKind::Touchpad, ScrollInputPhase::Cancel,
+      {50.0F, 40.0F}, 0.0F, 0.0F, {}, ScrollInputKind::Gesture, ScrollPhase::Cancel,
   }));
   for (int frame = 0; frame < 6; ++frame) {
     runtime.BuildFrame();
@@ -935,13 +941,13 @@ TEST_CASE("Touchpad cancellation and interleaved discrete wheel input reset stat
 
   // Interleaved discrete mouse wheel cancels an open touchpad gesture and never pages.
   static_cast<void>(runtime.HandleScrollInput({
-      {50.0F, 40.0F}, 0.0F, 0.0F, {}, ScrollInputKind::Touchpad, ScrollInputPhase::Begin,
+      {50.0F, 40.0F}, 0.0F, 0.0F, {}, ScrollInputKind::Gesture, ScrollPhase::Begin,
   }));
   REQUIRE(runtime.HandleScrollInput({
-      {50.0F, 40.0F}, 45.0F, 0.0F, {}, ScrollInputKind::Touchpad, ScrollInputPhase::Update,
+      {50.0F, 40.0F}, 45.0F, 0.0F, {}, ScrollInputKind::Gesture, ScrollPhase::Update,
   }) == Point{45.0F, 0.0F});
   REQUIRE(runtime.HandleScrollInput({
-      {50.0F, 40.0F}, 120.0F, 0.0F, {}, ScrollInputKind::Wheel, ScrollInputPhase::Update,
+      {50.0F, 40.0F}, 120.0F, 0.0F, {}, ScrollInputKind::Wheel, ScrollPhase::Update,
   }) == Point{});
   for (int frame = 0; frame < 6; ++frame) {
     runtime.BuildFrame();
@@ -952,13 +958,13 @@ TEST_CASE("Touchpad cancellation and interleaved discrete wheel input reset stat
 
   // Subsequent Touchpad gesture after cancellation works normally.
   static_cast<void>(runtime.HandleScrollInput({
-      {50.0F, 40.0F}, 0.0F, 0.0F, {}, ScrollInputKind::Touchpad, ScrollInputPhase::Begin,
+      {50.0F, 40.0F}, 0.0F, 0.0F, {}, ScrollInputKind::Gesture, ScrollPhase::Begin,
   }));
   REQUIRE(runtime.HandleScrollInput({
-      {50.0F, 40.0F}, 45.0F, 0.0F, {}, ScrollInputKind::Touchpad, ScrollInputPhase::Update,
+      {50.0F, 40.0F}, 45.0F, 0.0F, {}, ScrollInputKind::Gesture, ScrollPhase::Update,
   }) == Point{45.0F, 0.0F});
   static_cast<void>(runtime.HandleScrollInput({
-      {50.0F, 40.0F}, 0.0F, 0.0F, {}, ScrollInputKind::Touchpad, ScrollInputPhase::End,
+      {50.0F, 40.0F}, 0.0F, 0.0F, {}, ScrollInputKind::Gesture, ScrollPhase::End,
   }));
   runtime.BuildFrame();
   REQUIRE(pager_proposals == std::vector<std::size_t>{2});
@@ -980,6 +986,67 @@ TEST_CASE("Pager changes page after dragging one quarter of its width") {
 
   REQUIRE(pager_proposals == std::vector<std::size_t>{2});
   REQUIRE(interactive_pager_page.Get() == 2);
+}
+
+TEST_CASE("Pager uses only touch velocity left by its parent", "[scroll-input]") {
+  struct ConsumeFling {
+    class Extension final : public NodeExtension {
+    public:
+      Extension(ViewNode&, const ConsumeFling&) {}
+
+      void Update(ViewNode&, const ConsumeFling&) {}
+
+      float OnPreFling(ViewNode&, Axis, float available_velocity) override {
+        return available_velocity;
+      }
+    };
+
+    bool operator==(const ConsumeFling&) const = default;
+  };
+
+  const bool nested = GENERATE(false, true);
+  const RootFactory nested_pager = []() -> View {
+    return ScrollView {
+      InteractivePagerApp().With(huxerui::Frame{100.0F, 80.0F}),
+    }.ScrollAxis(Axis::Horizontal).With(ConsumeFling{});
+  };
+  pager_proposals.clear();
+  accept_pager_proposals = true;
+  TestPlatform platform;
+  UiWindow runtime{nested ? nested_pager : InteractivePagerApp, platform};
+  runtime.SetWindowMetrics({.viewport = {100.0F, 80.0F}});
+  runtime.BuildFrame();
+
+  runtime.HandlePointerEvent({PointerEventType::Down, 1, {80.0F, 40.0F}, PointerDeviceKind::Touch});
+  platform.AdvanceTime(0.02);
+  runtime.HandlePointerEvent({PointerEventType::Move, 1, {60.0F, 40.0F}, PointerDeviceKind::Touch});
+  runtime.HandlePointerEvent({PointerEventType::Up, 1, {60.0F, 40.0F}, PointerDeviceKind::Touch});
+  runtime.BuildFrame();
+  if (nested) {
+    REQUIRE(pager_proposals.empty());
+  } else {
+    REQUIRE(pager_proposals == std::vector<std::size_t>{2});
+  }
+}
+
+TEST_CASE("Pager accepts one gesture proposal and ignores subsequent platform inertia", "[scroll-input]") {
+  pager_proposals.clear();
+  accept_pager_proposals = true;
+  TestPlatform platform;
+  UiWindow runtime{InteractivePagerApp, platform};
+  runtime.SetWindowMetrics({.viewport = {100.0F, 80.0F}});
+  runtime.BuildFrame();
+
+  const Point point{50.0F, 40.0F};
+  runtime.HandleScrollInput({point, 12.0F, 0.0F, {}, ScrollInputKind::Gesture, ScrollPhase::Begin});
+  runtime.HandleScrollInput({point, 0.0F, 0.0F, {}, ScrollInputKind::Gesture, ScrollPhase::End, {900.0F, 0.0F}, true});
+  runtime.BuildFrame();
+  REQUIRE(pager_proposals == std::vector<std::size_t>{2});
+  const ScrollInputEvent inertia{point, -80.0F, 0.0F, {}, ScrollInputKind::Momentum, ScrollPhase::Begin};
+  REQUIRE(runtime.HandleScrollInput(inertia) == Point{});
+  runtime.HandleScrollInput({point, 0.0F, 0.0F, {}, ScrollInputKind::Momentum, ScrollPhase::End});
+  runtime.BuildFrame();
+  REQUIRE(pager_proposals == std::vector<std::size_t>{2});
 }
 
 TEST_CASE("Pager returns to controlled selection when a proposal is rejected") {

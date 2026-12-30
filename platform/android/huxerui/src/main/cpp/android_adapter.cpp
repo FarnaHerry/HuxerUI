@@ -5,6 +5,7 @@
 #include <android/asset_manager_jni.h>
 #include <android/keycodes.h>
 #include <android/log.h>
+#include <fcntl.h>
 #include <jni.h>
 #include <sys/resource.h>
 #include <unistd.h>
@@ -15,6 +16,7 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <future>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -23,6 +25,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -31,6 +34,7 @@
 
 #include "internal_access.h"
 #include "application/window_internal.h"
+#include "runtime/gesture_internal.h"
 #include "android_accessibility.h"
 #include "android_application_internal.h"
 #include "android_file_internal.h"
@@ -525,6 +529,70 @@ UiThreadDispatcher MakeUiThreadDispatcher(const std::shared_ptr<AndroidUiThreadD
 
 } // namespace
 
+template <class Publish>
+bool PublishAndroidItem(JNIEnv* environment, const TransferItem& item, Publish publish) {
+  android::LocalRef<jbyteArray> text(environment, item.text ? ToByteArray(environment, *item.text) : nullptr);
+  if (item.text && !text) return false;
+  android::LocalRef<jbyteArray> html(environment, item.html ? ToByteArray(environment, *item.html) : nullptr);
+  if (item.html && !html) return false;
+  android::LocalRef<jclass> strings(environment, environment->FindClass("java/lang/String"));
+  if (!strings) return false;
+  android::LocalRef<jclass> byte_arrays(environment, environment->FindClass("[B"));
+  if (!byte_arrays) return false;
+  const auto count = static_cast<jsize>(item.custom_formats.size() + (item.image ? 1 : 0) + (item.uri ? 1 : 0));
+  android::LocalRef<jobjectArray> types(environment, environment->NewObjectArray(count, strings.Get(), nullptr));
+  if (!types) return false;
+  android::LocalRef<jobjectArray> payloads(
+      environment, environment->NewObjectArray(count, byte_arrays.Get(), nullptr));
+  if (!payloads) return false;
+  jsize index = 0;
+  const auto append = [&](const char* mime, std::span<const std::byte> bytes) {
+    android::LocalRef<jstring> type(environment, environment->NewStringUTF(mime));
+    if (!type) return false;
+    const auto data = android::BytesToJavaByteArray(environment, bytes);
+    if (!data || environment->ExceptionCheck()) return false;
+    environment->SetObjectArrayElement(types.Get(), index, type.Get());
+    if (environment->ExceptionCheck()) return false;
+    environment->SetObjectArrayElement(payloads.Get(), index++, data.Get());
+    return !environment->ExceptionCheck();
+  };
+  if (item.image && !append(item.image->Format() == ImageFormat::Png ? "image/png" : "image/jpeg",
+                           item.image->EncodedBytes())) return false;
+  if (item.uri && !append("text/uri-list", std::as_bytes(std::span(item.uri->ToString())))) return false;
+  for (const auto& [mime, bytes] : item.custom_formats) {
+    if (!append(mime.c_str(), bytes)) return false;
+  }
+  return publish(text.Get(), html.Get(), types.Get(), payloads.Get()) && !environment->ExceptionCheck();
+}
+
+std::vector<std::string> AndroidTransferTypes(TransferFormats options) {
+  std::vector<std::string> types;
+  if (options.text) types.emplace_back("text/plain");
+  if (options.html) types.emplace_back("text/html");
+  if (options.uri) types.emplace_back("text/uri-list");
+  if (options.image) {
+    types.emplace_back("image/png");
+    types.emplace_back("image/jpeg");
+  }
+  for (auto& mime : options.custom_mime_types) types.push_back(std::move(mime));
+  return types;
+}
+
+android::LocalRef<jobjectArray> AndroidTypeArray(JNIEnv* environment, const std::vector<std::string>& types) {
+  android::LocalRef<jclass> string_class(environment, environment->FindClass("java/lang/String"));
+  if (!string_class) return {};
+  android::LocalRef<jobjectArray> requested(environment, environment->NewObjectArray(
+      static_cast<jsize>(types.size()), string_class.Get(), nullptr));
+  if (!requested) return {};
+  for (std::size_t index = 0; index < types.size(); ++index) {
+    android::LocalRef<jstring> mime(environment, environment->NewStringUTF(types[index].c_str()));
+    if (!mime) return {};
+    environment->SetObjectArrayElement(requested.Get(), static_cast<jsize>(index), mime.Get());
+    if (environment->ExceptionCheck()) return {};
+  }
+  return requested;
+}
+
 /// Owns Java application services, global references, and the dispatcher independently of attached Android Views.
 /// Native facilities are prepared before shared startup and remain alive until Runtime::Retire completes.
 class AndroidRuntime final : public Runtime, public PlatformClipboard, public PlatformResources {
@@ -551,7 +619,7 @@ public:
       may_have_clipboard_text_ = environment->GetMethodID(type.Get(), "mayHaveClipboardText", "()Z");
       capture_clipboard_item_ = environment->GetMethodID(
           type.Get(), "captureClipboardItem",
-          "([Ljava/lang/String;III)Lorg/huxerui/HuxerUIApplication$ClipboardItemRead;");
+          "([Ljava/lang/String;III)Lorg/huxerui/HuxerUIApplication$TransferItemRead;");
       capture_clipboard_files_ = environment->GetMethodID(
           type.Get(), "captureClipboardFiles", "(I)Lorg/huxerui/HuxerUIApplication$ClipboardFilesRead;");
       resource_locale_ = environment->GetMethodID(type.Get(), "resourceLocale", "()[B");
@@ -717,41 +785,12 @@ public:
   }
 
 private:
-  bool WriteItem(ClipboardItem item) override {
+  bool WriteItem(TransferItem item) override {
     JNIEnv* environment = Environment();
     if (!environment || !host_ || environment->ExceptionCheck()) return false;
-    android::LocalRef<jbyteArray> text(environment, item.text ? ToByteArray(environment, *item.text) : nullptr);
-    if (item.text && !text) return false;
-    android::LocalRef<jbyteArray> html(environment, item.html ? ToByteArray(environment, *item.html) : nullptr);
-    if (item.html && !html) return false;
-    android::LocalRef<jclass> strings(environment, environment->FindClass("java/lang/String"));
-    if (!strings) return false;
-    android::LocalRef<jclass> byte_arrays(environment, environment->FindClass("[B"));
-    if (!byte_arrays) return false;
-    const auto count = static_cast<jsize>(item.custom_formats.size() + (item.image ? 1 : 0));
-    android::LocalRef<jobjectArray> types(environment, environment->NewObjectArray(count, strings.Get(), nullptr));
-    if (!types) return false;
-    android::LocalRef<jobjectArray> payloads(
-        environment, environment->NewObjectArray(count, byte_arrays.Get(), nullptr));
-    if (!payloads) return false;
-    jsize index = 0;
-    const auto append = [&](const char* mime, std::span<const std::byte> bytes) {
-      android::LocalRef<jstring> type(environment, environment->NewStringUTF(mime));
-      if (!type) return false;
-      const auto data = android::BytesToJavaByteArray(environment, bytes);
-      if (!data || environment->ExceptionCheck()) return false;
-      environment->SetObjectArrayElement(types.Get(), index, type.Get());
-      if (environment->ExceptionCheck()) return false;
-      environment->SetObjectArrayElement(payloads.Get(), index++, data.Get());
-      return !environment->ExceptionCheck();
-    };
-    if (item.image && !append(item.image->Format() == ImageFormat::Png ? "image/png" : "image/jpeg",
-                             item.image->EncodedBytes())) return false;
-    for (const auto& [mime, bytes] : item.custom_formats) {
-      if (!append(mime.c_str(), bytes)) return false;
-    }
-    const bool accepted = environment->CallBooleanMethod(host_, write_clipboard_item_, text.Get(), html.Get(),
-                                                          types.Get(), payloads.Get()) == JNI_TRUE;
+    const bool accepted = PublishAndroidItem(environment, item, [&](auto... values) {
+      return environment->CallBooleanMethod(host_, write_clipboard_item_, values...) == JNI_TRUE;
+    });
     if (!accepted || environment->ExceptionCheck()) return false;
     clipboard_references_.clear();
     return true;
@@ -797,44 +836,28 @@ private:
     return environment->CallBooleanMethod(host_, write_clipboard_files_, paths.Get(), uris.Get()) == JNI_TRUE;
   }
 
-  Task<IoResult<ClipboardItem>> ReadItemAsync(ClipboardReadOptions options) override {
+  Task<IoResult<TransferItem>> ReadItemAsync(TransferFormats options) override {
     JNIEnv* environment = Environment();
-    if (!environment || !host_) return ClipboardResult(ClipboardFailure(IoErrorCode::Unsupported));
-    if (environment->ExceptionCheck()) return ClipboardResult(ClipboardFailure(IoErrorCode::Io));
-    std::vector<std::string> types;
-    if (options.text) types.emplace_back("text/plain");
-    if (options.html) types.emplace_back("text/html");
-    if (options.image) {
-      types.emplace_back("image/png");
-      types.emplace_back("image/jpeg");
-    }
-    for (auto& mime : options.custom_mime_types) types.push_back(std::move(mime));
-    android::LocalRef<jclass> string_class(environment, environment->FindClass("java/lang/String"));
-    if (!string_class) return ClipboardResult(ClipboardFailure(IoErrorCode::Io));
-    android::LocalRef<jobjectArray> requested(environment, environment->NewObjectArray(
-        static_cast<jsize>(types.size()), string_class.Get(), nullptr));
-    if (!requested) return ClipboardResult(ClipboardFailure(IoErrorCode::Io));
-    for (std::size_t index = 0; index < types.size(); ++index) {
-      android::LocalRef<jstring> mime(environment, environment->NewStringUTF(types[index].c_str()));
-      if (!mime) return ClipboardResult(ClipboardFailure(IoErrorCode::Io));
-      environment->SetObjectArrayElement(requested.Get(), static_cast<jsize>(index), mime.Get());
-      if (environment->ExceptionCheck()) return ClipboardResult(ClipboardFailure(IoErrorCode::Io));
-    }
+    if (!environment || !host_) return TransferResult(TransferFailure(IoErrorCode::Unsupported));
+    if (environment->ExceptionCheck()) return TransferResult(TransferFailure(IoErrorCode::Io));
+    auto types = AndroidTransferTypes(std::move(options));
+    auto requested = AndroidTypeArray(environment, types);
+    if (!requested) return TransferResult(TransferFailure(IoErrorCode::Io));
     android::LocalRef<jobject> capture(environment, environment->CallObjectMethod(
-        host_, capture_clipboard_item_, requested.Get(), static_cast<jint>(clipboard_max_text_bytes),
-        static_cast<jint>(clipboard_max_image_bytes), static_cast<jint>(clipboard_max_custom_bytes)));
-    if (!capture || environment->ExceptionCheck()) return ClipboardResult(ClipboardFailure(IoErrorCode::Io));
-    return ReadAndroidClipboardItem(virtual_machine_, environment, capture.Get(), std::move(types));
+        host_, capture_clipboard_item_, requested.Get(), static_cast<jint>(transfer_max_text_bytes),
+        static_cast<jint>(transfer_max_image_bytes), static_cast<jint>(transfer_max_custom_bytes)));
+    if (!capture || environment->ExceptionCheck()) return TransferResult(TransferFailure(IoErrorCode::Io));
+    return ReadAndroidTransferItem(virtual_machine_, environment, capture.Get(), std::move(types));
   }
 
   Task<IoResult<std::vector<FileReference>>> ReadFilesAsync() override {
     using Files = std::vector<FileReference>;
     JNIEnv* environment = Environment();
-    if (!environment || !host_) return ClipboardResult(ClipboardFailure<Files>(IoErrorCode::Unsupported));
-    if (environment->ExceptionCheck()) return ClipboardResult(ClipboardFailure<Files>(IoErrorCode::Io));
+    if (!environment || !host_) return TransferResult(TransferFailure<Files>(IoErrorCode::Unsupported));
+    if (environment->ExceptionCheck()) return TransferResult(TransferFailure<Files>(IoErrorCode::Io));
     android::LocalRef<jobject> capture(environment, environment->CallObjectMethod(
         host_, capture_clipboard_files_, static_cast<jint>(clipboard_max_files)));
-    if (!capture || environment->ExceptionCheck()) return ClipboardResult(ClipboardFailure<Files>(IoErrorCode::Io));
+    if (!capture || environment->ExceptionCheck()) return TransferResult(TransferFailure<Files>(IoErrorCode::Io));
     return ReadAndroidClipboardFiles(virtual_machine_, environment, context_, capture.Get());
   }
 
@@ -927,11 +950,25 @@ std::shared_ptr<AndroidRuntime> ApplicationHost(jlong identity) {
   return active_application && active_application->identity == static_cast<std::uint64_t>(identity)
       ? active_application : nullptr;
 }
+
+// A receiver may open its URI on a Binder thread after the source View has gone away.
+using AndroidFilePromises = std::vector<std::shared_ptr<FilePromiseWriter>>;
+static std::mutex file_promise_mutex;
+static std::unordered_map<jlong, AndroidFilePromises> file_promises;
+static jlong next_external_drag = 1;
+
+static void ReleaseFilePromises(jlong identity) {
+  // Declare retired before the lock so writer destruction and staging cleanup run after unlocking.
+  AndroidFilePromises retired;
+  std::lock_guard lock(file_promise_mutex);
+  if (auto entry = file_promises.extract(identity)) retired = std::move(entry.mapped());
+}
+
 /// Owns one HuxerUIView attachment and its native input/rendering state under the application Runtime.
 class AndroidUiWindow final : public UiWindow, public PlatformTextInput {
 public:
   AndroidUiWindow(JNIEnv* environment, jobject view, AndroidRuntime& application, WindowLifecycleState lifecycle,
-                  bool attached = true) {
+                  ScrollPhysics scroll_defaults, bool attached = true) : scroll_defaults_(scroll_defaults) {
     if (environment->GetJavaVM(&virtual_machine_) != JNI_OK) {
       throw std::runtime_error("HuxerUI could not access the Android Java VM");
     }
@@ -966,13 +1003,17 @@ public:
     set_system_bars_content_brightness_ =
         environment->GetMethodID(view_class, "setSystemBarsContentBrightness", "(II)V");
     set_pointer_cursor_ = environment->GetMethodID(view_class, "setHuxerUIPointerCursor", "(I)V");
+    begin_content_drag_ = environment->GetMethodID(view_class, "beginContentDrag", "(J[B[B[Ljava/lang/String;[[B)Z");
+    begin_file_drag_ = environment->GetMethodID(view_class, "beginFileDrag", "(J[Ljava/lang/String;)Z");
+    cancel_external_drag_ = environment->GetMethodID(view_class, "cancelExternalDrag", "()V");
 
     if (get_context == nullptr || schedule_frame_ == nullptr || invalidate_full_frame_ == nullptr ||
         font_metrics_ == nullptr || measure_text_ == nullptr || measure_text_run_ == nullptr ||
         create_text_layout_ == nullptr || start_text_input_ == nullptr || update_text_input_ == nullptr ||
         restart_text_input_ == nullptr || stop_text_input_ == nullptr || request_text_input_keyboard_ == nullptr ||
         resource_locale_ == nullptr || resource_scale_ == nullptr || system_dark_theme_ == nullptr ||
-        set_system_bars_content_brightness_ == nullptr || set_pointer_cursor_ == nullptr) {
+        set_system_bars_content_brightness_ == nullptr || set_pointer_cursor_ == nullptr ||
+        !begin_content_drag_ || !begin_file_drag_ || !cancel_external_drag_) {
       if (environment->ExceptionCheck()) {
         environment->ExceptionClear();
       }
@@ -1075,11 +1116,13 @@ public:
     if (RenderSceneHasBackdrop(frame.scene.root)) {
       return Result<Bitmap, SnapshotError>::Failure(SnapshotError::UnsupportedContent);
     }
+    JNIEnv* environment = Environment();
+    if (!environment || !view_) return Result<Bitmap, SnapshotError>::Failure(SnapshotError::Unavailable);
     return OffscreenRenderer::Create()->RenderBitmap(frame, {0, 0, viewport.width, viewport.height}, scale,
-                                                    Color::Rgb(247, 248, 250));
+                                                    renderer_.WindowClearColor(environment, view_));
   }
 
-  void Resize(float width, float height, EdgeInsets safe_area, float resize_ime_inset, float keyboard_overlap,
+  bool Resize(float width, float height, EdgeInsets safe_area, float resize_ime_inset, float keyboard_overlap,
               float overlay_safe_bottom) {
     const bool overlay = CurrentApplication().options.window.keyboard_avoidance == KeyboardAvoidance::Overlay;
     const float keyboard_top = std::max(0.0F, height - keyboard_overlap);
@@ -1095,6 +1138,7 @@ public:
                                ? std::optional{Rect{0.0F, keyboard_top, width, height - keyboard_top}}
                                : std::nullopt,
     });
+    return !overlay;
   }
 
   void UpdateResourceConfiguration(std::string language_tag, float display_scale) {
@@ -1143,6 +1187,8 @@ public:
 
   void Pointer(PointerEventType type, PointerDeviceKind device_kind, std::int64_t pointer_id, float x, float y,
       PointerButton changed_button, PointerButton pressed_buttons, KeyModifiers modifiers) {
+    // Android cancels touch delivery when the OS takes over the sequence.
+    if (outgoing_drag_ && outgoing_drag_->PointerId() == pointer_id && type == PointerEventType::Cancel) return;
     UiWindow::HandlePointerEvent({
         type,
         pointer_id,
@@ -1154,25 +1200,197 @@ public:
     });
   }
 
-  bool Scroll(float x, float y, float delta_x, float delta_y, KeyModifiers modifiers) {
-    const Point consumed = UiWindow::HandleScrollInput({{x, y}, delta_x, delta_y, modifiers});
+  bool Scroll(int action, ScrollInputEvent event) {
+    if (action != AMOTION_EVENT_ACTION_SCROLL) {
+      event.kind = ScrollInputKind::Gesture;
+      switch (action) {
+      case AMOTION_EVENT_ACTION_DOWN:
+        event.phase = ScrollPhase::Begin;
+        break;
+      case AMOTION_EVENT_ACTION_MOVE:
+        break;
+      case AMOTION_EVENT_ACTION_UP:
+        event.phase = ScrollPhase::End;
+        break;
+      case AMOTION_EVENT_ACTION_CANCEL:
+        event.phase = ScrollPhase::Cancel;
+        break;
+      default:
+        return false;
+      }
+    }
+    const Point consumed = UiWindow::HandleScrollInput(event);
     return consumed.x != 0.0F || consumed.y != 0.0F;
   }
 
-  bool FileDrag(std::uint64_t session, int phase, Point position, FileDropOffer offer, FileDropPreparation source) {
-    switch (phase) {
-    case 0:
-      return UiWindow::HandleFileDragEntered(session, std::move(offer), position);
-    case 1:
-      return UiWindow::HandleFileDragMoved(session, std::move(offer), position);
-    case 2:
-      UiWindow::HandleFileDragExited(session);
-      return false;
-    case 3:
-      return UiWindow::HandleFileDrop(session, std::move(offer), position, std::move(source));
-    default:
+  bool BeginApplicationDrag(std::shared_ptr<WindowDrag> drag) override {
+    auto* env = Environment();
+    if (!env || outgoing_drag_ || !drag->Offer()) return false;
+    const auto& offer = *drag->Offer();
+    outgoing_id_ = next_external_drag++;
+    if (const auto* content = offer.Content()) {
+      if (!PublishAndroidItem(env, *content, [&](auto... values) {
+            return env->CallBooleanMethod(view_, begin_content_drag_, outgoing_id_, values...) == JNI_TRUE;
+          })) return false;
+    } else if (!BeginFileDrag(env, offer)) {
       return false;
     }
+    drag->SetPlatformCancel([this] {
+      outgoing_drag_.reset();
+      if (auto* env = Environment(); env && !env->ExceptionCheck()) env->CallVoidMethod(view_, cancel_external_drag_);
+    });
+    outgoing_drag_ = std::move(drag);
+    return true;
+  }
+
+  bool BeginFileDrag(JNIEnv* env, const DragOffer& offer) {
+    const auto count = std::visit([](const auto& items) -> std::size_t {
+      if constexpr (requires { items.size(); }) return items.size();
+      else return 0;
+    }, offer.entries);
+    if (count > INT_MAX / 3) return false;
+    android::LocalRef<jclass> strings(env, env->FindClass("java/lang/String"));
+    if (!strings) return false;
+    // Per entry: local path or document URI, suggested promise name or directory marker, MIME type.
+    android::LocalRef<jobjectArray> values(env,
+        env->NewObjectArray(static_cast<jsize>(count * 3), strings.Get(), nullptr));
+    if (!values) return false;
+    auto put = [&](std::size_t index, const std::string& text) {
+      const auto value = android::Utf8ToJavaString(env, text);
+      if (!value) return false;
+      env->SetObjectArrayElement(values.Get(), static_cast<jsize>(index), value.Get());
+      return !env->ExceptionCheck();
+    };
+    AndroidFilePromises writers;
+    if (const auto* promises = offer.Promises()) {
+      for (std::size_t i = 0; i < count; ++i) {
+        const auto& promise = (*promises)[i];
+        if (!put(3 * i + 1, promise.name) || !put(3 * i + 2, promise.mime_type)) return false;
+        writers.push_back(std::make_shared<FilePromiseWriter>(promise));
+      }
+    } else if (auto* paths = std::get_if<std::vector<File>>(&offer.entries)) {
+      for (std::size_t i = 0; i < count; ++i) {
+        if (!put(3 * i, (*paths)[i].Path())) return false;
+      }
+    } else {
+      const auto& references = std::get<std::vector<FileReference>>(offer.entries);
+      for (std::size_t i = 0; i < count; ++i) {
+        const auto& reference = references[i];
+        if (reference.Type() == FileType::Other) return false;
+        try {
+          auto file = reference.AsFile();
+          if (!put(3 * i, file ? file->Path() : ProjectAndroidFileReference(reference).uri)) return false;
+          if (reference.Type() == FileType::Directory && !put(3 * i + 1, "directory")) return false;
+        } catch (const std::invalid_argument&) {
+          return false;
+        }
+      }
+    }
+    if (!writers.empty()) {
+      std::lock_guard lock(file_promise_mutex);
+      file_promises.emplace(outgoing_id_, std::move(writers));
+    }
+    if (env->CallBooleanMethod(view_, begin_file_drag_, outgoing_id_, values.Get()) != JNI_TRUE ||
+        env->ExceptionCheck()) {
+      ReleaseFilePromises(outgoing_id_);
+      return false;
+    }
+    return true;
+  }
+
+  bool LocalDrag(jlong identity, int action, Point position, bool copied) {
+    auto drag = outgoing_drag_;
+    if (!drag || identity != outgoing_id_) return false;
+    switch (action) {
+    case 2: // DragEvent.ACTION_DRAG_LOCATION
+      return drag->Move(*this, position);
+    case 3: // DragEvent.ACTION_DROP
+      return drag->Drop(*this, position);
+    case 4: // DragEvent.ACTION_DRAG_ENDED
+      outgoing_drag_.reset();
+      if (copied) drag->FinishCopy();
+      else drag->Finish(false);
+      break;
+    case 6: // DragEvent.ACTION_DRAG_EXITED
+      drag->Leave(*this);
+      break;
+    }
+    return true;
+  }
+
+  bool ExternalDrag(std::uint64_t session, int phase, Point position, ExternalDropOffer offer, jobject incoming) {
+    if (phase == 2) {
+      UiWindow::HandleExternalDragExited(session);
+      return false;
+    }
+    DropFormats formats;
+    formats.content = [types = offer.content_types](const TransferFormats& requested) {
+      return std::ranges::any_of(types, [&](const auto& mime) { return MatchesTransferFormat(requested, mime); });
+    };
+    if (phase == 0) return HandleExternalDragEntered(session, std::move(offer), position, std::move(formats));
+    if (phase == 1) return HandleExternalDragMoved(session, std::move(offer), position, std::move(formats));
+    if (!incoming || phase != 3) return false;
+    JNIEnv* env = Environment();
+    android::LocalRef<jclass> type(env, env->GetObjectClass(incoming));
+    if (!type) return false;
+    auto files = env->GetFieldID(type.Get(), "files", "Z");
+    auto types = env->GetFieldID(type.Get(), "formats", "[[Ljava/lang/String;");
+    if (!files || !types) return false;
+    formats.files = env->GetBooleanField(incoming, files);
+    android::LocalRef<jobjectArray> items(env, static_cast<jobjectArray>(env->GetObjectField(incoming, types)));
+    if (!items) return false;
+    const auto count = env->GetArrayLength(items.Get());
+    offer.item_count = count;
+    std::vector<std::vector<std::string>> entries(count);
+    for (jsize i = 0; i < count; ++i) {
+      android::LocalRef<jobjectArray> row(env, static_cast<jobjectArray>(env->GetObjectArrayElement(items.Get(), i)));
+      if (!row) return false;
+      for (jsize j = 0; j < env->GetArrayLength(row.Get()); ++j) {
+        android::LocalRef<jstring> mime(env, static_cast<jstring>(env->GetObjectArrayElement(row.Get(), j)));
+        if (!mime) return false;
+        entries[i].push_back(android::JavaStringToUtf8(env, mime.Get()));
+      }
+    }
+    // ClipDescription covers the whole clip. Only ACTION_DROP reveals which item owns each representation.
+    formats.content = [entries = std::move(entries)](const TransferFormats& requested) {
+      return std::ranges::all_of(entries, [&](const auto& types) {
+        return std::ranges::any_of(types, [&](const auto& mime) { return MatchesTransferFormat(requested, mime); });
+      });
+    };
+    return HandleExternalDrop(session, std::move(offer), position, [&](FileDropCompletion done) {
+      const auto capture =
+          env->GetMethodID(type.Get(), "captureFiles", "()Lorg/huxerui/HuxerUIExternalDrop$Operation;");
+      android::LocalRef<jobject> operation(env, capture ? env->CallObjectMethod(incoming, capture) : nullptr);
+      if (!operation) {
+        done(TransferFailure<std::vector<FileReference>>(IoErrorCode::PermissionDenied));
+        return std::function<void()>{};
+      }
+      return CaptureAndroidFileDrop(env, operation.Get())(std::move(done));
+    }, [&](TransferFormats options) {
+      return CaptureContent(env, type.Get(), incoming, std::move(options));
+    }, std::move(formats));
+  }
+
+  Task<IoResult<std::vector<TransferItem>>> CaptureContent(JNIEnv* env, jclass type, jobject incoming,
+                                                           TransferFormats formats) {
+    auto types = AndroidTransferTypes(std::move(formats));
+    auto requested = AndroidTypeArray(env, types);
+    auto capture = env->GetMethodID(type, "captureContent", "([Ljava/lang/String;III)[Ljava/lang/Object;");
+    auto access = env->GetFieldID(type, "access", "Lorg/huxerui/HuxerUIExternalDrop$Access;");
+    if (!requested || !capture || !access) throw std::runtime_error("HuxerUI Android content bridge unavailable");
+    android::LocalRef<jobjectArray> rows(env, static_cast<jobjectArray>(env->CallObjectMethod(incoming, capture,
+        requested.Get(), static_cast<jint>(transfer_max_text_bytes), static_cast<jint>(transfer_max_image_bytes),
+        static_cast<jint>(transfer_max_custom_bytes))));
+    if (!rows || env->ExceptionCheck()) throw std::runtime_error("HuxerUI Android content capture failed");
+    android::LocalRef<jobject> access_object(env, env->GetObjectField(incoming, access));
+    auto grant = access_object ? RetainAndroidDragAccess(virtual_machine_, env, access_object.Get()) : nullptr;
+    std::vector<Task<IoResult<TransferItem>>> reads;
+    for (jsize i = 0; i < env->GetArrayLength(rows.Get()); ++i) {
+      android::LocalRef<jobject> row(env, env->GetObjectArrayElement(rows.Get(), i));
+      if (!row) throw std::runtime_error("HuxerUI Android content item unavailable");
+      reads.push_back(ReadAndroidTransferItem(virtual_machine_, env, row.Get(), types, grant));
+    }
+    return CollectTransferItems(std::move(reads));
   }
 
   bool KeyEvent(KeyEventType type, jint key_code, std::string text, KeyModifiers modifiers, bool repeat) {
@@ -1424,6 +1642,10 @@ public:
   double Now() const noexcept override {
     using Clock = std::chrono::steady_clock;
     return std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
+  }
+
+  ScrollPhysics ScrollDefaults() const noexcept override {
+    return scroll_defaults_;
   }
 
   void SetSystemBarsContentBrightness(
@@ -1836,6 +2058,7 @@ private:
     return environment;
   }
 
+  ScrollPhysics scroll_defaults_;
   AndroidRenderer renderer_;
   std::unique_ptr<AndroidPlatformViews> platform_views_;
   JavaVM* virtual_machine_ = nullptr;
@@ -1857,6 +2080,11 @@ private:
   jmethodID system_dark_theme_ = nullptr;
   jmethodID set_system_bars_content_brightness_ = nullptr;
   jmethodID set_pointer_cursor_ = nullptr;
+  jmethodID begin_content_drag_ = nullptr;
+  jmethodID begin_file_drag_ = nullptr;
+  jmethodID cancel_external_drag_ = nullptr;
+  std::shared_ptr<WindowDrag> outgoing_drag_;
+  jlong outgoing_id_ = 0;
   FrameCoordinator frame_coordinator_;
   std::optional<std::uint64_t> last_semantic_revision_;
 };
@@ -1894,7 +2122,8 @@ std::unique_ptr<OffscreenRenderer> OffscreenRenderer::Create() {
     throw std::runtime_error("HuxerUI could not create its Android drawing host");
   }
   return std::make_unique<OffscreenRendererImpl<AndroidUiWindow>>(
-      environment, view.Get(), static_cast<AndroidRuntime&>(runtime), WindowLifecycleState::Background, false);
+      environment, view.Get(), static_cast<AndroidRuntime&>(runtime), WindowLifecycleState::Background,
+      ScrollPhysics{.decay = ScrollDecay::Spline()}, false);
 }
 
 } // namespace huxerui::detail
@@ -2039,12 +2268,16 @@ extern "C" JNIEXPORT void JNICALL Java_org_huxerui_HuxerUIApplication_nativeHand
 }
 
 extern "C" JNIEXPORT jlong JNICALL Java_org_huxerui_HuxerUIView_nativeCreate(
-    JNIEnv* environment, jclass, jobject view, jint lifecycle) {
+    JNIEnv* environment, jclass, jobject view, jint lifecycle, jfloat friction, jfloat minimum_velocity,
+    jfloat maximum_velocity) {
   try {
     auto application = huxerui::detail::active_application;
     if (!application) throw std::logic_error("HuxerUI Android application has not been initialized");
     auto session = std::make_unique<huxerui::detail::AndroidUiWindow>(
-        environment, view, *application, static_cast<huxerui::WindowLifecycleState>(lifecycle));
+        environment, view, *application, static_cast<huxerui::WindowLifecycleState>(lifecycle),
+        huxerui::ScrollPhysics{.decay = huxerui::ScrollDecay::Spline(friction),
+                               .minimum_fling_velocity = minimum_velocity,
+                               .maximum_fling_velocity = maximum_velocity});
     return static_cast<jlong>(reinterpret_cast<std::uintptr_t>(session.release()));
   } catch (const std::exception& exception) {
     huxerui::detail::ThrowJavaException(environment, exception.what());
@@ -2068,18 +2301,19 @@ extern "C" JNIEXPORT void JNICALL Java_org_huxerui_HuxerUIView_nativeDestroy(JNI
   delete huxerui::detail::Session(handle);
 }
 
-extern "C" JNIEXPORT void JNICALL Java_org_huxerui_HuxerUIView_nativeResize(
+extern "C" JNIEXPORT jboolean JNICALL Java_org_huxerui_HuxerUIView_nativeResize(
     JNIEnv* environment, jclass, jlong handle, jfloat width, jfloat height, jfloat safe_left, jfloat safe_top,
     jfloat safe_right, jfloat safe_bottom, jfloat resize_ime_inset, jfloat keyboard_overlap, jfloat overlay_safe_bottom
 ) {
   try {
     if (auto* session = huxerui::detail::Session(handle)) {
-      session->Resize(width, height, {safe_top, safe_right, safe_bottom, safe_left}, resize_ime_inset, keyboard_overlap,
-                      overlay_safe_bottom);
+      return session->Resize(width, height, {safe_top, safe_right, safe_bottom, safe_left}, resize_ime_inset,
+                             keyboard_overlap, overlay_safe_bottom);
     }
   } catch (const std::exception& exception) {
     huxerui::detail::ThrowJavaException(environment, exception.what());
   }
+  return JNI_FALSE;
 }
 
 extern "C" JNIEXPORT void JNICALL Java_org_huxerui_HuxerUIView_nativeUpdateResourceConfiguration(
@@ -2304,12 +2538,50 @@ extern "C" JNIEXPORT void JNICALL Java_org_huxerui_HuxerUIView_nativePointer(JNI
   }
 }
 
-extern "C" JNIEXPORT jboolean JNICALL Java_org_huxerui_HuxerUIView_nativeFileDrag(
+extern "C" JNIEXPORT jint JNICALL Java_org_huxerui_HuxerUIExternalDrop_nativeOpenPromise(
+    JNIEnv*, jclass, jlong identity, jint index) {
+  using namespace huxerui::detail;
+  try {
+    std::shared_ptr<FilePromiseWriter> writer;
+    {
+      std::lock_guard lock(file_promise_mutex);
+      auto entry = file_promises.find(identity);
+      if (entry == file_promises.end() || index < 0 || static_cast<std::size_t>(index) >= entry->second.size()) {
+        return -1;
+      }
+      writer = entry->second[index];
+    }
+    auto result = std::make_shared<std::promise<std::optional<huxerui::File>>>();
+    auto ready = result->get_future();
+    writer->Request([result](auto file) { result->set_value(std::move(file)); });
+    if (ready.wait_for(std::chrono::minutes(5)) != std::future_status::ready) return -1;
+    if (auto file = ready.get()) return open(file->Path().c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  } catch (...) {}
+  return -1;
+}
+
+extern "C" JNIEXPORT void JNICALL Java_org_huxerui_HuxerUIExternalDrop_nativeReleasePromises(
+    JNIEnv*, jclass, jlong identity) {
+  huxerui::detail::ReleaseFilePromises(identity);
+}
+
+extern "C" JNIEXPORT jboolean JNICALL Java_org_huxerui_HuxerUIView_nativeLocalDrag(
+    JNIEnv* environment, jclass, jlong handle, jlong identity, jint action, jfloat x, jfloat y, jboolean copied) {
+  try {
+    auto* window = huxerui::detail::Session(handle);
+    return window && window->LocalDrag(identity, action, {x, y}, copied == JNI_TRUE);
+  } catch (const std::exception& exception) {
+    huxerui::detail::ThrowJavaException(environment, exception.what());
+    return JNI_FALSE;
+  }
+}
+
+extern "C" JNIEXPORT jboolean JNICALL Java_org_huxerui_HuxerUIView_nativeExternalDrag(
     JNIEnv* environment, jclass, jlong handle, jlong drag, jint phase, jfloat x, jfloat y,
     jobjectArray content_types, jobject operation) {
   try {
     if (auto* session = huxerui::detail::Session(handle); session && drag > 0) {
-      huxerui::FileDropOffer offer;
+      huxerui::ExternalDropOffer offer;
       const jsize count = content_types ? environment->GetArrayLength(content_types) : 0;
       for (jsize index = 0; index < count; ++index) {
         huxerui::android::LocalRef<jstring> type(
@@ -2319,11 +2591,7 @@ extern "C" JNIEXPORT jboolean JNICALL Java_org_huxerui_HuxerUIView_nativeFileDra
           offer.content_types.push_back(huxerui::android::JavaStringToUtf8(environment, type.Get()));
         }
       }
-      huxerui::detail::FileDropPreparation source;
-      if (phase == 3 && operation) {
-        source = huxerui::detail::CaptureAndroidFileDrop(environment, operation);
-      }
-      return session->FileDrag(static_cast<std::uint64_t>(drag), phase, {x, y}, std::move(offer), std::move(source))
+      return session->ExternalDrag(static_cast<std::uint64_t>(drag), phase, {x, y}, std::move(offer), operation)
                  ? JNI_TRUE : JNI_FALSE;
     }
   } catch (const std::exception& exception) {
@@ -2333,13 +2601,14 @@ extern "C" JNIEXPORT jboolean JNICALL Java_org_huxerui_HuxerUIView_nativeFileDra
 }
 
 extern "C" JNIEXPORT jboolean JNICALL Java_org_huxerui_HuxerUIView_nativeScroll(
-    JNIEnv* environment, jclass, jlong handle, jfloat x, jfloat y, jfloat delta_x, jfloat delta_y, jboolean shift,
-    jboolean control, jboolean alt, jboolean meta
-) {
+    JNIEnv* environment, jclass, jlong handle, jint action, jfloat x, jfloat y, jfloat delta_x, jfloat delta_y,
+    jfloat velocity_x, jfloat velocity_y, jboolean shift, jboolean control, jboolean alt, jboolean meta) {
   try {
     if (auto* session = huxerui::detail::Session(handle)) {
-      return session->Scroll(x, y, delta_x, delta_y, {shift != JNI_FALSE, control != JNI_FALSE, alt != JNI_FALSE,
-                                                       meta != JNI_FALSE});
+      huxerui::ScrollInputEvent event{{x, y}, delta_x, delta_y,
+                                     {shift != JNI_FALSE, control != JNI_FALSE, alt != JNI_FALSE, meta != JNI_FALSE}};
+      event.release_velocity = {velocity_x, velocity_y};
+      return session->Scroll(action, event);
     }
   } catch (const std::exception& exception) {
     huxerui::detail::ThrowJavaException(environment, exception.what());

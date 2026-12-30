@@ -33,7 +33,11 @@ Renderers composite each node's content, children, and foreground as one opacity
 
 `NodeExtension` calls protected `InvalidatePaint(PaintInvalidation)` (bound to its mounted owner for the extension's lifetime) to dirty content, foreground, or both drawings; outside `BuildFrame()` this also schedules a frame, while during `BuildFrame()` the current recording pass consumes it. `FrameResult` separately handles continuous/delayed wakeups and per-frame local presentation transforms (composed after earlier modifiers and before layout offset; a compatible extension keeps returning its final transform after stopping frame requests).
 
-`PaintBehindContent` records after background and before border/content; `PaintAboveContent` records after descendants and before the focus ring. `PrepareGeometry()` runs after layout and presentation resolution with a borrowed `TextMeasurer` and final resolved transform so geometry snapshots (such as text layout or anchored-layer coordinates) stay pure during paint.
+`PaintBehindContent` records after background and before content; `PaintAboveContent` records after descendants and the resolved border, before the focus ring. `PrepareGeometry()` runs after layout and presentation resolution with a borrowed `TextMeasurer` and final resolved transform so geometry snapshots (such as text layout or anchored-layer coordinates) stay pure during paint.
+
+`InvalidateInterceptedPaint()` advances the selected extension's output revision independently of the original drawings. See [Paint Interception](paint-interception.md) for scope selection, lazy recording, and reuse across frames.
+
+`Select`, `ComboBox`, and `TreeView` paint active and selected backgrounds with the row's resolved surface radii so the highlights follow the same corners as the default hover and press indications.
 
 Outside `BuildFrame()`, invalidation schedules through the platform's absolute monotonic deadline API. `Runtime` never calls platform scheduling reentrantly during `BuildFrame()`; extension deadlines merge into `FrameCommit::next_frame_deadline`, which the platform schedules after presenting damage.
 
@@ -46,6 +50,16 @@ Each frame executes as one ordered transaction: apply `State` invalidations -> r
 `RenderComposition` slices the scene around `PlatformView` boundaries (at most `N + 1` HuxerUI slices for `N` `PlatformView`s), reusing compatible slices. Insertion, removal, and reordering damage changed boundaries and old/new visible bounds; event-binding updates preserve property revision and clean `Drawing`s. On Windows, removed visible child `HWND`s retire after presenting the replacement surface so the aperture stays filled. `ExternalTexture` draws as an ordinary `PaintCommand` (see [Platform content](platform-content.md)).
 
 Damage tracking compares a lightweight snapshot of the prior committed frame (node IDs, `Drawing` revisions, world transforms, effective clips, child order, transformed bounds — never copying `PaintCommand`s). First frames, viewport resizes, and non-finite/unknown overflow report full viewport damage; static frames report empty damage; paint, presentation, clip, insertion, removal, and stacking changes union old and new conservative bounds (including stroke width and shadow blur overflow) and merge touching/overlapping rectangles. Windows and macOS invalidate conservative platform bounds from `DamageRegion`; macOS and Web intersect stable slice invalidation with `DamageRegion` and redraw full composition on sibling changes; Linux skips invalidation on empty damage while GTK replays the canvas when drawing; Android invalidates and replays the full host surface.
+
+### Raster caching (future work)
+
+Retaining a `Drawing` avoids recording unchanged commands again. A renderer may still spend significant time replaying them when other content changes. A future raster cache could reuse the resulting pixels when a drawing is expensive to replay, stable across frames, and independent of surrounding content.
+
+Start in a platform renderer only when profiling shows that repeated replay is a bottleneck. The renderer would own cached surfaces, admission thresholds, and eviction. Consider a shared policy only if multiple backends demonstrate the same need.
+
+- Identify a drawing by mounted node, content or foreground, and recording revision. Reuse pixels only while resources, raster scale, pixel alignment, and compositing semantics remain compatible. Bypass content with untracked dependencies.
+- On a miss, draw the current content without waiting for cache generation. Asynchronous work must own its inputs and discard stale results. Release entries on unmount or renderer teardown. Reuse across remounts would require a separate identity and lifetime contract.
+- Bound retained bytes and work in flight. Compare first draw, repeated replay, and invalidation costs against direct rendering, including frame latency, peak memory, and visual fidelity.
 
 ## PaintContext, Path, Brush, StrokeStyle, and Canvas
 

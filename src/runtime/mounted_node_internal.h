@@ -199,9 +199,12 @@ public:
   // Only interrupted momentum consumes a touch tap. Stopping overscroll settlement does not.
   bool Stop(MountedNode& node, Axis axis, ScrollPhase phase = ScrollPhase::Cancel);
 
-  bool StartMomentum(MountedNode& node, Axis axis, float velocity);
+  // A new gesture must also cancel a fling that has passed to an ancestor or turned into a bounce.
+  bool IsGestureMomentum() const noexcept { return gesture_momentum_; }
 
-  bool StartOverscrollSettlement(MountedNode& node, Axis axis);
+  bool StartMomentum(MountedNode& node, Axis axis, float velocity, bool gesture);
+
+  bool StartOverscrollSettlement(MountedNode& node, Axis axis, float velocity, bool gesture = false);
 
   ScrollMotionFrameResult Advance(MountedNode& node, Axis axis, const FrameInfo& frame);
 
@@ -217,6 +220,11 @@ private:
   void Reset() noexcept;
 
   float velocity_ = 0.0F;
+  float decay_rate_ = 0.0F;
+  float spline_duration_ = 0.0F;
+  float spline_distance_ = 0.0F;
+  float spline_elapsed_ = 0.0F;
+  bool gesture_momentum_ = false;
   std::optional<double> previous_timestamp_;
   Mode mode_ = Mode::Idle;
 };
@@ -304,6 +312,21 @@ struct AnimatedSurface {
   bool operator==(const AnimatedSurface&) const = default;
 };
 
+// Only intercepted targets retain these inputs and replacement decisions. RenderNode owns the drawings.
+struct PaintInterceptionCache {
+  // A zero ID forces source revalidation without dirtying the original drawings.
+  std::uint64_t interceptor_id = 0;
+  std::uint64_t interceptor_revision = 0;
+
+  Transform2D root_to_window;
+  Transform2D target_to_window;
+  Rect root_bounds;
+
+  bool content_replaced = false;
+  bool foreground_replaced = false;
+  bool subtree_replaced = false;
+};
+
 // MountedNode is the retained counterpart of ViewSpec. UiWindow reads copied component payloads only from matching
 // NodeKind branches, while layout, paint, interaction, and extension state persist across compatible declarations.
 struct MountedNode final : public huxerui::ViewNode {
@@ -363,6 +386,7 @@ struct MountedNode final : public huxerui::ViewNode {
   Point layout_offset;
   NodePresentation presentation;
   std::unique_ptr<FragmentRenderGroup> fragment_render_group;
+  std::unique_ptr<PaintInterceptionCache> paint_interception_cache;
   RenderNode render_node;
   std::uint64_t measure_revision = 0;
   std::uint64_t layout_revision = 0;
@@ -443,6 +467,12 @@ struct MountedNode final : public huxerui::ViewNode {
         std::max(0.0F, bounds.height - resolved_padding.Vertical()),
     };
   }
+
+  CornerRadii ResolvedCornerRadii() const noexcept override {
+    return NormalizeCornerRadii(bounds, resolved_surface.corner_radii);
+  }
+
+  std::optional<TextParagraphGeometry> TextGeometry() const override;
 
   Point LayoutOffset() const noexcept override {
     return layout_offset;
@@ -723,6 +753,8 @@ void UpdateInteraction(MountedNode& node, InteractionState state, std::optional<
 
 bool BuildPointerRoute(MountedNode& node, Point position, std::vector<MountedNode*>& route);
 
+bool BuildScrollInputRoute(MountedNode& node, Point position, std::vector<MountedNode*>& route);
+
 bool BuildPointerPressRoute(MountedNode& node, Point position, std::vector<MountedNode*>& route);
 
 bool BuildContextMenuRoute(MountedNode& node, Point position, std::vector<MountedNode*>& route);
@@ -757,9 +789,8 @@ float AlignedScrollOffset(float start, float extent, float viewport_extent, Scro
 
 ScrollMetrics ResolveScrollMetrics(const MountedNode& node, Axis axis) noexcept;
 
-const ScrollPhysics& ResolveScrollPhysics(const MountedNode& node);
+const ResolvedScrollPhysics& ResolveScrollPhysics(const MountedNode& node);
 
-void ValidateScrollPhysics(const ScrollPhysics& physics);
 void NotifyScrollNodeActivity(MountedNode& node, Axis axis, ScrollSource source, ScrollPhase phase, float delta,
                               float release_velocity = 0.0F);
 
@@ -767,11 +798,13 @@ bool StopScrollNodeMotion(MountedNode& node, Axis axis, ScrollPhase phase = Scro
 
 bool StopScrollNodeMotion(MountedNode& node, ScrollPhase phase = ScrollPhase::Cancel);
 
-float ApplyScrollTransaction(const std::vector<MountedNode*>& route, Axis axis, float delta, ScrollSource source,
+float ApplyScrollTransaction(std::span<MountedNode* const> route, Axis axis, float delta, ScrollSource source,
                              std::vector<std::uint64_t>* direct_activity_nodes = nullptr,
                              bool allow_overscroll = false);
 
-float ApplyPreFling(const std::vector<MountedNode*>& route, Axis axis, float velocity);
+bool StartScrollMomentum(std::span<MountedNode* const> route, Axis axis, float velocity, ScrollSource source);
+
+void CancelGestureMomentum(MountedNode& root);
 
 bool AdvanceMountedNodeFrame(MountedNode& node, const FrameInfo& frame);
 

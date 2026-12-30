@@ -46,7 +46,7 @@ Gradient coordinates use normalized destination bounds and include an identity-b
 
 `ImageResource` stays unresolved in public Theme and modifier values and resolves against the effective resource context during mounted reconciliation before the retained modifier is installed. Platform renderers never resolve resources, and unchanged retained sequences never repeat lookups. Resource-context changes invalidate affected application and layer Views so recomposition resolves current assets before the next paint recording.
 
-`Background` ([modifier.h](../../include/huxerui/modifier.h)) takes a `VisualFill` (constructing directly from `Color` for solid fills), whereas `Foreground` is color-only. `Border` ([modifier.h](../../include/huxerui/modifier.h)) is a color-only outline with a finite non-negative width following the node's resolved corner radii; combining an absent or transparent `Background` with `Border` draws a pure outline, and a zero-width `Border` suppresses an inherited or normal border. `CornerRadius` is the View modifier applying `CornerRadii` geometry without giving `CornerRadii` reconciliation behavior.
+`Background` ([modifier.h](../../include/huxerui/modifier.h)) takes a `VisualFill` (constructing directly from `Color` for solid fills), whereas `Foreground` is color-only. `Border` ([modifier.h](../../include/huxerui/modifier.h)) is a color-only outline with finite non-negative per-edge `EdgeInsets widths` (`Border(color, width)`, `Border(color, widths)`, or `Border::Top/Right/Bottom/Left/Horizontal/Vertical`) painted in the foreground above content and clipped children while following the node's resolved corner radii; combining an absent or transparent `Background` with `Border` draws a pure outline, and a zero-width `Border` suppresses an inherited or normal border. `CornerRadius` is the View modifier applying `CornerRadii` geometry without giving `CornerRadii` reconciliation behavior.
 
 `PaintContext::DrawRect`, `FillPath`, and `StrokePath` accept `Brush` directly. Rounded rectangles preserve all four radii and use the rectangle as Brush bounds, and `ImageFill` expands into image or vector commands under a rounded or path clip. Every supported renderer resolves `Brush` inside each geometry command while opacity and blending stay separate presentation concerns.
 
@@ -62,7 +62,7 @@ State layers resolve in strict priority order: `disabled`, `pressed`, `hovered`,
 
 `IndicationGeometry` constrains only state fills and bounded ripples. An empty `layer_size` uses the node bounds, while an explicit size centers inside the node without changing layout (supporting compact targets on `IconButton`, `Checkbox`, or `Switch`). A dynamic `indication_bounds_override` published during geometry preparation takes precedence over `layer_size`. Empty `clip_corner_radii` follows resolved surface radii; explicit radii normalize to the resolved indication bounds before command recording.
 
-Entering a state runs its `enter` animation, returning to normal runs the departing state's `exit` animation, and transitioning between non-normal states runs the target's `enter` animation. Border color, border width, and all four corner radii interpolate independently from their currently presented values; state fill transitions animate opacity or crossfade between retained immutable source and target fills without per-frame resource lookup. Active ripples are ordered press visuals that can outlive `Release` or `Cancel`. Reduced motion resolves animations through the standard policy, normally snapping to target. Visual fills, geometry, ripples, and focus rings validate finite values, ranges, gradient ordering, non-empty assets, and animation specs eagerly when consumed by a View.
+Entering a state runs its `enter` animation, returning to normal runs the departing state's `exit` animation, and transitioning between non-normal states runs the target's `enter` animation. Border color, all four border edge widths, and all four corner radii interpolate independently from their currently presented values; state fill transitions animate opacity or crossfade between retained immutable source and target fills without per-frame resource lookup. Active ripples are ordered press visuals that can outlive `Release` or `Cancel`. Reduced motion resolves animations through the standard policy, normally snapping to target. Visual fills, geometry, ripples, and focus rings validate finite values, ranges, gradient ordering, non-empty assets, and animation specs eagerly when consumed by a View.
 
 ## Frame flow, paint ordering, and invalidation
 
@@ -86,17 +86,17 @@ Content drawing:
   shadow
   normal background (resolved surface radii)
   BehindContent extensions (indication fill and ripple in indication geometry)
-  resolved border (resolved surface radii)
   node content
 
 Children (clipped to resolved surface radii when ClipChildren is set)
 
 Foreground drawing:
+  resolved border (resolved surface radii)
   AboveContent extensions (indication fill and ripple in indication geometry)
   focus ring (resolved surface radii)
 ```
 
-`IndicationExtension` owns animation controllers, active ripples, fill crossfades, and the presented border, corner radii and shadow. Backdrop overrides switch without interpolating filters and affect the surface before its background is painted. Changing a `BehindContent` visual, resolved border, or resolved surface radii dirties `Content`; changing an `AboveContent` visual dirties `Foreground`; cross-placement transitions or layers combining an `AboveContent` fill with a border dirty `Both`. Each active ripple captures its placement on `Press`, so later Theme or modifier updates affect only subsequent ripples. Changes to rounded descendant clips record damage for both previous and current transformed clip bounds.
+`IndicationExtension` owns animation controllers, active ripples, fill crossfades, and the presented border, corner radii and shadow. Backdrop overrides switch without interpolating filters and affect the surface before its background is painted. Changing a `BehindContent` visual dirties `Content`; changing an `AboveContent` visual or declarative border dirties `Foreground`; animated surface transitions (`border`, `corner_radii`, `shadow`) and cross-placement transitions dirty `Both`. Each active ripple captures its placement on `Press`, so later Theme or modifier updates affect only subsequent ripples. Changes to rounded descendant clips record damage for both previous and current transformed clip bounds.
 
 ## Custom indication and text selection overlay
 

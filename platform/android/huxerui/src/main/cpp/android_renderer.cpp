@@ -908,6 +908,7 @@ struct AndroidRenderer::GpuBackdropRenderer {
     int view_width = 0;
     int view_height = 0;
     float scale = 1.0F;
+    Color clear_color;
     std::vector<Tile> tiles;
     std::vector<Fill> fills;
     std::vector<DrawBackdropCommand> commands;
@@ -1057,7 +1058,7 @@ struct AndroidRenderer::GpuBackdropRenderer {
     if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) return false;
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_BLEND);
-    glClearColor(247.0F / 255.0F, 248.0F / 255.0F, 250.0F / 255.0F, 1.0F);
+    glClearColor(atlas.clear_color.red, atlas.clear_color.green, atlas.clear_color.blue, 1.0F);
     glClear(GL_COLOR_BUFFER_BIT);
     if (!atlas.fills.empty()) {
       glEnable(GL_SCISSOR_TEST);
@@ -1525,6 +1526,7 @@ void AndroidRenderer::Initialize(JNIEnv* environment, jclass view_class) {
 
   get_width_ = environment->GetMethodID(view_class, "getWidth", "()I");
   get_height_ = environment->GetMethodID(view_class, "getHeight", "()I");
+  window_clear_color_ = environment->GetFieldID(view_class, "windowClearColor", "I");
   backdrop_density_ = environment->GetMethodID(view_class, "backdropDensity", "()F");
 
   begin_hardware_backdrop_ = environment->GetMethodID(
@@ -1568,7 +1570,7 @@ void AndroidRenderer::Initialize(JNIEnv* environment, jclass view_class) {
   draw_backdrop_ = environment->GetMethodID(
       view_class, "drawBackdropBitmap", "(Landroid/graphics/Canvas;Landroid/graphics/Bitmap;FF)V");
   if (!begin_backdrop_ || !finish_backdrop_ || !backdrop_crop_pixels_ || !make_backdrop_bitmap_ ||
-      !draw_backdrop_ || !get_width_ || !get_height_ || !backdrop_density_) {
+      !draw_backdrop_ || !get_width_ || !get_height_ || !window_clear_color_ || !backdrop_density_) {
     throw std::runtime_error("HuxerUI Android backdrop methods do not match the platform backend");
   }
   if (draw_brush_rect_ == nullptr || draw_text_ == nullptr || draw_prepared_text_ == nullptr ||
@@ -1581,6 +1583,10 @@ void AndroidRenderer::Initialize(JNIEnv* environment, jclass view_class) {
       push_transform_ == nullptr || pop_transform_ == nullptr) {
     throw std::runtime_error("HuxerUI Android renderer methods do not match the platform backend");
   }
+}
+
+Color AndroidRenderer::WindowClearColor(JNIEnv* environment, jobject view) const {
+  return Color::Argb32(static_cast<std::uint32_t>(environment->GetIntField(view, window_clear_color_)));
 }
 
 void AndroidRenderer::SetTextureLayers(AndroidTextureLayers* texture_layers) noexcept {
@@ -2633,6 +2639,7 @@ bool AndroidRenderer::CaptureGpuBackdrop(JNIEnv* environment, jobject view, jobj
   auto atlas = gpu_backdrop_->BuildAtlas(range, replay, limit);
   if (atlas.width == 0 || atlas.height == 0) return false;
   atlas.revision = revision;
+  atlas.clear_color = WindowClearColor(environment, view);
   std::vector<CommandRange::Subtree> subtrees;
   const auto& root = *frame.scene.root;
   CommandRange::IndexSubtrees(root, 0, subtrees);
@@ -2838,8 +2845,8 @@ bool AndroidRenderer::CompleteBackdropCapture(
   return !environment->ExceptionCheck() && gpu_backdrop_->Draw(*atlas, texture, transform);
 }
 
-// Nonempty attributes start with an inline object count and its offset, width, ascent and descent records.
-// Each style record then contains ten little-endian 32-bit fields followed by UTF-8 font-family bytes.
+// Nonempty attributes start with the resolved minimum line height, inline object count, and inline object records.
+// Each style record then contains seventeen little-endian 32-bit fields followed by UTF-8 font-family bytes.
 // Text offsets use UTF-16 units, matching Java String indices.
 android::LocalRef<jbyteArray>
 AndroidTextAttributes(JNIEnv* environment, const AttributedText& text, const TextStyle& base) {
@@ -2852,7 +2859,9 @@ AndroidTextAttributes(JNIEnv* environment, const AttributedText& text, const Tex
       bytes.push_back(static_cast<std::byte>((value >> shift) & 0xFFU));
     }
   };
-  if (!text.StyleRanges().empty() || !text.InlineObjects().empty()) {
+  const float min_line_height = base.line_height.TargetHeight(base.font.Size());
+  if (min_line_height > 0.0F || !text.StyleRanges().empty() || !text.InlineObjects().empty()) {
+    append(std::bit_cast<std::uint32_t>(min_line_height));
     append(static_cast<std::uint32_t>(text.InlineObjects().size()));
     for (const auto& object : text.InlineObjects()) {
       const double height = std::ceil(static_cast<double>(object.ascent)) +
@@ -2876,8 +2885,15 @@ AndroidTextAttributes(JNIEnv* environment, const AttributedText& text, const Tex
       append(static_cast<std::uint32_t>(font.Weight()));
       append(static_cast<std::uint32_t>(font.Slant()));
       append(static_cast<std::uint32_t>(PackColor(run.style.foreground)));
-      append(static_cast<std::uint32_t>(PackColor(run.background)));
       append(static_cast<std::uint32_t>(run.style.decoration));
+      append(static_cast<std::uint32_t>(PackColor(run.background.color)));
+      append(static_cast<std::uint32_t>(PackColor(run.background.border_color)));
+      append(std::bit_cast<std::uint32_t>(run.background.border_width));
+      append(std::bit_cast<std::uint32_t>(run.background.corner_radius));
+      append(std::bit_cast<std::uint32_t>(run.background.outset.left));
+      append(std::bit_cast<std::uint32_t>(run.background.outset.top));
+      append(std::bit_cast<std::uint32_t>(run.background.outset.right));
+      append(std::bit_cast<std::uint32_t>(run.background.outset.bottom));
       const auto family = AndroidFontName(font);
       if (family.size() > static_cast<std::size_t>(std::numeric_limits<jint>::max())) {
         throw std::invalid_argument("HuxerUI Android font family exceeds the supported length");

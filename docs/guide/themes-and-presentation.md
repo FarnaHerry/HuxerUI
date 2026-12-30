@@ -18,6 +18,10 @@ return HuxerDarkTheme {
 
 Without an explicit theme, scroll bars and page transitions use the same defaults as `HuxerTheme`. The scroll bar is 3.5 logical pixels wide, and the full-width page slide takes 220 ms in either direction. Explicit scroll bar styles and page transitions take precedence.
 
+`HuxerTheme` opens menus from their anchors, lifts dialogs into place and slides sheets and drawers from the edge. `ThemeSpec::motion` provides the `enter` and `exit` curves and the `gentle` and `responsive` springs. Set `reduced_motion` to skip the animations.
+
+`MenuStyle`, `SelectStyle`, `ComboBoxStyle`, and `TreeViewStyle` use `item_corner_radii` for row highlights and interaction feedback. Huxer Design uses an 8 DIP radius and neutral hover and press colors. The popup surface and the field that opens it keep their own corner radii.
+
 Pass a customized `ThemeSpec` to override tokens while keeping the chosen theme system, or set `TypographyScheme::family` to apply a custom font family across theme-derived styles while keeping sizes independent:
 
 ```cpp
@@ -77,7 +81,7 @@ Use `HuxerDarkThemeSpec()` for dark colors. The option affects the generated Hux
 
 ## Component styles
 
-Built-in components resolve typed styles (geometry, colors, typography, indication, motion) from the closest `Theme`. Surface fills use `VisualFill` (solid color, gradient, image asset, or image resource), rectangular outlines use `Border` (or `std::optional<Border>` when omitted by default), and shapes use `CornerRadii` (including asymmetric forms like `CornerRadii::Top(16.0F)`, applied on Views via the `CornerRadius` modifier):
+Built-in components resolve typed styles (geometry, colors, typography, indication, motion) from the closest `Theme`. Surface fills use `VisualFill` (solid color, gradient, image asset, or image resource), rectangular outlines use `Border` (uniform `Border(color, width)`, per-edge `Border(color, EdgeInsets)`, `Border::Left/Bottom/...`, or `std::optional<Border>` when omitted by default), and shapes use `CornerRadii` (including asymmetric forms like `CornerRadii::Top(16.0F)`, applied on Views via the `CornerRadius` modifier):
 
 ```cpp
 ButtonStyle style = ButtonStyle::Default();
@@ -134,20 +138,38 @@ Gaussian sigma is in logical pixels. `PaintContext::DrawBackdrop(rect, filter, r
 
 ## Animation
 
-Retained animations update mounted presentation state without recomposing every frame, sharing frame scheduling and reduced-motion policy across `MotionController`, theme transitions, and scene transitions. `TransitionSpec` pairs a copyable, equality-comparable effect (`FadeTransition`, `SlideTransition`, `ScaleFadeTransition`, `CircularRevealTransition`, or a custom type), an `AnimationSpec`, and an optional delay in seconds; default `TransitionSpec` is immediate, and transitions reject repeats and undamped springs (`MotionController` supports broader playback).
+Use `ViewMotion` for a single View driven by one progress value. Use `PresentationMotion` to define separate hidden endpoints for an overlay. Each `PresentationEffect` animates between its hidden values and the unmodified visible content. An optional timing on a property overrides the shared timing for that property.
+
+```cpp
+DialogStyle dialog = DialogStyle::Default();
+dialog.motion = PresentationMotion{
+    .enter = PresentationEffect{SpringSpec{}}
+                 .Opacity(0.0F, TweenSpec{0.12})
+                 .Offset({0.0F, 8.0F})
+                 .Scale(0.94F),
+    .exit = PresentationEffect{TweenSpec{0.15}}.Opacity(0.0F).Scale(0.98F),
+};
+dialog.scrim_motion = ScrimMotion{TweenSpec{0.18}, TweenSpec{0.14}};
+```
+
+`DialogStyle`, `BottomSheetStyle` and `DrawerMotion` accept optional `scrim_motion`. Without an override the scrim follows the primary progress. `BottomSheetStyle::hidden_opacity` controls fading separately from travel. Use `1.0F` to slide an opaque sheet. Closing keeps the existing input barrier until all exit animations finish.
+
+A copyable, equality-comparable effect with `TransitionSample Evaluate(const TransitionContext&) const` works in both `ViewMotion{progress, effect}` and `PresentationEffect{effect, animation}`. Return only transform and opacity, with identity at progress one for presentations. Do not mix a custom effect with property tracks. For two scenes or pages use `Transition` and return a `TransitionFrame` instead.
+
+Retained animations update mounted presentation state without recomposing every frame, sharing frame scheduling and reduced-motion policy across `MotionController`, theme transitions, and scene transitions. `Transition` pairs a copyable, equality-comparable effect (`FadeTransition`, `SlideTransition`, `ScaleFadeTransition`, `CircularRevealTransition`, or a custom type), an `AnimationSpec`, and an optional delay in seconds; default `Transition` is immediate, and transitions reject repeats and undamped springs (`MotionController` supports broader playback).
 
 Scene transitions animate outgoing and incoming content on one progress clock. Inside a synchronous component event, call `RunFromCurrentInteraction` to anchor a circular reveal at the pointer or keyboard/accessibility activation center:
 
 ```cpp
 Button("Next").OnClick([transition, page] {
   transition.RunFromCurrentInteraction(
-      TransitionSpec{CircularRevealTransition{}, TweenSpec{0.36, Easing::EaseInOut}},
+      Transition{CircularRevealTransition{}, TweenSpec{0.36, Easing::EaseInOut}},
       [page] { page += 1; }
   );
 });
 ```
 
-Use `RunAt` with retained geometry for async work, and `Anchor` + `Run` when the reveal belongs to a stable View. Under reduced motion, the runtime takes the reduced or immediate path automatically while still running mutations. Explore ten built-in and custom effects in the [Transition Studio example](../../examples/transition/main.cpp) and its [custom effects](../../examples/transition/effects.cpp).
+Use `RunAt` with retained geometry for async work, and `RunFromView` with a `ViewHandle` when the reveal belongs to a stable View. Under reduced motion, the runtime takes the reduced or immediate path automatically while still running mutations. In [UI Gallery’s Motion studio](../../examples/ui_gallery/motion.cpp), replay an entrance or use the palette button beside it to apply the [selected effect](../../examples/ui_gallery/effects.cpp) to a window-wide theme change.
 
 ### Custom effects
 
@@ -190,7 +212,7 @@ frame.outgoing.fragments = {
 };
 ```
 
-An effect may also define `void Paint(PaintContext&, const TransitionContext&) const` (include `<huxerui/paint.h>`) to draw synchronized decoration clipped to the transition container above both sides (`TransitionSpec::Paint()` forwards it, and `Reversed()` passes `1 - progress`). Keep `Paint` pure, balance every pushed clip and transform, do not retain or finish the context, and compute particles deterministically from `progress` with fixed seeds instead of integrating state across frames.
+An effect may also define `void Paint(PaintContext&, const TransitionContext&) const` (include `<huxerui/paint.h>`) to draw synchronized decoration clipped to the transition container above both sides (`Transition::Paint()` forwards it, and `Reversed()` passes `1 - progress`). Keep `Paint` pure, balance every pushed clip and transform, do not retain or finish the context, and compute particles deterministically from `progress` with fixed seeds instead of integrating state across frames.
 
 Fragments replay retained render commands (more fragments increase render cost), cannot replicate native `PlatformView`s (Navigation falls back to a decoration-free fade when a fragmented page contains one), and keep `ExternalTexture` producer-backed pixels live.
 
@@ -199,13 +221,13 @@ Fragments replay retained render commands (more fragments increase render cost),
 Attach `PageTransition` to the page root (including a transparent `Scope` or `Environment` boundary) to override `NavigationStyle::motion` (`PageTransition{}` disables all three):
 
 ```cpp
-const TransitionSpec enter{LiftTransition{}, TweenSpec{0.28}};
+const Transition enter{LiftTransition{}, TweenSpec{0.28}};
 return Column {
   Text("Product details"),
 }.With(PageTransition{
     .push = enter,
     .pop = enter.Reversed(TweenSpec{0.22}),
-    .replace = TransitionSpec{FadeTransition{}, TweenSpec{0.18}},
+    .replace = Transition{FadeTransition{}, TweenSpec{0.18}},
 });
 ```
 
@@ -264,7 +286,7 @@ struct ArcBounds {
 Image(product.image).With(SharedElement(product.id).BoundsTransform(ArcBounds{}));
 ```
 
-`SharedElement` paints one visual (source locally, destination on Push/Replace, departing page on Pop), while `SharedBounds` crossfades; text scales/crossfades with retained paint instead of reflowing. Prepare images and scroll positions beforehand: missing, unrealized, ancestor-clipped, rotated/skewed, fragmented, `PlatformView`, and `ExternalTexture` subtrees fall back to ordinary drawing, and target geometry/content or scope visibility changes release the active pair. Shared visuals draw above page fragments and below effect decoration. See the [Shared Transitions example](../../examples/shared_transition/main.cpp) and [Shared transitions](../design/animation.md#shared-transitions).
+`SharedElement` paints one visual (source locally, destination on Push/Replace, departing page on Pop), while `SharedBounds` crossfades; text scales/crossfades with retained paint instead of reflowing. Prepare images and scroll positions beforehand: missing, unrealized, ancestor-clipped, rotated/skewed, fragmented, `PlatformView`, and `ExternalTexture` subtrees fall back to ordinary drawing, and target geometry/content or scope visibility changes release the active pair. Shared visuals draw above page fragments and below effect decoration. See the [Reading Room navigation example](../../examples/navigation/main.cpp) and [Shared transitions](../design/animation.md#shared-transitions).
 
 ## Tooltips
 
@@ -293,9 +315,30 @@ Only one `SnackBar` is active per window (a new call atomically replaces the pre
 
 `Dialog` and `BottomSheet` are modal root services whose View factories capture the caller's `Environment`. The service owns modality, focus trapping, scrim interaction, animation, and focus restoration, while application code owns controlled state and action results.
 
+Use `UseDialog().Show(...)` for a command. To drive a dialog from state, attach a `Dialog` modifier and update the same state on both explicit and system dismissal:
+
+```cpp
+auto visible = UseState(false);
+return Button("Details").OnClick([visible] { visible = true; }).With(Dialog{
+    .visible = visible,
+    .content = [visible] {
+      return Button("Close").OnClick([visible] { visible = false; });
+    },
+    .dismiss_on_outside_press = true,
+    .dismiss_on_cancel = true,
+    .on_dismiss_request = [visible] { visible = false; },
+});
+```
+
+`BottomSheetStyle::settle_motion` controls how a sheet returns to rest when a drag ends without dismissal. Leaving it unset reuses `enter`. Huxer Design uses a timed slide for entry and a spring for the return.
+
 ## Popup and Menu
 
-`Popup` provides anchored non-modal layers with typed placement, dismissal policy, and optional `PopupStyle::motion` enter/exit transitions; `Menu` builds on it with items, sections, keyboard navigation, semantic roles, and submenus. Bind a `ViewHandle` with `.With(target)` and call `popup.Show(target, ...)` / `menu.Show(target, ...)` to track the View's bounds, `popup.ShowAtAnchor(target, rect, ...)` to track a node-local rectangle (updateable in place with `PopupHandle::UpdateAnchor`), or `ShowAt` for fixed window coordinates such as context menus. Open popups follow a handle across reconciliation and close if it unmounts. `PopupHandle::Update` swaps the content factory and captured `Environment` while preserving layer ID, anchor, policy, and active transition progress; `PopupOptions::retain_anchor_focus` lets non-focusable popup content accept pointer clicks without ending an anchor editor's focus session. Menu icons accept `ImageVariant` and follow menu content tint unless their source provides its own colors.
+Huxer Design draws a separator only between groups marked with `MenuSection{}`. Set `MenuStyle::separator_mode` to `MenuSeparatorMode::BetweenItems` for a line between every pair of items or `MenuSeparatorMode::None` to hide separators.
+
+In-window menus align labels across sections and reserve a leading icon column only when an item has an icon. Check marks appear to the right of shortcuts, before any submenu arrow. Use `Checked(false)` for an unchecked item to keep the same spacing when its state changes.
+
+`Popup` provides anchored non-modal layers with typed placement, dismissal policy, and optional `PopupStyle::motion` enter/exit transitions; `Menu` builds on it with items, sections, keyboard navigation, semantic roles, and submenus. Bind a `ViewHandle` with `.With(target)` and call `popup.Show(target, ...)` / `menu.Show(target, ...)` to track the View's bounds, `popup.ShowAtAnchor(target, rect, ...)` to track a node-local rectangle (updateable in place with `PopupHandle::UpdateAnchor`), or `ShowAt` for fixed window coordinates such as context menus. Menus bound their height to `MenuOptions::max_height`, `MenuStyle::maximum_height`, and the available viewport safe area, scrolling vertically when items overflow. Open popups follow a handle across reconciliation and close if it unmounts. `PopupHandle::Update` swaps the content factory and captured `Environment` while preserving layer ID, anchor, policy, and active transition progress; `PopupOptions::retain_anchor_focus` lets non-focusable popup content accept pointer clicks without ending an anchor editor's focus session. Menu icons accept `ImageVariant` and follow menu content tint unless their source provides its own colors.
 
 ## Menu bar
 
@@ -317,7 +360,7 @@ return Column {
 
 In macOS top-level windows, `MenuBar` publishes to the system menu bar and returns an empty `View`—apply `Theme` and layout modifiers to a containing View such as `WindowTitleBar` instead of wrapping `MenuBar` directly (which fails `Theme`'s non-empty child check). `AppOptions::menu_bar` is macOS-only: a `MenuRole::Application` submenu stays visible alongside active window menus, other app menus appear when no window menu is active (including with all windows closed), and `MenuRole::Window`/`Help` map to AppKit's standard menus. In-window menu headings are transparent until hovered or opened and show the theme's focus ring during keyboard navigation. On Windows, Linux, and embedded/offscreen hosts, place `MenuBar` below the system title bar or inside `WindowTitleBar`.
 
-`Shortcut()` binds an exact active key combination (duplicates with active menu items or `OnShortcut()` are an error; macOS system menus require an AppKit key equivalent). In-window menus render shortcut labels in `body_small` using `MenuStyle::shortcut_foreground` (a muted `on_surface_variant`) and `MenuStyle::shortcut_spacing`. Focused controls still handle keys first, unmodified `F10` toggles in-window menu bars after app shortcuts, and `TextEditingAction` items act on the editor or selection active when opened. See `example_menu_bar` ([Menu bar example](../../examples/menu_bar/main.cpp)) for command icons, `MenuSection{}`, `MenuSeparatorMode::BetweenSections`, and macOS app-menu window creation.
+`Shortcut()` binds an exact active key combination (duplicates with active menu items or `OnShortcut()` are an error; macOS system menus require an AppKit key equivalent). In-window menus render shortcut labels in `body_small` using `MenuStyle::shortcut_foreground` (a muted `on_surface_variant`) and `MenuStyle::shortcut_spacing`. Focused controls still handle keys first, unmodified `F10` toggles in-window menu bars after app shortcuts, and `TextEditingAction` items act on the editor or selection active when opened. See [the Window Chrome example](../../examples/window_chrome/main.cpp) for command icons, `MenuSection{}`, `MenuSeparatorMode::BetweenSections`, and macOS app-menu window creation.
 
 ## Layer ordering
 

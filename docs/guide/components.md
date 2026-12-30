@@ -4,7 +4,7 @@ Components are controlled declarations that emit typed events: application state
 
 ## Text, images, and drawing
 
-`Text` accepts string literals, `StringResource`, formatted values, `AttributedText`, and `State<T>`. Use `TextRole` for theme typography or pass a `TextStyle`, `Align(TextAlign::...)` for horizontal alignment, and `VerticalAlign(TextVerticalAlign::...)` to place the paragraph inside extra frame height without changing intrinsic measurement. `Text`, built-in labels, and `TextField` inherit `Locale` for shaping; call `Shaping(TextShapingOptions{...})` to override direction or shaping locale locally without affecting resource lookup:
+`Text` accepts string literals, `StringResource`, formatted values, `AttributedText`, and `State<T>`. Use `TextRole` for theme typography or pass a `TextStyle`, `LineHeight(LineHeight::Multiple(1.5F))` (or `LineHeight::AtLeast(height)`) for half-leading paragraph spacing, `Align(TextAlign::...)` for horizontal alignment, and `VerticalAlign(TextVerticalAlign::...)` to place the paragraph inside extra frame height without changing intrinsic measurement. `Text`, built-in labels, and `TextField` inherit `Locale` for shaping; call `Shaping(TextShapingOptions{...})` to override direction or shaping locale locally without affecting resource lookup:
 
 ```cpp
 return Text("مرحبا")
@@ -42,7 +42,7 @@ return Text(paragraph).On<TextEvents::LinkActivated>([](const TextLinkActivation
 });
 ```
 
-`TextSpanStyle` optionally overrides font, size, weight, slant, foreground, background, and decoration (`TextDecoration::None` clears inherited decoration); alignment, wrapping, direction, and shaping locale stay paragraph-wide, and backgrounds follow visual fragments without adding padding. For pre-assembled text, `AttributedText::FromRanges(body, styles, links)` accepts ordered, non-overlapping UTF-16 ranges (invalid UTF-8, out-of-bounds ranges, and split surrogate pairs throw `std::invalid_argument`), and `WithStyles(styles)` swaps visual ranges while sharing the body and links. Localize complete sentences before assembling attributed text instead of translating isolated fragments.
+`TextSpanStyle` optionally overrides `font`, `font_family` (preserving effective size, weight, and slant), `font_size`, `font_weight`, `font_slant`, `foreground`, `background` (`TextSpanBackground`, initialized as `TextSpanBackground{color}` or configured with `border_color`, `border_width`, `corner_radius`, and visual `outset`), and `decoration` (`TextDecoration::None` clears inherited decoration); alignment, wrapping, line height, direction, and shaping locale stay paragraph-wide. Inline capsule backgrounds hug the span's typographic ascent and descent around each line's baseline and merge across adjacent spans sharing the same `TextSpanBackground` without changing glyph advances. For pre-assembled text, `AttributedText::FromRanges(body, styles, links)` accepts ordered, non-overlapping UTF-16 ranges (invalid UTF-8, out-of-bounds ranges, and split surrogate pairs throw `std::invalid_argument`), and `WithStyles(styles)` swaps visual ranges while sharing the body and links. Localize complete sentences before assembling attributed text instead of translating isolated fragments.
 
 Links inherit Theme primary color and underline unless overridden, and activate through pointer click, Tab/Shift-Tab + Enter, or platform accessibility actions via `TextEvents::LinkActivated` (HuxerUI never opens URIs automatically). Dragging, long press, scrolling, cancellation, and disabled input suppress activation, and focus indication uses the Theme focus ring.
 
@@ -73,10 +73,11 @@ Use `FontFamily` when bundling multiple faces or sharing a font through [theme t
 
 Call `UseTextMeasurer().CreateTextLayout(text, style, width, options)` on the UI thread when custom drawing and hit testing need shared paragraph geometry, recreating it during composition or `NodeExtension::PrepareGeometry()` when inputs change (pass the effective shaping locale directly when needed). `Lines()`, `HitTest()`, `CaretRect()`, `RangeRects()`, `LineIndex()`, `PreviousCaretOffset()`, and `NextCaretOffset()` operate in origin-relative coordinates and UTF-16 offsets; pass the same origin to `PaintContext::DrawText(origin, layout)`.
 
-To reserve space for an inline formula or graphic, insert `U+FFFC` and annotate its UTF-16 offset with `AttributedText::WithInlineObjects()` (width, ascent, and descent in logical units). The placeholder participates in line breaking and baseline alignment, `DrawText` leaves it blank, and `layout.InlineObjectRect(offset)` gives its drawing and hit-test box:
+To reserve space for an inline formula or graphic, insert `U+FFFC` and annotate its UTF-16 offset with `AttributedText::WithInlineObjects()` (`width`, `ascent`, `descent`, and optional `plain_text` used by `AttributedText::CopyText()` and `SelectionArea` copy, omitting raw `U+FFFC` when empty). The placeholder participates in line breaking and baseline alignment, `DrawText` leaves it blank, and `layout.InlineObjectRect(offset)` (or `node.TextGeometry()->InlineObjectRect(offset)` inside a `NodeExtension::PrepareGeometry()` attached directly to a `Text` View) gives its drawing and hit-test box:
 
 ```cpp
-const auto paragraph = AttributedText("中文👩‍💻\uFFFC继续").WithInlineObjects({{7, 36.0F, 24.0F, 12.0F}});
+const auto paragraph = AttributedText("中文👩‍💻\uFFFC继续")
+    .WithInlineObjects({{.offset = 7, .width = 36.0F, .ascent = 24.0F, .descent = 12.0F, .plain_text = "1/2"}});
 const auto layout = measurer.CreateTextLayout(paragraph, style, width);
 ```
 
@@ -214,11 +215,11 @@ return TreeView<Node>(roots, [](const Node& node) {
     .With(Frame{.height = 320.0F});
 ```
 
-See the [File Tree example](../../examples/tree_view/main.cpp) for a complete implementation with handle-based nodes and async child loading. `expanded` and `selected` are controlled (programmatic updates emit no events); omitting `selected` makes a row nonselectable, while a `bool` enables single selection (selecting a new row emits one event without a separate clear event, and collapsing preserves descendant data and selection).
+See the [folder browser in Files](../../examples/files/main.cpp) for a complete implementation with handle-based nodes and async child loading. `expanded` and `selected` are controlled (programmatic updates emit no events); omitting `selected` makes a row nonselectable, while a `bool` enables single selection (selecting a new row emits one event without a separate clear event, and collapsing preserves descendant data and selection).
 
 `expandable` may be `true` while `Children` is empty (e.g., during async loading); `Children` runs synchronously only for expanded items. Start loading from `OnExpandedChanged` or app lifecycle (including for initially expanded items), keep async tasks above virtual rows since row eviction cancels row `TaskScope`s, and copy owning `Node` handles because event references are borrowed. Place `.Key(...)` on the factory's root View (unique among siblings), make complex row bodies `[[huxerui::composable]]` so they execute only when realized, and note that scrolling never reruns `factory` or `Children`.
 
-`TreeView` requires a bounded vertical viewport and fixed-height rows configured by `ItemExtent` or `TreeViewStyle` (per-tree via `Style(...)` or inherited via `ThemeDefinition::Set(TreeViewStyle)`). `DisclosureIcon(...)` replaces the right-facing indicator and rotates 90° clockwise when expanded (vector icons follow foreground color; raster icons keep their own colors). Row clicks select, disclosure clicks toggle expansion, mouse/pen double-click toggles branches and activates leaves, touch tap selects and toggles branches, Enter activates, and Up/Down/Home/End/Left/Right/Space navigate without intercepting nested controls.
+`TreeView` requires a bounded vertical viewport and fixed-height rows configured by `ItemExtent` or `TreeViewStyle` (per-tree via `Style(...)` or inherited via `ThemeDefinition::Set(TreeViewStyle)`), with optional `ItemSpacing(...)` and `ItemInset(...)` (or `TreeViewStyle::{item_spacing,item_inset}`) for inter-row gaps and horizontal highlight margins. `DisclosureIcon(...)` replaces the right-facing indicator and rotates 90° clockwise when expanded (vector icons follow foreground color; raster icons keep their own colors), `Disclosure(...)` supplies a lazy custom `View(bool expanded)` or `View(const Node&, bool expanded)` for realized expandable rows while keeping leaf alignment and disclosure click handling, `ShowDisclosure(false)` (or `TreeViewStyle::show_disclosure = false`) removes the leading disclosure column across the tree, `ShowIndentGuides()` (or `TreeViewStyle::show_indent_guides = true`) draws continuous vertical hierarchy guide lines, and `ShowFocusIndicator(false)` (or `TreeViewStyle::show_focus_indicator = false`) hides the leading vertical focus bar on the active row while preserving row background highlights. Row clicks select, disclosure clicks toggle expansion, mouse/pen double-click toggles branches and activates leaves by default (`ExpandOnSingleClick()` switches mouse/pen branch clicks to toggle expansion on single click while keeping leaf double-click activation), touch tap selects and toggles branches, Enter activates, and Up/Down/Home/End/Left/Right/Space navigate without intercepting nested controls.
 
 ## Keyboard events
 
@@ -478,7 +479,41 @@ return CardView(card)
     });
 ```
 
-Call `Scope(DragDropScope::Application)` on both `DragSource` and `DropTarget` for primary-button cross-window dragging on Windows, macOS, and Linux (`DragDropResult::released_outside_application` reports confirmed outside releases where supported, such as Windows). For external files from the OS, use [FileDropTarget](files.md#receiving-dropped-files). See [Gestures Design](../design/gestures.md) and [Drag and Drop Design](../design/drag-and-drop.md).
+Call `Scope(DragDropScope::Application)` on both `DragSource` and `DropTarget` for primary-button cross-window dragging on Windows, macOS, and Linux (`DragDropResult::released_outside_application` reports confirmed outside releases where supported, such as Windows). To offer copies to the OS, use [DragSource::FromFiles or OfferFiles](files.md#dragging-files-out). For incoming files, use [FileDropTarget](files.md#receiving-dropped-files). See [Gestures Design](../design/gestures.md) and [Drag and Drop Design](../design/drag-and-drop.md).
+
+### Dragging content between applications
+
+Use a [TransferItem](../../include/huxerui/transfer.h) for alternative representations of one selection. A browser link can carry its title, a URL, and HTML. A receiver can use whichever representation it understands. Use [file drops](files.md#receiving-dropped-files) for access to a file or directory.
+
+```cpp
+TransferItem link{
+    .text = "HuxerUI",
+    .uri = Uri("https://github.com/HuxerUI/HuxerUI"),
+};
+return Row {
+  Text("Drag this link").With(DragSource::FromContent(link)),
+  Text("Drop text or a link")
+      .With(ContentDropTarget::Accepts({.formats = {.text = true, .uri = true}}))
+      .On<ContentDropEvents::Dropped>([](const std::vector<TransferItem>& items, const ExternalDropEvent& event) {
+        for (const auto& item : items) {
+          if (item.uri) InsertLink(*item.uri, event.position);
+          else if (item.text) InsertText(*item.text, event.position);
+        }
+      }),
+};
+```
+
+`FromContent(item)` also delivers a `TransferItem` to a local `DropTarget::Accepts<TransferItem>()`. Use `DragSource(id).OfferContent(item)` to keep an existing typed payload private. The last `OfferContent` or `OfferFiles` replaces the external offer. An in-app drag follows typed routing only. External transfers are copies. A positive `dropped_externally` confirms host acceptance, even if the destination later fails to read the data.
+
+`ContentDropTarget::Accepts()` requests plain text and HTML. Explicit `TransferFormats` select only the named formats. Use `.image = true` for encoded pixels, `.uri = true` for a link, and `.custom_mime_types = {"application/vnd.example.selection"}` for opaque bytes. Each delivered item has at least one requested representation. Check the optionals before use. A link never triggers a network fetch. Treat external HTML, URLs and custom bytes as untrusted input.
+
+`ContentDropTarget` and `FileDropTarget` share one hit route. The deepest eligible node wins. On one node the last eligible modifier wins. For example, declare the file target last to prefer file references when the source also offers image data. The optional predicate receives provisional `ExternalDropOffer` metadata and must perform no I/O. Use `allows_multiple = false` for one logical item. A batch succeeds as a whole or fails once, with no second attempt on another target.
+
+Use `ContentDropEvents::Entered`, `Moved`, and `Exited` for hover feedback. Physical release ends hover before deferred `Dropped` or `Failed`. Both carry the original `ExternalDropEvent` coordinates. Copy values you need after the callback. Removing the target cancels delivery.
+
+Provide a paste or import action alongside dragging. Windows, macOS, Linux, iOS and Android 24+ negotiate the representations the source and destination support. Android needs a plain alternative for HTML and a readable provider grant for binary content. Android 23 keeps typed in-app drags. Web can publish text, HTML, links and browser-permitted UTF-8 custom strings in a native drag. Binary and file drag-out are unavailable on Web. Incoming PNG and JPEG files can supply image data. A page may offer only an image URL or HTML. Some browsers cannot confirm an external copy at drag end.
+
+See the [print studio example](../../examples/gestures/main.cpp) for typed poster moves with an external text offer and a separate content receiver.
 
 ## TextField
 
@@ -503,7 +538,7 @@ Variants are `Standard`, `Filled`, and `Outlined` (the theme controls visual lab
 
 ### Software keyboard
 
-`TextField` and `ComboBox` request the software keyboard when starting a session or tapping a focused editor; set `.InputConfiguration({.keyboard_policy = SoftwareKeyboardPolicy::Manual})` to control presentation yourself while still permitting focus, caret placement, and selection. Android and iOS resize the layout viewport for bottom-docked keyboards by default; to keep the page fixed and lift only a toolbar or input row, set `WindowOptions::keyboard_avoidance = KeyboardAvoidance::Overlay`, place the bar as a sibling outside clipped panels or scroll regions, and pair `AvoidKeyboard{.gap = ...}` with `PreventFocusChange{}` on non-editing toolbar controls so actions preserve the active editor session.
+`TextField` and `ComboBox` request the software keyboard when starting a session or tapping a focused editor. Set `.InputConfiguration({.keyboard_policy = SoftwareKeyboardPolicy::Manual})` to control presentation yourself while still permitting focus, caret placement, and selection. Android and iOS resize the layout viewport for bottom-docked keyboards by default. On Android API 30+, the viewport follows the keyboard as it opens and closes. To keep the page fixed and lift only a toolbar or input row, set `WindowOptions::keyboard_avoidance = KeyboardAvoidance::Overlay`, place the bar as a sibling outside clipped panels or scroll regions, and pair `AvoidKeyboard{.gap = ...}` with `PreventFocusChange{}` on non-editing toolbar controls so actions preserve the active editor session.
 
 For custom layout, `UseWindow().KeyboardBounds()` returns the keyboard occlusion rectangle in window logical coordinates and subscribes composition to updates (standard Android Activities support bottom-docked keyboards from API 23 with `adjustResize`). Call `window.ShowKeyboard()` or `window.HideKeyboard()` on the application thread from an event handler using a captured `UseWindow()` handle; hiding preserves focus, session, and selection, and Web browsers may require `ShowKeyboard()` to run inside a user gesture.
 
@@ -537,14 +572,14 @@ return Button("Copy").OnClick([clipboard] {
 });
 ```
 
-Check `SupportsSynchronousText()` before calling synchronous `ReadText()`/`WriteText()` (the clipboard stops working once its owning Runtime retires). Publish multi-representation entries atomically with `WriteItem()` or `WriteItemAsync()` using `ClipboardItem` (plain text, HTML fragment, encoded image, and MIME-keyed `custom_formats`; use `ClipboardItem::FromAttributedText()` for styled text, and always include a plain-text `text` fallback when writing HTML, which Android requires):
+Check `SupportsSynchronousText()` before calling synchronous `ReadText()`/`WriteText()` (the clipboard stops working once its owning Runtime retires). Publish multi-representation entries atomically with `WriteItem()` or `WriteItemAsync()` using `TransferItem` (plain text, HTML fragment, link, encoded image, and MIME-keyed `custom_formats`; use `TransferItem::FromAttributedText()` for styled text, and always include a plain-text `text` fallback when writing HTML, which Android requires):
 
 ```cpp
-auto item = ClipboardItem::FromAttributedText(AttributedText("Selected text"));
+auto item = TransferItem::FromAttributedText(AttributedText("Selected text"));
 item.custom_formats.emplace("application/vnd.example.selection", serialized_selection);
 const bool copied = clipboard->WriteItem(std::move(item));
 ```
 
-`ReadItemAsync()` reads plain text and HTML by default (`ClipboardReadOptions` requests images or custom MIME types; `ToAttributedText()` converts HTML or falls back to plain text; `ReadTextAsync()` and `ReadImageAsync()` fetch a single kind). `WriteFiles()` and `ReadFilesAsync()` exchange ordered read-only file lists on desktop, Android (local files and readable content URIs), and iOS (local files and file URLs/provider copies); use `ClipboardItem::image` for pixel data. On Web, start `WriteItemAsync()` or async reads inside a user action in a secure context (plain text, HTML, PNG, and web-namespaced custom formats are supported; file lists are unsupported).
+`ReadItemAsync()` reads plain text and HTML by default (explicit `TransferFormats` opt into each field, including links, images and custom MIME types; `ToAttributedText()` converts HTML or falls back to plain text; `ReadTextAsync()` and `ReadImageAsync()` fetch a single kind). `WriteFiles()` and `ReadFilesAsync()` exchange ordered read-only file lists on desktop, Android (local files and readable content URIs), and iOS (local files and file URLs/provider copies); use `TransferItem::image` for pixel data. On Web, start `WriteItemAsync()` or async reads inside a user action in a secure context (plain text, HTML, PNG, and web-namespaced custom formats are supported; file lists are unsupported).
 
 Custom editors can override `TextSelectionClient::GetTextEditingActionStatus()` and `PerformTextEditingAction()` (`Handle`, `Disabled`, or `UseDefault`) to unify keyboard shortcuts and touch selection menus—wait for a successful clipboard write before deleting Cut text, and re-verify editor/selection identity after async work. See [Text Input and TextField Design](../design/text-input.md) for editing invariants and platform protocols.

@@ -70,13 +70,23 @@ inline bool DecodeCodePoint(std::string_view text, std::size_t index, Utf8CodePo
   return true;
 }
 
+// Unicode mandatory line breaks (UAX #14 classes BK and NL, with CR and LF) end a line regardless of width.
+inline constexpr bool IsMandatoryLineBreak(std::uint32_t code_point) noexcept {
+  return code_point == '\n' || code_point == '\r' || code_point == 0x0BU || code_point == 0x0CU ||
+         code_point == 0x85U || code_point == 0x2028U || code_point == 0x2029U;
+}
+
+// Only these first bytes can begin a mandatory break: the ASCII breaks stand alone, and U+0085, U+2028, and
+// U+2029 start with one of the two remaining lead bytes.
+inline constexpr std::string_view mandatory_break_lead_bytes = "\n\v\f\r\xC2\xE2";
+
 // Keep UTF-16 ranges for platform text APIs and byte ranges for UTF-8 consumers without rescanning each run.
 struct ResolvedTextRun {
   TextRange range;
   std::size_t byte_start = 0;
   std::size_t byte_end = 0;
   TextStyle style;
-  Color background = Color::Transparent();
+  TextSpanBackground background{};
   std::optional<TextInlineObject> inline_object;
 };
 
@@ -93,8 +103,26 @@ std::vector<TextOffset> GraphemeBoundaries(std::string_view text);
 bool TextLayoutInputsEqual(const AttributedText& left, const Font& left_base, const AttributedText& right,
     const Font& right_base);
 
+bool TextLayoutInputsEqual(const AttributedText& left, const TextStyle& left_base, const AttributedText& right,
+    const TextStyle& right_base);
+
 bool TextPaintInputsEqual(const AttributedText& left, const TextStyle& left_base, const AttributedText& right,
     const TextStyle& right_base);
+
+struct HalfLeadingMetrics {
+  float height = 0.0F;
+  float baseline_offset = 0.0F;
+};
+
+inline HalfLeadingMetrics ResolveHalfLeading(float natural_height, float natural_baseline,
+                                             LineHeight line_height, float base_font_size) noexcept {
+  const float target = line_height.TargetHeight(base_font_size);
+  if (target <= natural_height) {
+    return {natural_height, natural_baseline};
+  }
+  const float extra = target - natural_height;
+  return {target, natural_baseline + extra * 0.5F};
+}
 
 inline constexpr std::size_t paragraph_cache_budget = 8 * 1024 * 1024;
 // Charges platform glyph/line bookkeeping conservatively; oversized paragraphs are never retained by a cache.
@@ -161,6 +189,9 @@ struct CachedParagraphLayout {
 
   bool HasOverflowPolicy() const noexcept;
 
+  bool CanDraw(const UiWindow& window, float content_width, const AttributedText& current_text,
+               const TextStyle& current_style, TextLayoutOptions current_options) const;
+
   bool RetainsSourceRange(TextRange range) const noexcept;
 
   Point Origin(Rect content, TextVerticalAlign align) const noexcept;
@@ -171,9 +202,11 @@ struct CachedParagraphLayout {
 
   std::vector<Rect> RangeRects(TextRange range) const;
 
+  std::optional<Rect> InlineObjectRect(TextOffset offset) const;
+
   void Draw(UiWindow& window, PaintContext& paint, Rect content, const AttributedText& current_text,
             const TextStyle& current_style, TextVerticalAlign vertical_align);
-private:
+
   const AttributedText& DisplayText() const noexcept { return elision ? elision->text : source; }
 };
 

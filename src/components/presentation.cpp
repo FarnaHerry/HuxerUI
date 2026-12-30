@@ -26,6 +26,7 @@
 #include "macros_internal.h"
 #include "runtime/profiling_internal.h"
 #include "runtime/task_internal.h"
+#include "runtime/transition_internal.h"
 #include "runtime/ui_window_internal.h"
 #include "resources/resource_internal.h"
 #include "application/window_internal.h"
@@ -33,6 +34,78 @@
 #include "tooltip_internal.h"
 
 namespace huxerui {
+
+PresentationEffect::PresentationEffect(AnimationSpec animation) : animation_(std::move(animation)) {
+  detail::ValidateTransitionTiming(animation_, 0.0);
+}
+
+PresentationEffect PresentationEffect::Opacity(float value) && {
+  return std::move(*this).Opacity(value, animation_);
+}
+
+PresentationEffect PresentationEffect::Opacity(float value, AnimationSpec animation) && {
+  tracks_.SetOpacity(value, 1.0F);
+  SetTiming(detail::MotionTracks::Opacity, animation);
+  return std::move(*this);
+}
+
+PresentationEffect PresentationEffect::Offset(Point value) && {
+  return std::move(*this).Offset(value, animation_);
+}
+
+PresentationEffect PresentationEffect::Offset(Point value, AnimationSpec animation) && {
+  tracks_.SetOffset(value, {});
+  SetTiming(detail::MotionTracks::Offset, animation);
+  return std::move(*this);
+}
+
+PresentationEffect PresentationEffect::Scale(float value) && {
+  return std::move(*this).Scale(value, animation_);
+}
+
+PresentationEffect PresentationEffect::Scale(float value, AnimationSpec animation) && {
+  if (value <= 0.0F) {
+    throw std::invalid_argument("HuxerUI presentation scale must be positive");
+  }
+  tracks_.SetScale(value, 1.0F);
+  SetTiming(detail::MotionTracks::Scale, animation);
+  return std::move(*this);
+}
+
+PresentationEffect PresentationEffect::Rotation(float degrees) && {
+  return std::move(*this).Rotation(degrees, animation_);
+}
+
+PresentationEffect PresentationEffect::Rotation(float degrees, AnimationSpec animation) && {
+  tracks_.SetRotation(degrees, 0.0F);
+  SetTiming(detail::MotionTracks::Rotation, animation);
+  return std::move(*this);
+}
+
+PresentationEffect PresentationEffect::Origin(TransformOrigin origin) && {
+  if (!std::isfinite(origin.x) || !std::isfinite(origin.y)) {
+    throw std::invalid_argument("HuxerUI presentation origin must be finite");
+  }
+  origin_ = origin;
+  return std::move(*this);
+}
+
+void PresentationEffect::SetTiming(detail::MotionTracks::Channel channel, const AnimationSpec& animation) {
+  // Keep overrides in channel order so equivalent effects compare equal regardless of call order.
+  // Returning to the shared timing removes the override and avoids a separate controller.
+  const auto it = std::ranges::lower_bound(overrides_, channel, {}, &decltype(overrides_)::value_type::first);
+  const bool found = it != overrides_.end() && it->first == channel;
+  if (animation == animation_) {
+    if (found) overrides_.erase(it);
+    return;
+  }
+  detail::ValidateTransitionTiming(animation, 0.0);
+  if (found) {
+    it->second = animation;
+  } else {
+    overrides_.emplace(it, channel, animation);
+  }
+}
 
 namespace detail {
 
@@ -568,10 +641,7 @@ const detail::ModifierDescriptor& BottomSheetDragHandle::Descriptor() {
 struct PresentationContentMotion {
   std::shared_ptr<detail::LayerTransitionState> state;
   std::shared_ptr<BottomSheetDragState> bottom_sheet_drag{};
-  PresentationMotion motion;
-  Point slide_direction;
-  TransformOrigin origin;
-  bool slide_by_content_extent = false;
+  TransformOrigin origin{};
 
   static const detail::ModifierDescriptor& Descriptor();
 };
@@ -583,117 +653,67 @@ public:
   }
 
   void Update(ViewNode&, const PresentationContentMotion& modifier) {
-    if (state_ == modifier.state && bottom_sheet_drag_ == modifier.bottom_sheet_drag && motion_ == modifier.motion &&
-        slide_direction_ == modifier.slide_direction && origin_ == modifier.origin &&
-        slide_by_content_extent_ == modifier.slide_by_content_extent) {
-      return;
-    }
-    const bool state_changed = state_ != modifier.state;
-    const bool drag_state_changed = bottom_sheet_drag_ != modifier.bottom_sheet_drag;
     state_ = modifier.state;
-    bottom_sheet_drag_ = modifier.bottom_sheet_drag;
-    motion_ = modifier.motion;
-    slide_direction_ = modifier.slide_direction;
     origin_ = modifier.origin;
-    slide_by_content_extent_ = modifier.slide_by_content_extent;
-    if (state_changed) {
-      initialized_ = false;
-    }
-    if (drag_state_changed) {
+    if (bottom_sheet_drag_ != modifier.bottom_sheet_drag) {
+      bottom_sheet_drag_ = modifier.bottom_sheet_drag;
       drag_revision_ = 0;
       drag_offset_.Set(0.0F);
     }
   }
 
   FrameResult OnFrame(ViewNode& node, const FrameInfo& frame) override {
-    if (!state_) {
-      return {};
-    }
-    if (!initialized_) {
-      if (state_->target_visible && state_->enter_on_mount) {
-        progress_.Set(0.0F);
-        target_visible_ = false;
+    auto& mounted = static_cast<detail::MountedNode&>(node);
+    const auto sample = state_->Sample(node, origin_);
+    if (!state_->FadesTogether()) mounted.presentation.local_opacity *= sample.opacity;
+    mounted.presentation.local_transform =
+        detail::ComposeTransform(sample.transform, mounted.presentation.local_transform);
+    if (!bottom_sheet_drag_) return {};
+
+    auto& sheet = *bottom_sheet_drag_;
+    const float height = node.Bounds().height;
+    sheet.dismiss_threshold = std::clamp(height / 3.0F, 56.0F, 160.0F);
+    if (drag_revision_ != sheet.revision) {
+      drag_revision_ = sheet.revision;
+      if (sheet.dragging) {
+        // A pause of 100 ms discards stale momentum. Cap short-interval spikes at three sheet heights
+        // per second so the release spring behaves consistently across sheet sizes.
+        const double dt = frame.timestamp - last_drag_time_;
+        const float velocity = dt > 0.0 && dt < 0.1 ? (sheet.offset - sheet.visual_offset) / static_cast<float>(dt)
+                                                     : 0.0F;
+        drag_offset_.Seek(sheet.offset, std::clamp(velocity, -height * 3.0F, height * 3.0F));
+        last_drag_time_ = frame.timestamp;
       } else {
-        progress_.Set(1.0F);
-        target_visible_ = true;
-      }
-      initialized_ = true;
-    }
-    if (bottom_sheet_drag_) {
-      const float sheet_height = node.Bounds().height;
-      bottom_sheet_drag_->dismiss_threshold = std::clamp(sheet_height / 3.0F, 56.0F, 160.0F);
-      if (drag_revision_ != bottom_sheet_drag_->revision) {
-        drag_revision_ = bottom_sheet_drag_->revision;
-        if (bottom_sheet_drag_->dragging) {
-          drag_offset_.Set(bottom_sheet_drag_->offset);
-        } else if (bottom_sheet_drag_->dismiss_requested) {
-          drag_offset_.Set(bottom_sheet_drag_->offset);
-          bottom_sheet_drag_->dismiss_requested = false;
-          bottom_sheet_drag_->dismissed = bottom_sheet_drag_->dismiss && bottom_sheet_drag_->dismiss();
-          if (!bottom_sheet_drag_->dismissed) {
-            drag_offset_.AnimateTo(0.0F, bottom_sheet_drag_->settle);
-          }
+        if (sheet.dismiss_requested) {
+          drag_offset_.Set(sheet.offset);
+          sheet.dismiss_requested = false;
+          sheet.dismissed = sheet.dismiss && sheet.dismiss();
+        }
+        if (sheet.dismissed) {
+          // A handle dismissal changes the target after the layer tick. Start the exit on this release frame.
+          state_->Advance(frame);
         } else {
-          drag_offset_.AnimateTo(0.0F, bottom_sheet_drag_->settle);
+          if (frame.timestamp - last_drag_time_ >= 0.1) drag_offset_.Set(sheet.offset);
+          drag_offset_.AnimateTo(0.0F, sheet.settle);
         }
       }
     }
-    if (target_visible_ != state_->target_visible) {
-      target_visible_ = state_->target_visible;
-      progress_.AnimateTo(target_visible_ ? 1.0F : 0.0F, target_visible_ ? state_->enter : state_->exit);
-    }
-
-    auto& mounted = static_cast<detail::MountedNode&>(node);
-    const MotionAdvanceResult progress_result = progress_.Advance(frame);
-    const MotionAdvanceResult drag_result = bottom_sheet_drag_ ? drag_offset_.Advance(frame)
-                                                               : MotionAdvanceResult{};
-    const float progress = progress_.Value();
-    if (motion_.initial_scale != 1.0F) {
-      const float scale_value = motion_.initial_scale + (1.0F - motion_.initial_scale) * progress;
-      const Rect bounds = node.Bounds();
-      const Point origin{bounds.x + bounds.width * origin_.x, bounds.y + bounds.height * origin_.y};
-      const Transform2D scale{scale_value, 0.0F, 0.0F, scale_value};
-      mounted.presentation.local_transform =
-          detail::ComposeTransform(detail::AroundOriginTransform(scale, origin), mounted.presentation.local_transform);
-    }
-    if (slide_by_content_extent_ || motion_.slide_distance > 0.0F) {
-      const Rect bounds = node.Bounds();
-      float distance = motion_.slide_distance;
-      if (slide_by_content_extent_) {
-        distance = slide_direction_.x != 0.0F ? bounds.width : bounds.height;
-      }
-      const Point offset{
-          slide_direction_.x * distance * (1.0F - progress),
-          slide_direction_.y * distance * (1.0F - progress),
-      };
-      mounted.presentation.local_transform =
-          detail::ComposeTransform(detail::TranslationTransform(offset), mounted.presentation.local_transform);
-    }
-    if (bottom_sheet_drag_) {
-      bottom_sheet_drag_->visual_offset = drag_offset_.Value();
-      mounted.presentation.local_transform = detail::ComposeTransform(
-          detail::TranslationTransform({0.0F, bottom_sheet_drag_->visual_offset}),
-          mounted.presentation.local_transform
-      );
-    }
-    return {
-        progress_result.needs_frame || drag_result.needs_frame,
-        detail::EarliestWakeAfter(progress_result.wake_after, drag_result.wake_after),
-    };
+    const MotionAdvanceResult drag = drag_offset_.Advance(frame);
+    sheet.visual_offset = drag_offset_.Value();
+    state_->drag_fraction = height > 0.0F ? std::clamp(drag_offset_.Value() / height, 0.0F, 1.0F) : 0.0F;
+    const float offset = height * (1.0F - state_->Progress()) + drag_offset_.Value();
+    mounted.presentation.local_transform =
+        detail::ComposeTransform(detail::TranslationTransform({0.0F, offset}), mounted.presentation.local_transform);
+    return {drag.needs_frame, drag.wake_after};
   }
 
 private:
   std::shared_ptr<detail::LayerTransitionState> state_;
   std::shared_ptr<BottomSheetDragState> bottom_sheet_drag_;
-  PresentationMotion motion_;
-  Point slide_direction_;
   TransformOrigin origin_;
-  bool slide_by_content_extent_ = false;
-  MotionController progress_;
   MotionController drag_offset_;
   std::uint64_t drag_revision_ = 0;
-  bool initialized_ = false;
-  bool target_visible_ = false;
+  double last_drag_time_ = -1.0;
 };
 
 const detail::ModifierDescriptor& PresentationContentMotion::Descriptor() {
@@ -706,23 +726,16 @@ std::shared_ptr<detail::LayerTransitionState> PresentationTransition(
   if (!motion.has_value()) {
     return {};
   }
-  return std::make_shared<detail::LayerTransitionState>(detail::LayerTransitionState{
-      .target_visible = true,
-      .enter_on_mount = enter_on_mount,
-      .hidden_opacity = 0.0F,
-      .enter = motion->enter,
-      .exit = motion->exit,
-      .on_exit_complete = {},
-  });
+  auto state = std::make_shared<detail::LayerTransitionState>();
+  state->enter_on_mount = enter_on_mount;
+  state->motion = *motion;
+  return state;
 }
 
 void UpdatePresentationTransition(
     const std::shared_ptr<detail::LayerTransitionState>& transition, const std::optional<PresentationMotion>& recipe
 ) {
-  const auto motion = recipe.value_or(PresentationMotion{.enter = SnapSpec{}, .exit = SnapSpec{}});
-  transition->hidden_opacity = 0.0F;
-  transition->enter = motion.enter;
-  transition->exit = motion.exit;
+  transition->motion = recipe.value_or(PresentationMotion{});
 }
 
 CrossAxisAlignment ResolveCrossAlignment(HorizontalAlignment alignment) noexcept {
@@ -760,19 +773,12 @@ bool ValidSurfaceGeometry(const SurfaceStyle& surface) noexcept {
          (!surface.shadow || ValidShadow(*surface.shadow));
 }
 
-bool ValidMotion(const PresentationMotion& motion) noexcept {
-  return std::isfinite(motion.initial_scale) && motion.initial_scale > 0.0F && std::isfinite(motion.slide_distance) &&
-         motion.slide_distance >= 0.0F;
-}
-
 void ValidateToastStyle(const ToastStyle& style) {
   if (!ValidInsets(style.padding) || !ValidInsets(style.viewport_padding) || !ValidSurfaceGeometry(style.surface) ||
       !std::isfinite(style.minimum_height) || style.minimum_height < 0.0F ||
-      !std::isfinite(style.maximum_width) || style.maximum_width <= 0.0F ||
-      (style.motion.has_value() && !ValidMotion(*style.motion))) {
-    throw std::invalid_argument(
-        "HuxerUI toast geometry, shadow, and motion must be finite with positive maximum width and non-negative extents"
-    );
+      !std::isfinite(style.maximum_width) || style.maximum_width <= 0.0F) {
+    throw std::invalid_argument("HuxerUI toast geometry and shadow must be finite with positive maximum width "
+                                "and non-negative extents");
   }
 }
 
@@ -782,12 +788,9 @@ void ValidateSnackBarStyle(const SnackBarStyle& style) {
       style.content_spacing < 0.0F || !std::isfinite(style.minimum_height) || style.minimum_height < 0.0F ||
       !std::isfinite(style.maximum_width) || style.maximum_width <= 0.0F ||
       !std::isfinite(style.action_minimum_height) || style.action_minimum_height < 0.0F ||
-      !ValidCornerRadii(style.action_corner_radii) ||
-      (style.motion.has_value() && !ValidMotion(*style.motion))) {
-    throw std::invalid_argument(
-        "HuxerUI SnackBar geometry, shadow, and motion must be finite with positive maximum width and non-negative "
-        "extents"
-    );
+      !ValidCornerRadii(style.action_corner_radii)) {
+    throw std::invalid_argument("HuxerUI SnackBar geometry and shadow must be finite with positive maximum width "
+                                "and non-negative extents");
   }
 }
 
@@ -800,22 +803,17 @@ void ValidateDialogStyle(const DialogStyle& style) {
       !std::isfinite(style.minimum_action_height) || style.minimum_action_height < 0.0F ||
       !std::isfinite(style.minimum_width) || style.minimum_width < 0.0F || !std::isfinite(style.maximum_width) ||
       style.maximum_width <= 0.0F || style.minimum_width > style.maximum_width ||
-      !std::isfinite(style.viewport_margin) || style.viewport_margin < 0.0F ||
-      (style.motion.has_value() && !ValidMotion(*style.motion))) {
-    throw std::invalid_argument(
-        "HuxerUI dialog geometry, shadow, and motion must be finite with positive maximum width and non-negative "
-        "extents"
-    );
+      !std::isfinite(style.viewport_margin) || style.viewport_margin < 0.0F) {
+    throw std::invalid_argument("HuxerUI dialog geometry and shadow must be finite with positive maximum width "
+                                "and non-negative extents");
   }
 }
 
-std::shared_ptr<detail::LayerTransitionState> BottomSheetTransition(const BottomSheetStyle& style) {
-  return PresentationTransition(
-      PresentationMotion{
-          .enter = style.enter,
-          .exit = style.exit,
-      }
-  );
+PresentationMotion BottomSheetMotion(const BottomSheetStyle& style) {
+  return {
+      .enter = PresentationEffect{style.enter}.Opacity(style.hidden_opacity),
+      .exit = PresentationEffect{style.exit}.Opacity(style.hidden_opacity),
+  };
 }
 
 void ValidateBottomSheetStyle(const BottomSheetStyle& style) {
@@ -847,18 +845,6 @@ detail::LayerPlacement DialogLayerPlacement(const DialogStyle& style) {
   placement.kind = VerticalLayerPlacementKind(style.placement);
   placement.viewport_margin = style.viewport_margin;
   return placement;
-}
-
-Point VerticalSlideDirection(VerticalPlacement placement) noexcept {
-  switch (placement) {
-  case VerticalPlacement::Top:
-    return {0.0F, -1.0F};
-  case VerticalPlacement::Center:
-    return {};
-  case VerticalPlacement::Bottom:
-    return {0.0F, 1.0F};
-  }
-  return {};
 }
 
 TransformOrigin VerticalMotionOrigin(VerticalPlacement placement) noexcept {
@@ -952,14 +938,10 @@ ViewFactory SnackBarContent(
     if (!transition) {
       return result;
     }
-    return std::move(result).With(
-        PresentationContentMotion{
-            .state = transition,
-            .motion = style.motion.value_or(PresentationMotion{.enter = SnapSpec{}, .exit = SnapSpec{}}),
-            .slide_direction = {0.0F, 1.0F},
-            .origin = TransformOrigin{0.5F, 1.0F},
-        }
-    );
+    return std::move(result).With(PresentationContentMotion{
+        .state = transition,
+        .origin = TransformOrigin{0.5F, 1.0F},
+    });
   };
 }
 
@@ -979,17 +961,16 @@ ViewFactory AnimatedDialogContent(
           request_dismiss = std::move(request_dismiss)]() -> View {
     const auto style = ResolveDialogStyle(detail::CurrentEnvironment());
     ValidateDialogStyle(style);
-    if (transition) UpdatePresentationTransition(transition, style.motion);
+    if (transition) {
+      UpdatePresentationTransition(transition, style.motion);
+      transition->scrim_motion = style.scrim_motion;
+    }
     View result = Stack {content()};
     if (transition) {
-      result = std::move(result).With(
-          PresentationContentMotion{
-            .state = transition,
-            .motion = style.motion.value_or(PresentationMotion{.enter = SnapSpec{}, .exit = SnapSpec{}}),
-            .slide_direction = VerticalSlideDirection(style.placement),
-            .origin = VerticalMotionOrigin(style.placement),
-          }
-      );
+      result = std::move(result).With(PresentationContentMotion{
+          .state = transition,
+          .origin = VerticalMotionOrigin(style.placement)
+      });
     }
     result = std::move(result).With(detail::BuiltInSemantics{DialogOwnerSemantics()});
     if (request_dismiss) {
@@ -1015,9 +996,9 @@ ViewFactory BottomSheetContent(
           dismiss_on_cancel] {
     const auto style = ResolveBottomSheetStyle(detail::CurrentEnvironment());
     ValidateBottomSheetStyle(style);
-    transition->enter = style.enter;
-    transition->exit = style.exit;
-    drag->settle = style.enter;
+    transition->motion = BottomSheetMotion(style);
+    transition->scrim_motion = style.scrim_motion;
+    drag->settle = style.settle_motion.value_or(style.enter);
     std::vector<View> children;
     if (ShowsBottomSheetDragHandle(style)) {
       Frame handle_frame;
@@ -1048,14 +1029,6 @@ ViewFactory BottomSheetContent(
         PresentationContentMotion{
             .state = transition,
             .bottom_sheet_drag = drag,
-            .motion =
-                PresentationMotion{
-                    .enter = style.enter,
-                    .exit = style.exit,
-                },
-            .slide_direction = {0.0F, 1.0F},
-            .origin = TransformOrigin{0.5F, 1.0F},
-            .slide_by_content_extent = true,
         },
         detail::BuiltInSemantics{DialogOwnerSemantics()}
     );
@@ -1147,20 +1120,6 @@ float AnchorAlignmentOrigin(AnchorAlignment alignment) noexcept {
   return 0.0F;
 }
 
-Point AnchorMotionDirection(AnchorSide side) noexcept {
-  switch (side) {
-  case AnchorSide::Below:
-    return {0.0F, -1.0F};
-  case AnchorSide::Above:
-    return {0.0F, 1.0F};
-  case AnchorSide::Right:
-    return {-1.0F, 0.0F};
-  case AnchorSide::Left:
-    return {1.0F, 0.0F};
-  }
-  return {};
-}
-
 TransformOrigin AnchorMotionOrigin(AnchorPlacement placement) noexcept {
   const float alignment = AnchorAlignmentOrigin(placement.alignment);
   switch (placement.side) {
@@ -1176,8 +1135,8 @@ TransformOrigin AnchorMotionOrigin(AnchorPlacement placement) noexcept {
   return {};
 }
 
-detail::LayerPlacement
-AnchoredPlacement(Rect anchor, AnchorPlacement placement, float gap, float viewport_margin, Point offset) {
+detail::LayerPlacement AnchoredPlacement(Rect anchor, AnchorPlacement placement, float gap, float viewport_margin,
+                                         Point offset, bool constrain_to_anchor_side = false) {
   return detail::LayerPlacement{
       .kind = detail::LayerPlacementKind::Anchored,
       .anchor = anchor,
@@ -1186,6 +1145,7 @@ AnchoredPlacement(Rect anchor, AnchorPlacement placement, float gap, float viewp
       .gap = gap,
       .viewport_margin = viewport_margin,
       .offset = offset,
+      .constrain_to_anchor_side = constrain_to_anchor_side,
   };
 }
 
@@ -1213,31 +1173,19 @@ LayerOptions PopupLayerOptions(PopupOptions options) {
   };
 }
 
-void ValidatePopupStyle(const PopupStyle& style) {
-  if (style.motion.has_value() && !ValidMotion(*style.motion)) {
-    throw std::invalid_argument(
-        "HuxerUI popup motion must be finite with positive initial scale and non-negative slide");
-  }
-}
-
 ViewFactory AnimatedPopupContent(ViewFactory content, AnchorPlacement preferred_placement,
                                  std::shared_ptr<detail::LayerTransitionState> transition) {
   return [content = std::move(content), preferred_placement, transition = std::move(transition)]() -> View {
     const PopupStyle style = ResolvePopupStyle(detail::CurrentEnvironment());
-    ValidatePopupStyle(style);
     if (transition) {
       UpdatePresentationTransition(transition, style.motion);
     }
     View result = Stack {content()};
     if (transition) {
-      result = std::move(result).With(
-          PresentationContentMotion{
-              .state = transition,
-              .motion = style.motion.value_or(PresentationMotion{.enter = SnapSpec{}, .exit = SnapSpec{}}),
-              .slide_direction = AnchorMotionDirection(preferred_placement.side),
-              .origin = AnchorMotionOrigin(preferred_placement),
-          }
-      );
+      result = std::move(result).With(PresentationContentMotion{
+          .state = transition,
+          .origin = AnchorMotionOrigin(preferred_placement),
+      });
     }
     return result;
   };
@@ -1264,9 +1212,11 @@ void ValidateMenuStyle(const MenuStyle& style) {
       !std::isfinite(style.shortcut_spacing) || style.shortcut_spacing < 0.0F ||
       !std::isfinite(style.icon_size) || style.icon_size < 0.0F || !ValidInsets(style.separator_padding) ||
       !ValidInsets(style.content_padding) || !ValidInsets(style.item_padding) ||
-      !ValidSurfaceGeometry(style.surface) || !ValidCornerRadii(style.item_corner_radii) ||
-      (style.motion.has_value() && !ValidMotion(*style.motion))) {
-    throw std::invalid_argument("HuxerUI menu geometry, shadow, and motion must be finite and non-negative");
+      !ValidSurfaceGeometry(style.surface) || !ValidCornerRadii(style.item_corner_radii)) {
+    throw std::invalid_argument("HuxerUI menu geometry and shadow must be finite and non-negative");
+  }
+  if (style.maximum_height.has_value() && (!std::isfinite(*style.maximum_height) || *style.maximum_height <= 0.0F)) {
+    throw std::invalid_argument("HuxerUI menu maximum height must be finite and positive");
   }
 }
 
@@ -2042,23 +1992,17 @@ struct AnchoredPresentation : std::enable_shared_from_this<AnchoredPresentation>
     dismiss_handler = std::move(handler);
   }
 
-  LayerId AttachLayer(
-      LayerAnchorTarget target,
-      ViewFactory content,
-      AnchorPlacement preferred_placement,
-      float gap,
-      float viewport_margin,
-      Point offset,
-      bool retain_anchor_focus,
-      LayerOptions options,
-      std::shared_ptr<const Environment> environment,
-      std::shared_ptr<LayerTransitionState> transition = {},
-      std::shared_ptr<const SemanticModalGroupToken> semantic_modal_group = {}
-  ) {
+  LayerId AttachLayer(LayerAnchorTarget target, ViewFactory content, AnchorPlacement preferred_placement, float gap,
+                      float viewport_margin, Point offset, bool retain_anchor_focus, LayerOptions options,
+                      std::shared_ptr<const Environment> environment,
+                      std::shared_ptr<LayerTransitionState> transition = {},
+                      std::shared_ptr<const SemanticModalGroupToken> semantic_modal_group = {},
+                      bool constrain_to_anchor_side = false) {
     ValidateAnchoredOptions(gap, viewport_margin, offset);
     ValidateLayerAnchorTarget(target);
     const Rect anchor_bounds = ResolveTarget(target);
-    LayerPlacement placement = AnchoredPlacement(anchor_bounds, preferred_placement, gap, viewport_margin, offset);
+    LayerPlacement placement =
+        AnchoredPlacement(anchor_bounds, preferred_placement, gap, viewport_margin, offset, constrain_to_anchor_side);
     auto id = std::make_shared<LayerId>(0);
     if (!options.on_dismiss_request) {
       options.on_dismiss_request = [anchor = shared_from_this(), id] { anchor->Dismiss(*id); };
@@ -2139,13 +2083,22 @@ struct MenuChainSession : std::enable_shared_from_this<MenuChainSession> {
   }
 
   bool Navigate(const KeyEvent& event, std::size_t depth, const std::function<void()>& expand = {}) {
-    if (!navigate || event.modifiers != KeyModifiers{}) return false;
+    if (event.type != KeyEventType::Down || event.modifiers != KeyModifiers{}) return false;
+    if (event.key == Key::ArrowDown || event.key == Key::ArrowUp) {
+      if (const auto window = editing_window.lock()) {
+        window->MoveMenuFocus(event.key == Key::ArrowUp);
+        return true;
+      }
+      return false;
+    }
     if (event.key == Key::ArrowRight && expand) {
       if (!event.repeat) expand();
       return true;
     }
-    if (event.key == Key::ArrowLeft && depth != 0) return DismissFrom(depth);
-    return navigate(event);
+    if (event.key == Key::ArrowLeft && depth != 0) {
+      return !event.repeat ? DismissFrom(depth) : true;
+    }
+    return navigate && navigate(event);
   }
 
   // Layer semantics compare this token without depending on MenuChainSession or its operational menu state.
@@ -2223,6 +2176,98 @@ const ModifierDescriptor& MenuExpansionAction::Descriptor() {
   return ModifierDescriptorFor<MenuExpansionAction, MenuExpansionActionExtension>();
 }
 
+struct MenuScrollBehavior {
+  std::weak_ptr<MenuChainSession> chain;
+  std::size_t depth = 0;
+  EdgeInsets content_padding;
+
+  static const ModifierDescriptor& Descriptor();
+};
+
+class MenuScrollBehaviorExtension final : public NodeExtension {
+public:
+  MenuScrollBehaviorExtension(huxerui::ViewNode& node, const MenuScrollBehavior& modifier) {
+    Update(node, modifier);
+  }
+
+  void Update(huxerui::ViewNode&, const MenuScrollBehavior& modifier) {
+    chain_ = modifier.chain;
+    depth_ = modifier.depth;
+    content_padding_ = modifier.content_padding;
+  }
+
+  FrameResult OnFrame(huxerui::ViewNode& node, const FrameInfo&) override {
+    if (node.ChildCount() == 0) {
+      last_focused_identity_.reset();
+      return {};
+    }
+    const huxerui::ViewNode& column = node.ChildAt(0);
+    const huxerui::ViewNode* focused_item = nullptr;
+    for (std::size_t i = 0; i < column.ChildCount(); ++i) {
+      const huxerui::ViewNode& candidate = column.ChildAt(i);
+      if (candidate.Interaction().focused) {
+        focused_item = &candidate;
+        break;
+      }
+    }
+    if (!focused_item) {
+      last_focused_identity_.reset();
+      return {};
+    }
+    const std::uint64_t identity = static_cast<const MountedNode*>(focused_item)->identity;
+    const bool changed = last_focused_identity_ != identity;
+    last_focused_identity_ = identity;
+    if (!changed || !focused_item->Interaction().focus_visible) {
+      return {};
+    }
+
+    auto& mounted = static_cast<MountedNode&>(node);
+    const ScrollMetrics metrics = ResolveScrollMetrics(mounted, Axis::Vertical);
+    if (metrics.maximum_offset <= 0.0F || metrics.viewport_extent <= 0.0F) {
+      return {};
+    }
+    float top = focused_item->LayoutOffset().y;
+    float bottom = top + focused_item->LayoutSize().height;
+    if (top <= content_padding_.top + 0.5F) {
+      top = 0.0F;
+    }
+    if (bottom + content_padding_.bottom + 0.5F >= metrics.content_extent) {
+      bottom = metrics.content_extent;
+    }
+    float delta = 0.0F;
+    if (top < metrics.offset) {
+      delta = top - metrics.offset;
+    } else if (bottom > metrics.offset + metrics.viewport_extent) {
+      delta = bottom - (metrics.offset + metrics.viewport_extent);
+    }
+    if (delta != 0.0F) {
+      StopScrollNodeMotion(mounted, Axis::Vertical);
+      HUXERUI_DISCARD(ScrollNodeBy(mounted, Axis::Vertical, delta, ScrollSource::FocusReveal));
+      mounted.foreground_paint_dirty = true;
+    }
+    return {};
+  }
+
+  void OnScrollActivity(huxerui::ViewNode&, const ScrollActivity& activity) override {
+    if (activity.phase != ScrollPhase::Update || activity.delta == 0.0F) {
+      return;
+    }
+    if (const auto chain = chain_.lock(); chain && chain->levels.size() > depth_ + 1) {
+      chain->DismissFrom(depth_ + 1);
+    }
+  }
+
+private:
+  std::weak_ptr<MenuChainSession> chain_;
+  std::size_t depth_ = 0;
+  EdgeInsets content_padding_;
+  std::optional<std::uint64_t> last_focused_identity_;
+};
+
+const ModifierDescriptor& MenuScrollBehavior::Descriptor() {
+  return ModifierDescriptorFor<MenuScrollBehavior, MenuScrollBehaviorExtension>();
+}
+
 class BottomSheetService {
 public:
   explicit BottomSheetService(LayerController& layers) : layers_(layers) {}
@@ -2289,28 +2334,21 @@ public:
       std::shared_ptr<const Environment> environment
   );
 
-  LayerId Show(
-      const std::shared_ptr<AnchoredPresentation>& anchor,
-      LayerAnchorTarget target,
-      MenuEntries entries,
-      MenuOptions options,
-      std::shared_ptr<const Environment> environment,
-      std::function<bool(const KeyEvent&)> switch_heading,
-      std::optional<std::uint64_t> original_focus,
-      std::function<void()> on_close = {}
-  );
+  LayerId Show(const std::shared_ptr<AnchoredPresentation>& anchor, LayerAnchorTarget target, MenuEntries entries,
+               MenuOptions options, std::shared_ptr<const Environment> environment,
+               std::function<bool(const KeyEvent&)> switch_heading, std::optional<std::uint64_t> original_focus,
+               std::function<void()> on_close = {}, bool constrain_to_anchor_side = false);
 
 private:
-  LayerId ShowLevel(
-      const std::shared_ptr<AnchoredPresentation>& anchor,
-      LayerAnchorTarget target,
-      MenuEntries entries,
-      MenuOptions options,
-      std::shared_ptr<const Environment> environment,
-      const std::shared_ptr<MenuChainSession>& chain,
-      std::size_t depth,
-      bool submenu
-  );
+  struct ItemColumns {
+    bool icon = false;
+    bool indicator = false;
+  };
+
+  LayerId ShowLevel(const std::shared_ptr<AnchoredPresentation>& anchor, LayerAnchorTarget target, MenuEntries entries,
+                    MenuOptions options, std::shared_ptr<const Environment> environment,
+                    const std::shared_ptr<MenuChainSession>& chain, std::size_t depth, bool submenu,
+                    bool constrain_to_anchor_side = false);
 
   static void ValidateEntries(std::span<const MenuEntry> entries);
 
@@ -2319,6 +2357,7 @@ private:
   static View ItemView(
       MenuItem item,
       MenuEntries submenu_entries,
+      ItemColumns columns,
       const MenuStyle& style,
       const std::shared_ptr<MenuChainSession>& chain,
       std::size_t depth,
@@ -2327,15 +2366,10 @@ private:
 
   static View SeparatorView(const MenuStyle& style);
 
-  static View Surface(
-      const MenuEntries& entries,
-      std::span<const MenuEntry> items,
-      MenuStyle style,
-      std::optional<float> width,
-      const std::shared_ptr<MenuChainSession>& chain,
-      std::size_t depth,
-      std::function<bool()> request_dismiss
-  );
+  static View Surface(const MenuEntries& entries, std::span<const MenuEntry> items, MenuStyle style,
+                      std::optional<float> width, std::optional<float> max_height,
+                      const std::shared_ptr<MenuChainSession>& chain, std::size_t depth,
+                      std::function<bool()> request_dismiss);
 
   LayerController layers_;
 };
@@ -2472,16 +2506,11 @@ LayerId MenuService::Show(
               std::move(options), std::move(environment), {}, std::nullopt);
 }
 
-LayerId MenuService::Show(
-    const std::shared_ptr<AnchoredPresentation>& anchor,
-    LayerAnchorTarget target,
-    MenuEntries entries,
-    MenuOptions options,
-    std::shared_ptr<const Environment> environment,
-    std::function<bool(const KeyEvent&)> switch_heading,
-    std::optional<std::uint64_t> original_focus,
-    std::function<void()> on_close
-) {
+LayerId MenuService::Show(const std::shared_ptr<AnchoredPresentation>& anchor, LayerAnchorTarget target,
+                          MenuEntries entries, MenuOptions options, std::shared_ptr<const Environment> environment,
+                          std::function<bool(const KeyEvent&)> switch_heading,
+                          std::optional<std::uint64_t> original_focus, std::function<void()> on_close,
+                          bool constrain_to_anchor_side) {
   auto chain = std::make_shared<MenuChainSession>();
   const auto* value = FindEnvironmentValue(environment, typeid(WindowService));
   if (const auto* window = std::any_cast<std::shared_ptr<WindowService>>(value)) {
@@ -2496,39 +2525,29 @@ LayerId MenuService::Show(
   }
   chain->navigate = std::move(switch_heading);
   chain->on_close = std::move(on_close);
-  return ShowLevel(
-      anchor,
-      target,
-      std::move(entries),
-      std::move(options),
-      std::move(environment),
-      std::move(chain),
-      0,
-      false
-  );
+  return ShowLevel(anchor, target, std::move(entries), std::move(options), std::move(environment), std::move(chain), 0,
+                   false, constrain_to_anchor_side);
 }
 
-LayerId MenuService::ShowLevel(
-    const std::shared_ptr<AnchoredPresentation>& anchor,
-    LayerAnchorTarget target,
-    MenuEntries entries,
-    MenuOptions options,
-    std::shared_ptr<const Environment> environment,
-    const std::shared_ptr<MenuChainSession>& chain,
-    std::size_t depth,
-    bool submenu
-) {
+LayerId MenuService::ShowLevel(const std::shared_ptr<AnchoredPresentation>& anchor, LayerAnchorTarget target,
+                               MenuEntries entries, MenuOptions options, std::shared_ptr<const Environment> environment,
+                               const std::shared_ptr<MenuChainSession>& chain, std::size_t depth, bool submenu,
+                               bool constrain_to_anchor_side) {
   ValidateEntries(entries());
   const MenuStyle style = ResolveMenuStyle(environment);
   ValidateMenuStyle(style);
   if (options.width.has_value() && (!std::isfinite(*options.width) || *options.width <= 0.0F)) {
     throw std::invalid_argument("HuxerUI menu width must be finite and positive");
   }
+  if (options.max_height.has_value() && (!std::isfinite(*options.max_height) || *options.max_height <= 0.0F)) {
+    throw std::invalid_argument("HuxerUI menu max height must be finite and positive");
+  }
   const AnchorPlacement preferred_placement = options.placement;
   const float gap = options.gap;
   const float viewport_margin = options.viewport_margin;
   const Point offset = options.offset;
   const std::optional<float> width = options.width;
+  const std::optional<float> max_height = options.max_height;
   const bool dismissible = options.dismiss_on_cancel;
   const std::shared_ptr<detail::LayerTransitionState> transition = PresentationTransition(style.motion);
   if (submenu) {
@@ -2536,13 +2555,7 @@ LayerId MenuService::ShowLevel(
   }
   const LayerId attached = anchor->AttachLayer(
       target,
-      [entries = std::move(entries),
-       width,
-       chain,
-       depth,
-       preferred_placement,
-       transition,
-       dismissible,
+      [entries = std::move(entries), width, max_height, chain, depth, preferred_placement, transition, dismissible,
        anchor = std::weak_ptr<AnchoredPresentation>(anchor)]() -> View {
         const auto items = entries();
         if (items.empty()) {
@@ -2559,31 +2572,20 @@ LayerId MenuService::ShowLevel(
             return locked && locked->RequestDismissActive();
           };
         }
+        const std::optional<float> effective_max_height = max_height.has_value() ? max_height : style.maximum_height;
         View result = Stack {
-          Surface(entries, items, style, width, chain, depth, std::move(request_dismiss)),
+          Surface(entries, items, style, width, effective_max_height, chain, depth, std::move(request_dismiss)),
         };
         if (transition) {
-          result = std::move(result).With(
-              PresentationContentMotion{
-                .state = transition,
-                .motion = style.motion.value_or(PresentationMotion{.enter = SnapSpec{}, .exit = SnapSpec{}}),
-                .slide_direction = AnchorMotionDirection(preferred_placement.side),
-                .origin = AnchorMotionOrigin(preferred_placement),
-              }
-          );
+          result = std::move(result).With(PresentationContentMotion{
+              .state = transition,
+              .origin = AnchorMotionOrigin(preferred_placement),
+          });
         }
         return result;
       },
-      preferred_placement,
-      gap,
-      viewport_margin,
-      offset,
-      false,
-      MenuLayerOptions(std::move(options), submenu),
-      std::move(environment),
-      transition,
-      chain->semantic_modal_group
-  );
+      preferred_placement, gap, viewport_margin, offset, false, MenuLayerOptions(std::move(options), submenu),
+      std::move(environment), transition, chain->semantic_modal_group, constrain_to_anchor_side);
   chain->Register(depth, anchor, attached);
   return attached;
 }
@@ -2673,57 +2675,96 @@ std::string MenuShortcutLabel(Key key, KeyModifiers modifiers) {
 View MenuService::ItemView(
     MenuItem item,
     MenuEntries submenu_entries,
+    ItemColumns columns,
     const MenuStyle& style,
     const std::shared_ptr<MenuChainSession>& chain,
     std::size_t depth,
     std::size_t index
 ) {
-  Frame item_frame;
-  item_frame.min_height = style.minimum_item_height;
-  Frame icon_frame;
-  icon_frame.width = style.icon_size;
-  icon_frame.height = style.icon_size;
-
-  std::vector<View> content;
-  if (item.checked_.value_or(false)) {
-    content.push_back(Image(images::check).Fit(ImageFit::Contain).Tint(style.icon_tint).With(icon_frame));
-  }
-
+  const Frame icon_frame{.width = style.icon_size, .height = style.icon_size};
+  View icon;
   std::optional<detail::ResolvedImageAsset> resolved_icon;
   if (item.icon_.has_value()) {
     resolved_icon = detail::UseImageVariant(*item.icon_);
   }
   if (resolved_icon.has_value()) {
     if (auto* vector = std::get_if<VectorAsset>(&*resolved_icon)) {
-      content.push_back(
-          Image(std::move(*vector))
-              .Fit(ImageFit::Contain)
-              .Tint(item.icon_tint_.value_or(style.icon_tint))
-              .With(icon_frame)
-      );
+      icon = Image(std::move(*vector)).Fit(ImageFit::Contain).Tint(item.icon_tint_.value_or(style.icon_tint));
     } else {
       if (item.icon_tint_.has_value()) {
         throw std::invalid_argument("HuxerUI raster menu item icons do not support tint");
       }
-      content.push_back(std::visit([&](auto&& image) {
-        return Image(std::move(image)).Fit(ImageFit::Contain).With(icon_frame);
-      }, std::move(*resolved_icon)));
+      icon = std::visit([](auto&& image) { return Image(std::move(image)).Fit(ImageFit::Contain); },
+                        std::move(*resolved_icon));
     }
+  } else if (columns.icon) {
+    icon = Stack {};
+  }
+  if (icon) {
+    icon = std::move(icon).With(icon_frame, LayoutPriority{1.0F});
   }
 
   std::string label = UseString(std::move(item.label_));
   if (label.empty()) {
     throw std::invalid_argument("HuxerUI menu item label must not be empty");
   }
-  content.push_back(Text(label).With(Foreground{style.foreground}));
+  View item_view = Row {
+    std::move(icon),
+    Text(label).With(Foreground{style.foreground}),
+  }.With(Spacing{style.item_content_spacing}, CrossAlign{CrossAxisAlignment::Center});
 
-  const detail::BuiltInSemantics item_semantics{MenuEntrySemantics(label, item.checked_, index)};
+  View trailing;
+  float spacing = style.item_content_spacing;
+  if (item.shortcut_) {
+    const auto [key, modifiers] = *item.shortcut_;
+    auto shortcut = MenuShortcutLabel(key, modifiers);
+    if (!shortcut.empty()) {
+      const auto& theme = UseTheme();
+      const TextStyle shortcut_style{
+          Font::FromFamily(theme.typography.family, theme.typography.body_small),
+          style.shortcut_foreground,
+      };
+      trailing = Text(std::move(shortcut)).Style(shortcut_style);
+      spacing = style.shortcut_spacing;
+    }
+  }
+
+  if (columns.indicator) {
+    // Checks and arrows share the last column. Only a checkable submenu needs both slots.
+    const auto append = [&](View indicator) {
+      if (trailing) {
+        trailing = MenuItemLayout {
+          std::move(trailing),
+          std::move(indicator),
+        }.With(Spacing{style.item_content_spacing});
+      } else {
+        trailing = std::move(indicator);
+      }
+    };
+    if (item.checked_.value_or(false)) {
+      append(Image(images::check).Fit(ImageFit::Contain).Tint(style.icon_tint).With(icon_frame));
+    } else if (!submenu_entries || item.checked_.has_value()) {
+      append(Stack {}.With(icon_frame));
+    }
+    if (submenu_entries) {
+      append(Image(images::chevron_right).Fit(ImageFit::Contain).Tint(style.icon_tint).With(icon_frame));
+    }
+  }
+  if (trailing) {
+    item_view = MenuItemLayout {std::move(item_view), std::move(trailing)}.With(Spacing{spacing});
+  }
+  item_view = std::move(item_view).With(
+      Frame{.min_height = style.minimum_item_height},
+      Padding{style.item_padding},
+      Enabled{item.enabled_},
+      style.item_indication,
+      Focusable{},
+      detail::BuiltInSemantics{MenuEntrySemantics(label, item.checked_, index)}
+  );
 
   if (submenu_entries) {
     auto submenu = UseMenu();
     auto submenu_target = UseViewHandle();
-    Frame arrow_frame;
-    arrow_frame.width = style.icon_size;
     std::function<void()> expand = [submenu, submenu_target, entries = std::move(submenu_entries), chain, depth] {
       if (entries().empty()) return;
       MenuOptions options;
@@ -2743,19 +2784,9 @@ View MenuService::ItemView(
           true
       );
     };
-    return MenuItemLayout{
-        Row {std::move(content)}.With(Spacing{style.item_content_spacing}, CrossAlign{CrossAxisAlignment::Center}),
-        Image(images::chevron_right).Fit(ImageFit::Contain).Tint(style.icon_tint).With(arrow_frame),
-    }
+    return std::move(item_view)
         .With(
             submenu_target,
-            item_frame,
-            Padding{style.item_padding},
-            Spacing{style.item_content_spacing},
-            Enabled{item.enabled_},
-            style.item_indication,
-            Focusable{},
-            item_semantics,
             MenuExpansionAction{
                 .chain = chain,
                 .submenu_anchor = submenu.presentation_,
@@ -2770,42 +2801,15 @@ View MenuService::ItemView(
   }
 
   std::function<void()> action = std::get<std::function<void()>>(std::move(item.destination_));
-  View result = Row {std::move(content)}.With(Spacing{style.item_content_spacing}, CrossAlign{CrossAxisAlignment::Center});
-  if (item.shortcut_) {
-    const auto [key, modifiers] = *item.shortcut_;
-    auto shortcut = MenuShortcutLabel(key, modifiers);
-    if (!shortcut.empty()) {
-      const auto& theme = UseTheme();
-      const TextStyle shortcut_style{
-          Font::FromFamily(theme.typography.family, theme.typography.body_small),
-          style.shortcut_foreground,
-      };
-      result = MenuItemLayout {
-        std::move(result),
-        Text(std::move(shortcut)).Style(shortcut_style),
-      }.With(Spacing{style.shortcut_spacing});
-    }
-  }
-  View item_view = std::move(result)
-                       .With(
-                           item_frame,
-                           Padding{style.item_padding},
-                           Enabled{item.enabled_},
-                           style.item_indication,
-                           Focusable{},
-                           item_semantics
-                       )
-                       .On<ViewEvents::KeyDown>([chain, depth](const KeyEvent& event) {
-                         return chain->Navigate(event, depth);
-                       })
-                       .OnClick([chain, action = std::move(action)] {
-                         chain->DismissFrom(0);
-                         action();
-                       });
   if (style.item_corner_radii != CornerRadii{}) {
     item_view = std::move(item_view).With(CornerRadius{style.item_corner_radii});
   }
-  return item_view;
+  return std::move(item_view)
+      .On<ViewEvents::KeyDown>([chain, depth](const KeyEvent& event) { return chain->Navigate(event, depth); })
+      .OnClick([chain, action = std::move(action)] {
+        chain->DismissFrom(0);
+        action();
+      });
 }
 
 View MenuService::SeparatorView(const MenuStyle& style) {
@@ -2816,15 +2820,20 @@ View MenuService::SeparatorView(const MenuStyle& style) {
   }.With(Padding{style.separator_padding}, CrossAlign{CrossAxisAlignment::Stretch});
 }
 
-View MenuService::Surface(
-    const MenuEntries& entries,
-    std::span<const MenuEntry> items,
-    MenuStyle style,
-    std::optional<float> width,
-    const std::shared_ptr<MenuChainSession>& chain,
-    std::size_t depth,
-    std::function<bool()> request_dismiss
-) {
+View MenuService::Surface(const MenuEntries& entries, std::span<const MenuEntry> items, MenuStyle style,
+                          std::optional<float> width, std::optional<float> max_height,
+                          const std::shared_ptr<MenuChainSession>& chain, std::size_t depth,
+                          std::function<bool()> request_dismiss) {
+  ItemColumns columns;
+  for (const auto& entry : items) {
+    const auto* item = MenuBarModel::AsItem(entry);
+    if (!item) continue;
+    columns.icon |= item->icon_.has_value();
+    columns.indicator |= item->checked_.has_value() ||
+                         std::holds_alternative<std::vector<MenuEntry>>(item->destination_);
+    if (columns.icon && columns.indicator) break;
+  }
+
   std::vector<View> children;
   std::size_t item_index = 0;
   bool has_enabled_item = false;
@@ -2854,7 +2863,8 @@ View MenuService::Surface(
     MenuItem item = *source;
     PrepareEditingItem(item, *chain);
     has_enabled_item = has_enabled_item || item.enabled_;
-    children.push_back(ItemView(std::move(item), std::move(submenu_entries), style, chain, depth, item_index++));
+    children.push_back(ItemView(std::move(item), std::move(submenu_entries), columns, style, chain, depth, item_index));
+    ++item_index;
   }
 
   Frame surface_frame;
@@ -2863,18 +2873,23 @@ View MenuService::Surface(
   } else {
     surface_frame.min_width = style.minimum_width;
   }
-  View result = Column {std::move(children)}.With(
-      surface_frame,
-      Padding{style.content_padding},
-      CrossAlign{CrossAxisAlignment::Stretch},
-      style.surface,
-      ClipChildren{},
+  if (max_height.has_value()) {
+    surface_frame.max_height = *max_height;
+  }
+  // Keep content padding inside the scrolled Column so the ScrollView's content clip aligns with the rounded surface
+  // edges and item focus rings are not truncated by an inner rectangular padding clip.
+  View content = Column {std::move(children)}.With(
+      Padding{style.content_padding}, CrossAlign{CrossAxisAlignment::Stretch}
+  );
+  View result = ScrollView(std::move(content)).ScrollAxis(Axis::Vertical).With(
+      surface_frame, style.surface, ClipChildren{}, ScrollBar{},
+      MenuScrollBehavior{.chain = chain, .depth = depth, .content_padding = style.content_padding},
       detail::BuiltInSemantics{MenuContainerSemantics(item_index)}
   );
   if (request_dismiss) {
     result = std::move(result).With(DismissAction{std::move(request_dismiss)});
   }
-  if (chain->navigate && !has_enabled_item) {
+  if ((depth != 0 || chain->navigate) && !has_enabled_item) {
     // The menu still needs a keyboard target when every command is disabled.
     result = std::move(result).With(Focusable{}).On<ViewEvents::KeyDown>([chain, depth](const KeyEvent& event) {
       return chain->Navigate(event, depth);
@@ -2941,7 +2956,7 @@ public:
       return index < menus.size() ? MenuBarModel::Inspect(menus[index]).children : std::span<const MenuEntry>{};
     };
     service_->Show(presentation_, {.view = headings_[index]}, std::move(entries), std::move(options), environment_,
-                   std::move(navigate), original_focus_, [heading = open_heading_] { heading = std::nullopt; });
+                   std::move(navigate), original_focus_, [heading = open_heading_] { heading = std::nullopt; }, true);
     open_heading_ = index;
     return true;
   }
@@ -3401,14 +3416,7 @@ LayerId detail::ToastService::Show(
         if (!transition) {
           return result;
         }
-        return std::move(result).With(
-            PresentationContentMotion{
-                .state = transition,
-                .motion = style.motion.value_or(PresentationMotion{.enter = SnapSpec{}, .exit = SnapSpec{}}),
-                .slide_direction = VerticalSlideDirection(style.placement),
-                .origin = TransformOrigin{0.5F, 0.5F},
-            }
-        );
+        return std::move(result).With(PresentationContentMotion{.state = transition});
       },
       std::move(environment),
       std::move(placement),
@@ -3574,7 +3582,7 @@ std::shared_ptr<detail::LayerTransitionState> detail::DialogService::ReconcileTr
   if (!motion.has_value()) {
     return {};
   }
-  std::shared_ptr<detail::LayerTransitionState> transition = InternalAccess::Transition(layers_, id);
+  std::shared_ptr<detail::LayerTransitionState> transition = InternalAccess::LayerTransitionFor(layers_, id);
   if (transition) {
     UpdatePresentationTransition(transition, *motion);
     return transition;
@@ -3787,14 +3795,13 @@ LayerId detail::BottomSheetService::Show(
   }
   const BottomSheetStyle style = ResolveBottomSheetStyle(environment);
   ValidateBottomSheetStyle(style);
-  const std::shared_ptr<detail::LayerTransitionState> transition = BottomSheetTransition(style);
+  const std::shared_ptr<detail::LayerTransitionState> transition = PresentationTransition(BottomSheetMotion(style));
   const bool dismiss_on_cancel = options.dismiss_on_cancel;
   auto id_value = std::make_shared<LayerId>(0);
   auto request_dismiss = [layers = layers_, id_value] {
     return InternalAccess::RequestDismiss(layers, *id_value).handled;
   };
   auto drag = std::make_shared<BottomSheetDragState>();
-  drag->settle = style.enter;
   LayerOptions layer_options = BottomSheetLayerOptions(std::move(options), style.scrim);
   detail::LayerPlacement placement;
   placement.kind = detail::LayerPlacementKind::BottomCenter;
@@ -3924,7 +3931,6 @@ LayerId detail::PopupService::Show(const std::shared_ptr<detail::AnchoredPresent
     throw std::invalid_argument("HuxerUI popup content factory must not be empty");
   }
   const PopupStyle style = ResolvePopupStyle(environment);
-  ValidatePopupStyle(style);
   const AnchorPlacement preferred_placement = options.placement;
   const float gap = options.gap;
   const float viewport_margin = options.viewport_margin;
@@ -3956,7 +3962,6 @@ bool detail::PopupService::Update(const std::shared_ptr<detail::AnchoredPresenta
     throw std::invalid_argument("HuxerUI popup content factory must not be empty");
   }
   const PopupStyle style = ResolvePopupStyle(environment);
-  ValidatePopupStyle(style);
   if (!anchor || anchor->active_layer != id) {
     return false;
   }
@@ -3986,7 +3991,7 @@ detail::PopupService::ReconcileTransition(LayerId id, const std::optional<Presen
   if (!motion.has_value()) {
     return {};
   }
-  std::shared_ptr<detail::LayerTransitionState> transition = InternalAccess::Transition(layers_, id);
+  std::shared_ptr<detail::LayerTransitionState> transition = InternalAccess::LayerTransitionFor(layers_, id);
   if (transition) {
     UpdatePresentationTransition(transition, *motion);
     return transition;

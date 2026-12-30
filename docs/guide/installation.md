@@ -38,6 +38,34 @@ On Windows or Unix, open a new terminal after installation and verify the SDK:
 huxerui doctor
 ```
 
+## Release mirrors
+
+When GitHub Releases is slow or unreachable, install and update the SDK from an HTTPS releases mirror that serves `<mirror>/latest` (redirecting over HTTPS to `.../tag/v<version>`) and `<mirror>/download/v<version>/<archive>` (alongside `<archive>.sha256`). Every downloaded archive is still verified against its `.sha256` checksum.
+
+For users in mainland China, the official CNB mirror is available at `https://cnb.cool/HuxerUI/HuxerUI/-/releases`:
+
+```powershell
+irm https://cnb.cool/HuxerUI/HuxerUI/-/releases/latest/download/install.ps1 | iex
+```
+
+```bash
+curl -fsSL https://cnb.cool/HuxerUI/HuxerUI/-/releases/latest/download/install.sh | sh
+```
+
+You can also pass a mirror URL explicitly to the standalone installers (`-Mirror <url|default>` on Windows, `--mirror <url|default>` on macOS, Linux, and Android), set `HUXERUI_MIRROR=<url|default>` in the environment, or pass `--mirror <url|default>` to `huxerui sdk use` and `huxerui sdk update`:
+
+```powershell
+.\install.ps1 -Mirror https://cnb.cool/HuxerUI/HuxerUI/-/releases -Yes
+```
+
+```bash
+sh install.sh --mirror https://cnb.cool/HuxerUI/HuxerUI/-/releases --yes
+huxerui sdk update --mirror https://cnb.cool/HuxerUI/HuxerUI/-/releases
+huxerui sdk update --mirror default
+```
+
+Mirror selection resolves in priority order: `-Mirror` / `--mirror`, then `HUXERUI_MIRROR`, then the SDK's persisted `share/huxerui/sdk-mirror.txt`, and finally the upstream default (`https://github.com/HuxerUI/HuxerUI/releases`). Non-default mirror URLs configured by a mirror-hosted installer or passed via `-Mirror` / `--mirror` (without `--check`) are recorded in `share/huxerui/sdk-mirror.txt` so subsequent `huxerui sdk use` and `huxerui sdk update` runs reuse the mirror automatically; `HUXERUI_MIRROR` overrides only the current invocation without modifying persisted settings, and `--mirror default` clears the persisted mirror to return to GitHub Releases.
+
 ## Install from a downloaded release archive
 
 Each release SDK archive bundles its platform installer (`install.ps1` and `install.cmd` on Windows; `install.sh` on macOS, Linux, and Android). Extract the archive and run the bundled installer with no arguments to install into the default directory, pass a destination directory to install elsewhere, or pass `.` to register the extracted directory in place.
@@ -57,7 +85,7 @@ Extract `huxerui-sdk-<version>-windows-x86_64.zip` (or `huxerui-sdk-<version>-wi
 Extract `huxerui-sdk-<version>-<platform>-<arch>.tar.gz` and run:
 
 ```bash
-cd huxerui-sdk-0.8.0-macos-arm64
+cd huxerui-sdk-0.9.7-macos-arm64
 ./install.sh
 ./install.sh "$HOME/Environment/HuxerUI"
 ./install.sh .
@@ -69,16 +97,16 @@ Download the standalone installer before passing release-selection flags. Omitti
 
 ```powershell
 Invoke-WebRequest https://github.com/HuxerUI/HuxerUI/releases/latest/download/install.ps1 -OutFile install.ps1
-.\install.ps1 -Version 0.8.0 -Prefix D:\Environment\HuxerUI -Yes
+.\install.ps1 -Version 0.9.7 -Prefix D:\Environment\HuxerUI -Yes
 .\install.ps1 -Win7 -Prefix D:\Environment\HuxerUI-Win7 -Yes
-.\install.ps1 -Archive .\huxerui-sdk-0.8.0-windows-x86_64.zip -Yes
+.\install.ps1 -Archive .\huxerui-sdk-0.9.7-windows-x86_64.zip -Yes
 ```
 
 ```bash
 curl -fsSLO https://github.com/HuxerUI/HuxerUI/releases/latest/download/install.sh
-sh install.sh --version 0.8.0 --prefix "$HOME/Environment/HuxerUI" --yes
-sh install.sh --archive ./huxerui-sdk-0.8.0-linux-x86_64.tar.gz --yes
-sh install.sh --archive ./huxerui-sdk-0.8.0-android-arm64-v8a.tar.gz --yes
+sh install.sh --version 0.9.7 --prefix "$HOME/Environment/HuxerUI" --yes
+sh install.sh --archive ./huxerui-sdk-0.9.7-linux-x86_64.tar.gz --yes
+sh install.sh --archive ./huxerui-sdk-0.9.7-android-arm64-v8a.tar.gz --yes
 ```
 
 When using `-Archive` / `--archive`, place the matching `.sha256` file beside the archive. Both files must match the host platform and architecture.
@@ -89,14 +117,15 @@ Manage installed SDK versions from any directory (requires HuxerUI 0.4.0 or newe
 
 ```bash
 huxerui sdk list
-huxerui sdk use 0.8.0
+huxerui sdk use 0.9.7
 huxerui sdk update --check
 huxerui sdk update
+huxerui sdk update --mirror https://cnb.cool/HuxerUI/HuxerUI/-/releases
 ```
 
 - `sdk list` shows the original SDK and locally installed versions, marking the installer default with `*`.
 - `sdk use <version>` switches to an installed version offline, or prompts before downloading a missing version.
-- `sdk update` checks the latest stable GitHub release, prompts before switching, and keeps earlier versions. Pass `--check` to compare without downloading or switching.
+- `sdk update` checks the latest stable release from the active release source (GitHub Releases or the configured [release mirror](#release-mirrors)), prompts before switching, and keeps earlier versions. Pass `--check` to compare without downloading or switching, or `--mirror <url|default>` to override and persist the release source (`--check` does not modify persisted settings).
 
 Pass `--yes` to `sdk use` or `sdk update` to skip confirmation. Additional versions live under `<prefix>-versions/<version>`, and the running CLI must belong to the `HUXERUI_HOME` SDK. After switching, `HUXERUI_HOME` and `PATH` point to the chosen SDK in new terminals (on Unix, the existing shell profile is reused and printed, or you can reload the current shell with `. <profile> && hash -r`). To override the SDK for one command, see [Select an SDK for one invocation](getting-started.md#select-an-sdk-for-one-invocation).
 

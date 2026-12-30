@@ -93,6 +93,17 @@ std::string_view LineKey(std::string_view line) {
   return key;
 }
 
+/// The quoted string value of a `key = "value"` line, or empty.
+std::string_view LineStringValue(std::string_view line) {
+  const std::size_t equals = line.find('=');
+  const std::size_t open = equals == std::string_view::npos ? equals : line.find('"', equals + 1);
+  const std::size_t close = open == std::string_view::npos ? open : line.find('"', open + 1);
+  if (close == std::string_view::npos) {
+    return {};
+  }
+  return line.substr(open + 1, close - open - 1);
+}
+
 /// The string value that follows `"key":` at or after `from`, with JSON escapes resolved, and where it ended.
 std::pair<std::string, std::size_t> JsonStringAfter(std::string_view json, std::string_view key, std::size_t from,
                                                     std::size_t limit) {
@@ -232,10 +243,10 @@ std::string PackageFormat(std::string_view platform, std::string_view requested)
     return requested.empty() ? "appimage" : std::string(requested);
   }
   if (platform == "windows") {
-    return "setup";
+    return requested.empty() ? "setup" : std::string(requested);
   }
   if (platform == "macos") {
-    return "dmg";
+    return requested.empty() ? "dmg" : std::string(requested);
   }
   if (platform == "web") {
     return "web";
@@ -253,10 +264,70 @@ std::string PackageFormat(std::string_view platform, std::string_view requested)
                            "; no other format is produced in its place");
 }
 
+PackageMetadata ReadPackageMetadata(std::string_view manifest, std::string_view fallback) {
+  std::string name;
+  std::string display_name;
+  std::string version;
+  ForEachManifestLine(manifest, [&](std::string_view table, std::string_view line, bool header) {
+    if (header) {
+      return;
+    }
+    const std::string_view key = LineKey(line);
+    if (table == "package") {
+      if (key == "name" && name.empty()) {
+        name = LineStringValue(line);
+      } else if (key == "version" && version.empty()) {
+        version = LineStringValue(line);
+      }
+    } else if (table == "package.metadata.huxerui" && key == "name" && display_name.empty()) {
+      display_name = LineStringValue(line);
+    }
+  });
+  if (name.empty()) {
+    name = std::string(fallback);
+  }
+  if (display_name.empty()) {
+    display_name = name;
+  }
+  return {std::move(name), std::move(display_name), std::move(version)};
+}
+
+std::string PackageArchiveStem(std::string_view manifest, std::string_view fallback) {
+  const PackageMetadata metadata = ReadPackageMetadata(manifest, fallback);
+  std::string stem = metadata.version.empty() ? metadata.name : metadata.name + "-" + metadata.version;
+  if (stem.empty() || std::filesystem::path(stem).has_parent_path() || stem == "." || stem == "..") {
+    throw std::runtime_error("mcpp.toml declares an invalid package archive name");
+  }
+  return stem;
+}
+
+std::vector<ProcessCommand> PreparePackCommands(const CommandOptions& options, std::string_view format) {
+  if (options.platform != "windows" || format != "setup" ||
+      !std::filesystem::is_regular_file(options.project_root / "platform/windows/package/mcpp.toml.in")) {
+    return {};
+  }
+  // Configure first so the installer uses the framework resolved by this application.
+  ProcessCommand configure = BuildCommand(options);
+  configure.arguments.emplace_back("--configure-only");
+  ProcessCommand stage{"mcpp", {"pack", "--pkg-format", "dir", "--output", "installer-stage"},
+                       options.project_root / ".huxerui/installer"};
+  if (options.profile == "debug") {
+    stage.arguments.emplace_back("--dev");
+  }
+  return {std::move(configure), std::move(stage)};
+}
+
 ProcessCommand PackCommand(const CommandOptions& options, std::string_view format) {
-  std::vector<std::string> arguments{"pack", "--pkg-format", std::string(format), "--message-format", "json"};
+  const bool executable = format == "exe";
+  const bool macos_bundle_archive = options.platform == "macos" && (format == "dmg" || format == "zip");
+  const std::string_view packed_format = executable ? "dir" : (macos_bundle_archive ? "app" : format);
+  std::vector<std::string> arguments{"pack", "--pkg-format", std::string(packed_format), "--message-format", "json"};
   const std::vector<std::string> targets = TargetArguments(options);
   arguments.insert(arguments.end(), targets.begin(), targets.end());
+  if (executable) {
+    // An implicit static target selects musl. Pin the Windows ABI and stage the actual program.
+    arguments.insert(arguments.end(), {"--target", "x86_64-windows-msvc", "--mode", "static"});
+  }
   // mcpp packs the release profile by default, which is the contract's default for package.
   if (options.profile == "debug") {
     arguments.emplace_back("--dev");

@@ -90,10 +90,9 @@ permissions:
   contents: read
 
 env:
-  MCPP_VERSION: '2026.12.13.2'
-  # Pin xlings to the last release compatible with MCPP_VERSION: xlings 2026.12.17.1 breaks `xlings self init`
-  # inside mcpp 2026.12.13.2's sandbox on Windows and macOS. Bump alongside MCPP_VERSION once verified.
-  XLINGS_VERSION: '2026.12.5.3'
+  # Remove the explicit index updates once mcpp-community/mcpp#1127 is fixed.
+  MCPP_VERSION: '2026.12.22.3'
+  XLINGS_VERSION: '2026.12.22.2'
   XLINGS_NON_INTERACTIVE: '1'
 
 defaults:
@@ -231,7 +230,7 @@ jobs:
         uses: mymindstorm/setup-emsdk@v14
         with:
           version: ${{ needs.plan.outputs.emscripten }}
-          actions-cache-folder: ../emsdk-cache
+          actions-cache-folder: emsdk-cache
           cache-key: conformance-emsdk-${{ needs.plan.outputs.emscripten }}-${{ runner.os }}-${{ runner.arch }}
 
       # The NDK the HuxerUI CLI and its Android shell pin; an older one lacks parts of the C++20 library.
@@ -269,7 +268,7 @@ jobs:
 
       # Every CMake build of a row -- each project's, and each `huxerui package` the CLI starts -- compiles the same
       # framework; ccache reuses its objects across build directories at any depth and across runs (including
-      # Emscripten's `emcc`/`em++`, whose install path stays fixed in `../emsdk-cache`).
+      # Emscripten's `emcc`/`em++`, whose install path stays fixed in `emsdk-cache`).
       - name: Use a compiler cache
         if: matrix.integration == 'cmake' && matrix.row.host != 'windows'
         run: |
@@ -347,10 +346,14 @@ jobs:
 
       - name: Install the pinned mcpp
         if: matrix.integration == 'mcpp'
-        uses: mcpp-community/setup-mcpp@5c65c7d7258af3182188eda8aa070269475e3f32 # v1.0.1
+        uses: mcpp-community/setup-mcpp@6906c28cdff9d0480031b53ff335534af26ca352 # v1.1.0
         with:
           version: ${{ env.MCPP_VERSION }}
           xlings-version: ${{ env.XLINGS_VERSION }}
+
+      - name: Update the mcpp package index
+        if: matrix.integration == 'mcpp'
+        run: mcpp index update
 
       # The Android package comes from the Gradle shell for every integration; the Android Gradle plugin runs on
       # JDK 17, which not every runner image selects by default.
@@ -603,7 +606,7 @@ jobs:
         uses: mymindstorm/setup-emsdk@v14
         with:
           version: ${{ needs.plan.outputs.emscripten }}
-          actions-cache-folder: ../emsdk-cache
+          actions-cache-folder: emsdk-cache
           cache-key: conformance-emsdk-${{ needs.plan.outputs.emscripten }}-${{ runner.os }}-${{ runner.arch }}
 
       - name: Install the Android NDK
@@ -659,10 +662,14 @@ jobs:
 
       - name: Install the pinned mcpp
         if: matrix.integration == 'mcpp'
-        uses: mcpp-community/setup-mcpp@5c65c7d7258af3182188eda8aa070269475e3f32 # v1.0.1
+        uses: mcpp-community/setup-mcpp@6906c28cdff9d0480031b53ff335534af26ca352 # v1.1.0
         with:
           version: ${{ env.MCPP_VERSION }}
           xlings-version: ${{ env.XLINGS_VERSION }}
+
+      - name: Update the mcpp package index
+        if: matrix.integration == 'mcpp'
+        run: mcpp index update
 
       - name: Build the CMake host tools
         if: matrix.integration == 'cmake'
@@ -741,7 +748,7 @@ jobs:
         uses: mymindstorm/setup-emsdk@v14
         with:
           version: ${{ needs.plan.outputs.emscripten }}
-          actions-cache-folder: ../emsdk-cache
+          actions-cache-folder: emsdk-cache
           cache-key: conformance-emsdk-${{ needs.plan.outputs.emscripten }}-${{ runner.os }}-${{ runner.arch }}
 
       # The NDK the HuxerUI CLI and its Android shell pin; an older one lacks parts of the C++20 library.
@@ -825,10 +832,14 @@ jobs:
 
       - name: Install the pinned mcpp
         if: matrix.integration == 'mcpp'
-        uses: mcpp-community/setup-mcpp@5c65c7d7258af3182188eda8aa070269475e3f32 # v1.0.1
+        uses: mcpp-community/setup-mcpp@6906c28cdff9d0480031b53ff335534af26ca352 # v1.1.0
         with:
           version: ${{ env.MCPP_VERSION }}
           xlings-version: ${{ env.XLINGS_VERSION }}
+
+      - name: Update the mcpp package index
+        if: matrix.integration == 'mcpp'
+        run: mcpp index update
 
       # The Android package comes from the Gradle shell for every integration; the Android Gradle plugin runs on
       # JDK 17, which not every runner image selects by default.

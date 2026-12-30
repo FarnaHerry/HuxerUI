@@ -135,6 +135,33 @@ bool HasMultipleButtons(PointerButton buttons) noexcept {
   return std::popcount(static_cast<std::uint32_t>(buttons)) > 1;
 }
 
+bool ResolveScrollRoute(MountedNode& root, const ScrollInputSession& session,
+                        std::vector<MountedNode*>* route = nullptr) {
+  // Follow identities only within their recorded parent. Sibling order can change between input packets.
+  if (route) route->reserve(session.path.size());
+  MountedNode* node = nullptr;
+  for (const auto identity : session.path) {
+    if (!node) {
+      node = &root;
+    } else {
+      const auto child = std::ranges::find(node->children, identity, &MountedNode::identity);
+      if (child == node->children.end()) return false;
+      node = child->get();
+    }
+    if (node->identity != identity || !node->participates_in_layout || !node->local_enabled ||
+        node->exclude_input || !node->pointer_events_enabled) return false;
+    if (identity == session.handler && !HasEventBinding<ViewEvents::ScrollInput>(node->event_bindings)) return false;
+    if (route) route->push_back(node);
+  }
+  return node && (node->identity == session.handler || IsScrollContainer(*node));
+}
+
+std::span<MountedNode* const> ScrollRouteTo(std::span<MountedNode* const> route, std::uint64_t target) {
+  const auto end = std::ranges::find(route, target, &MountedNode::identity);
+  if (end == route.end()) return {};
+  return route.first(static_cast<std::size_t>(end - route.begin()) + 1);
+}
+
 bool IsValidTransformPhase(TransformInputPhase phase) noexcept {
   switch (phase) {
   case TransformInputPhase::Begin:
@@ -606,6 +633,246 @@ void detail::PointerInteraction::CancelPointerTarget(PointerSession& session, co
   runtime_state_.owner_.RequestFrame();
 }
 
+detail::WindowDrag::WindowDrag(const std::shared_ptr<UiExecutionState>& source, const DragDropSession& drag,
+                              const DragSourceCapability& capability, std::shared_ptr<const Environment> environment)
+    : source_(source), drag_(drag.drag), payload_type_(drag.payload_type), payload_(drag.payload),
+      offer_(capability.offer), preview_(capability.preview), environment_(std::move(environment)),
+      grab_offset_(drag.preview_grab_offset),
+      can_cross_windows_(capability.scope == DragDropScope::Application &&
+                         drag_.device_kind == PointerDeviceKind::Mouse) {}
+
+const TransferItem* detail::WindowDrag::PendingContent(UiWindow& window, std::int64_t pointer_id) {
+  if (!window.IsInitialized()) return nullptr;
+  const auto& sessions = window.state_->pointer_->pointer_sessions_;
+  const auto found = sessions.find(pointer_id);
+  if (found == sessions.end() || found->second.quarantined) return nullptr;
+  for (const auto& item : found->second.recognitions) {
+    const auto* source = std::get_if<DragSourceRecognitionState>(&item.state);
+    if (item.active && source) return source->source.offer ? source->source.offer->Content() : nullptr;
+  }
+  return nullptr;
+}
+
+std::shared_ptr<detail::WindowDrag> detail::WindowDrag::Lift(UiWindow& window, std::int64_t pointer_id) {
+  if (!window.IsInitialized()) return {};
+  auto& state = *window.state_;
+  ExecutionGuard guard(state.execution_);
+  auto& pointer = *state.pointer_;
+  auto found = pointer.pointer_sessions_.find(pointer_id);
+  if (found == pointer.pointer_sessions_.end() || found->second.quarantined) return {};
+  auto& session = found->second;
+  if (!session.owner) {
+    // A system long press may precede the movement threshold. Respect an outstanding explicit delay.
+    for (std::size_t i = 0; i < session.recognitions.size(); ++i) {
+      auto& item = session.recognitions[i];
+      auto* source = std::get_if<DragSourceRecognitionState>(&item.state);
+      if (!item.active || !source) continue;
+      if (!source->source.offer || !source->recognizer ||
+          source->recognizer->Deadline().value_or(0) > window.Now()) return {};
+      const PointerEvent event{PointerEventType::Move, pointer_id, session.last_position, session.device_kind};
+      if (!pointer.AcceptPointerRecognition(session, i, event)) return {};
+      break;
+    }
+  }
+  const auto owner = RecognitionOwnerIndex(session);
+  if (!owner || !session.drag_drop || session.drag_drop->window_drag) return {};
+  const auto& source = std::get<DragSourceRecognitionState>(session.recognitions[*owner].state);
+  if (!source.source.offer) return {};
+  auto& drag = *session.drag_drop;
+  auto transport = std::shared_ptr<WindowDrag>(
+      new WindowDrag(state.execution_->ui.lock(), drag, source.source, source.environment));
+  transport->lifted_ = true;
+  transport->receiver_ = transport->source_;
+  transport->position_ = drag.drag.window_position;
+  transport->target_ = std::exchange(drag.target, {});
+  transport->preview_layer_ = std::exchange(drag.preview_layer, {});
+  pointer.incoming_drag_ = transport;
+  drag.window_drag = transport;
+  return transport;
+}
+
+bool detail::WindowDrag::Active() const noexcept {
+  const auto source = source_.lock();
+  return active_ && !dropped_ && source && source->ui_window && source->ui_window->IsInitialized() &&
+         source->ui_window->state_->application_->phase == ApplicationRuntimeState::Phase::Running;
+}
+
+bool detail::WindowDrag::Move(UiWindow& window, Point position) {
+  try {
+    const bool accepted = UpdateReceiver(window, position, true);
+    if (accepted) window.RequestFrame();
+    return accepted;
+  } catch (...) {
+    CancelAfterFailure();
+    throw;
+  }
+}
+
+void detail::WindowDrag::Leave(UiWindow& window) {
+  const auto receiver = receiver_.lock();
+  if (receiver && receiver->ui_window == &window) {
+    try {
+      ExitReceiver(true);
+    } catch (...) {
+      CancelAfterFailure();
+      throw;
+    }
+  }
+}
+
+bool detail::WindowDrag::Drop(UiWindow& window, Point position) {
+  if (!Active() || !window.IsInitialized()) return false;
+  ExecutionGuard guard(window.state_->execution_);
+  try {
+    if (!UpdateReceiver(window, position, false)) return false;
+    const auto target = *target_;
+    const auto& root = window.state_->mounted_root_;
+    if (!root || !target.dispatch.dropped || !FindExtension(*root, target.extension)) return false;
+    dropped_ = true;
+    ExitReceiver(false);
+    Dispatch(window, target, target.dispatch.dropped);
+    return true;
+  } catch (...) {
+    dropped_ = false;
+    CancelAfterFailure();
+    throw;
+  }
+}
+
+void detail::WindowDrag::Finish(bool canceled, bool released_outside_application) {
+  if (!std::exchange(active_, false)) return;
+  cancel_platform_ = {};
+  const auto source = source_.lock();
+  try {
+    ExitReceiver(true);
+  } catch (...) {
+    if (source && source->ui_window && source->ui_window->IsInitialized()) {
+      try { source->ui_window->state_->pointer_->CompleteWindowDrag(*this, true); } catch (...) {}
+    }
+    throw;
+  }
+  if (source && source->ui_window && source->ui_window->IsInitialized()) {
+    source->ui_window->state_->pointer_->CompleteWindowDrag(*this, canceled && !dropped_, released_outside_application);
+  }
+}
+
+void detail::WindowDrag::FinishCopy() {
+  if (Active() && offer_) {
+    dropped_externally_ = true;
+    dropped_ = true;
+  }
+  Finish(false);
+}
+
+void detail::WindowDrag::SetPlatformCancel(std::function<void()> cancel) {
+  cancel_platform_ = std::move(cancel);
+}
+
+bool detail::WindowDrag::UpdateReceiver(UiWindow& window, Point position, bool moved) {
+  if (!Active() || !window.IsInitialized() || !std::isfinite(position.x) || !std::isfinite(position.y)) return false;
+  const auto source = source_.lock();
+  auto& state = *window.state_;
+  // A system offer may have started transport even for a window-local source.
+  if ((!can_cross_windows_ && source->ui_window != &window) ||
+      source->ui_window->state_->application_ != state.application_) return false;
+  ExecutionGuard guard(state.execution_);
+  const auto receiver = state.execution_->ui.lock();
+  if (receiver_.lock() != receiver) {
+    ExitReceiver(true);
+    if (!Active() || !window.IsInitialized()) return false;
+    if (const auto previous = state.pointer_->incoming_drag_.lock(); previous && previous.get() != this) {
+      previous->ExitReceiver(true);
+      if (!Active() || !window.IsInitialized()) return false;
+    }
+    receiver_ = receiver;
+    state.pointer_->incoming_drag_ = shared_from_this();
+    if (preview_) {
+      preview_layer_ = InternalAccess::AttachCaptured(
+          state.layer_controller_,
+          LayerOptions{.level = LayerLevel::Notification, .pointer_policy = LayerPointerPolicy::PassThrough},
+          [preview = preview_] {
+            return preview().With(Semantics{.descendants = SemanticDescendantPolicy::Exclude, .hidden = true});
+          },
+          environment_, DragPreviewPlacement(position, grab_offset_)
+      );
+    }
+  }
+  position_ = position;
+  if (moved && preview_layer_) {
+    InternalAccess::UpdatePlacement(state.layer_controller_, *preview_layer_,
+                                   DragPreviewPlacement(position, grab_offset_));
+  }
+  const auto next = window.HitTestPlatformView(position) ? std::nullopt :
+      state.pointer_->ResolveDropTarget(payload_type_, payload_.get(), position, source->ui_window != &window);
+  if (!Active() || !window.IsInitialized() || receiver_.lock() != receiver) return false;
+  if (target_ != next) {
+    const auto previous = std::exchange(target_, std::nullopt);
+    if (previous) Dispatch(window, *previous, previous->dispatch.exited);
+    if (!Active() || !window.IsInitialized() || receiver_.lock() != receiver) return false;
+    target_ = next;
+    if (next) Dispatch(window, *next, next->dispatch.entered);
+  } else if (next && moved) {
+    Dispatch(window, *next, next->dispatch.moved);
+  }
+  return Active() && window.IsInitialized() && receiver_.lock() == receiver && target_.has_value();
+}
+
+void detail::WindowDrag::Advance(const FrameInfo& frame) {
+  const auto receiver = receiver_.lock();
+  if (!receiver || !receiver->ui_window) return;
+  auto& window = *receiver->ui_window;
+  try {
+    if (UpdateReceiver(window, position_, false)) {
+      AutoScrollDropTarget(window, window.state_->mounted_root_, target_->extension.node_identity, position_, frame);
+    }
+  } catch (...) {
+    CancelAfterFailure();
+    throw;
+  }
+}
+
+void detail::WindowDrag::Dispatch(UiWindow& window, const ActiveDropTarget& target, DropTargetDispatch::Function fn) {
+  const auto& root = window.state_->mounted_root_;
+  if (!fn || !root || !FindExtension(*root, target.extension)) return;
+  if (const auto* node = FindNode(*root, target.extension.node_identity)) {
+    const InteractionOriginScope origin(window.state_->current_interaction_origin_, position_, true);
+    DragEvent receiver_drag = drag_;
+    receiver_drag.window_position = position_;
+    fn(node->event_bindings, payload_.get(), LocalDropEvent(*node, receiver_drag));
+  }
+}
+
+void detail::WindowDrag::ExitReceiver(bool notify) {
+  auto receiver = receiver_.lock();
+  receiver_.reset();
+  auto target = std::exchange(target_, std::nullopt);
+  auto preview = std::exchange(preview_layer_, std::nullopt);
+  if (!receiver || !receiver->ui_window) return;
+  auto& window = *receiver->ui_window;
+  auto& state = *window.state_;
+  if (!state.pointer_) return;
+  if (state.pointer_->incoming_drag_.lock().get() == this) state.pointer_->incoming_drag_.reset();
+  if (preview) state.layer_controller_.Dismiss(*preview);
+  if (notify && target && window.IsInitialized()) {
+    ExecutionGuard guard(state.execution_);
+    Dispatch(window, *target, target->dispatch.exited);
+  }
+}
+
+void detail::WindowDrag::Cancel() noexcept {
+  if (!std::exchange(active_, false)) return;
+  auto cancel = std::exchange(cancel_platform_, {});
+  try { ExitReceiver(true); } catch (...) {}
+  if (cancel && !dropped_) cancel();
+}
+
+void detail::WindowDrag::CancelAfterFailure() noexcept {
+  const auto source = source_.lock();
+  Cancel();
+  if (source && source->ui_window && source->ui_window->IsInitialized()) {
+    try { source->ui_window->state_->pointer_->CompleteWindowDrag(*this, true); } catch (...) {}
+  }
+}
 
 std::optional<ActiveDropTarget> detail::PointerInteraction::ResolveDropTarget(
     std::type_index type, const void* payload, Point window_position, bool cross_window
@@ -640,251 +907,6 @@ std::optional<ActiveDropTarget> detail::PointerInteraction::ResolveDropTarget(
   return std::nullopt;
 }
 
-WindowDrag::WindowDrag(UiWindow& source, const DragSourceRecognitionState& recognition, const DragDropSession& session)
-    : source_(source.state_->ui_execution_), source_event_(session.drag), payload_type_(session.payload_type),
-      payload_(session.payload), preview_(recognition.source.preview), environment_(recognition.environment),
-      preview_grab_offset_(session.preview_grab_offset) {}
-
-bool WindowDrag::Active() const {
-  const auto source = source_.lock();
-  if (!active_ || !source || !source->ui_window || !source->ui_window->IsInitialized()) return false;
-  auto& state = *source->ui_window->state_;
-  state.application_->RequireThread();
-  const auto found = state.pointer_->pointer_sessions_.find(source_event_.pointer_id);
-  return found != state.pointer_->pointer_sessions_.end() && !found->second.quarantined &&
-         found->second.drag_drop && found->second.drag_drop->window_drag.get() == this;
-}
-
-void WindowDrag::SetNativeCancel(std::function<void()> cancel) {
-  cancel_native_ = std::move(cancel);
-}
-
-void WindowDrag::SetPlatformCancel(std::function<void()> cancel) {
-  SetNativeCancel(std::move(cancel));
-}
-
-void WindowDrag::Cancel() noexcept {
-  if (!std::exchange(active_, false)) return;
-  auto cancel = std::exchange(cancel_native_, {});
-  try { ExitReceiver(true); } catch (...) {}
-  if (cancel && !dropped_) cancel();
-}
-
-void WindowDrag::Dispatch(UiWindow& window, const ActiveDropTarget& target,
-                          DropTargetDispatch::Function function, Point position) {
-  if (!window.IsInitialized() || !function) return;
-  auto& state = *window.state_;
-  ExecutionGuard guard(state.execution_);
-  MountedNode* node = FindNode(*state.mounted_root_, target.extension.node_identity);
-  if (!node || !FindExtension(*state.mounted_root_, target.extension)) return;
-  DragEvent local = source_event_;
-  local.window_position = position;
-  const auto payload = payload_;
-  function(node->event_bindings, payload.get(), LocalDropEvent(*node, local));
-}
-
-void WindowDrag::Exit() {
-  ExitReceiver(true);
-}
-
-void WindowDrag::ExitReceiver(bool notify) {
-  const auto receiver = receiver_.lock();
-  const auto previous = std::exchange(target_, std::nullopt);
-  const auto preview = std::exchange(preview_layer_, std::nullopt);
-  const Point position = position_;
-  receiver_.reset();
-  if (!receiver || !receiver->ui_window || !receiver->ui_window->IsInitialized()) return;
-  UiWindow& window = *receiver->ui_window;
-  ExecutionGuard guard(window.state_->execution_);
-  if (preview) window.state_->layer_controller_.Dismiss(*preview);
-  if (!notify || !previous) return;
-  const auto source = source_.lock();
-  if (source && source->ui_window && !source->ui_window->IsInitialized()) {
-    // Retiring a source must not re-enter application code before its mounted-tree teardown is complete.
-    window.state_->application_->Post(
-        [weak = std::weak_ptr<UiExecutionState>(receiver), target = *previous, payload = payload_,
-         event = source_event_, position]() mutable {
-          const auto receiver = weak.lock();
-          if (!receiver || !receiver->ui_window || !receiver->ui_window->IsInitialized()) return;
-          UiWindow& window = *receiver->ui_window;
-          ExecutionGuard guard(window.state_->execution_);
-          auto& root = window.state_->mounted_root_;
-          MountedNode* node = FindNode(*root, target.extension.node_identity);
-          if (!node || !FindExtension(*root, target.extension) || !target.dispatch.exited) return;
-          event.window_position = position;
-          target.dispatch.exited(node->event_bindings, payload.get(), LocalDropEvent(*node, event));
-        }
-    );
-    return;
-  }
-  Dispatch(window, *previous, previous->dispatch.exited, position);
-}
-
-void WindowDrag::Close() {
-  active_ = false;
-  auto cancel = std::exchange(cancel_native_, {});
-  try {
-    Exit();
-  } catch (...) {
-    preview_ = {};
-    environment_.reset();
-    payload_.reset();
-    if (cancel) cancel();
-    throw;
-  }
-  preview_ = {};
-  environment_.reset();
-  payload_.reset();
-  if (cancel) cancel();
-}
-
-bool WindowDrag::Move(UiWindow& window, Point position, bool moved) {
-  if (!Active() || dropped_ || !window.IsInitialized()) return false;
-  const auto source = source_.lock();
-  if (source->ui_window->state_->application_ != window.state_->application_ ||
-      !std::isfinite(position.x) || !std::isfinite(position.y)) return false;
-  const auto blocked = window.state_->application_->window_blocked_state.find(&window);
-  if (blocked != window.state_->application_->window_blocked_state.end() && blocked->second.second) {
-    Leave(window);
-    return false;
-  }
-  try {
-    const auto receiver = receiver_.lock();
-    if (!receiver || receiver->ui_window != &window) {
-      Exit();
-      if (!Active() || !window.IsInitialized()) return false;
-      receiver_ = window.state_->ui_execution_;
-      auto& incoming = window.state_->pointer_->incoming_drags_;
-      std::erase_if(incoming, [](const auto& weak) { return weak.expired(); });
-      if (std::ranges::none_of(incoming, [this](const auto& weak) { return weak.lock().get() == this; })) {
-        incoming.push_back(weak_from_this());
-      }
-      if (preview_) {
-        const auto preview = preview_;
-        preview_layer_ = InternalAccess::AttachCaptured(
-            window.state_->layer_controller_,
-            LayerOptions{.level = LayerLevel::Notification, .pointer_policy = LayerPointerPolicy::PassThrough},
-            [preview] {
-              return preview().With(Semantics{.descendants = SemanticDescendantPolicy::Exclude, .hidden = true});
-            },
-            environment_, DragPreviewPlacement(position, preview_grab_offset_)
-        );
-      }
-    }
-    position_ = position;
-    Refresh(moved);
-    if (window.IsInitialized()) window.RequestFrame();
-    return Active() && target_.has_value();
-  } catch (...) {
-    try { Finish(true); } catch (...) {}
-    throw;
-  }
-}
-
-void WindowDrag::Leave(UiWindow& window) {
-  const auto receiver = receiver_.lock();
-  if (!receiver || receiver->ui_window != &window) {
-    return;
-  }
-  try {
-    Exit();
-  } catch (...) {
-    try {
-      Finish(true);
-    } catch (...) {
-    }
-    throw;
-  }
-}
-
-void WindowDrag::Refresh(bool moved, const FrameInfo* frame) {
-  const auto receiver = receiver_.lock();
-  const auto source = source_.lock();
-  if (!Active() || dropped_ || !receiver || !receiver->ui_window || !receiver->ui_window->IsInitialized()) return;
-  UiWindow& window = *receiver->ui_window;
-  auto& state = *window.state_;
-  ExecutionGuard guard(state.execution_);
-  const auto blocked = state.application_->window_blocked_state.find(&window);
-  if (blocked != state.application_->window_blocked_state.end() && blocked->second.second) {
-    Exit();
-    return;
-  }
-  const auto next = window.HitTestPlatformView(position_)
-                        ? std::nullopt
-                        : state.pointer_->ResolveDropTarget(payload_type_, payload_.get(), position_,
-                                                            source->ui_window != &window);
-  const auto previous = std::exchange(target_, std::nullopt);
-  if (previous != next && previous) Dispatch(window, *previous, previous->dispatch.exited, position_);
-  if (!Active() || receiver_.lock() != receiver || !window.IsInitialized()) return;
-  target_ = next;
-  if (next) {
-    if (previous != next) Dispatch(window, *next, next->dispatch.entered, position_);
-    else if (moved) Dispatch(window, *next, next->dispatch.moved, position_);
-  }
-  if (!Active() || receiver_.lock() != receiver || !window.IsInitialized()) return;
-  if (preview_layer_) {
-    InternalAccess::UpdatePlacement(state.layer_controller_, *preview_layer_,
-                                   DragPreviewPlacement(position_, preview_grab_offset_));
-  }
-  if (frame && target_) {
-    AutoScrollDropTarget(window, state.mounted_root_, target_->extension.node_identity, position_, *frame);
-  }
-}
-
-bool WindowDrag::Drop(UiWindow& window, Point position) {
-  try {
-    if (!Move(window, position, false)) return false;
-    const auto target = std::exchange(target_, std::nullopt);
-    dropped_ = true;
-    Dispatch(window, *target, target->dispatch.dropped, position);
-    Exit();
-    return true;
-  } catch (...) {
-    try { Finish(true); } catch (...) {}
-    throw;
-  }
-}
-
-void WindowDrag::Finish(bool canceled, bool released_outside_application) {
-  if (!active_) {
-    return;
-  }
-  const auto source = source_.lock();
-  // Native completion clears its callback first; shared failures must still release the host transport.
-  try {
-    Close();
-  } catch (...) {
-    if (source && source->ui_window && source->ui_window->IsInitialized()) {
-      try {
-        source->ui_window->state_->pointer_->CompleteWindowDrag(*this, true, false, released_outside_application);
-      } catch (...) {
-      }
-    }
-    throw;
-  }
-  if (source && source->ui_window && source->ui_window->IsInitialized()) {
-    source->ui_window->state_->pointer_->CompleteWindowDrag(*this, canceled, dropped_, released_outside_application);
-  }
-}
-
-void PointerInteraction::CompleteWindowDrag(WindowDrag& drag, bool canceled, bool dropped,
-                                            bool released_outside_application) {
-  ExecutionGuard guard(runtime_state_.execution_);
-  auto found = pointer_sessions_.find(drag.source_event_.pointer_id);
-  if (found == pointer_sessions_.end() || !found->second.drag_drop ||
-      found->second.drag_drop->window_drag.get() != &drag) return;
-  const auto source = found->second.drag_drop->source;
-  pointer_sessions_.erase(found);
-  if (!runtime_state_.mounted_root_) return;
-  MountedNode* node = FindNode(*runtime_state_.mounted_root_, source.node_identity);
-  if (!node || !FindExtension(*runtime_state_.mounted_root_, source)) return;
-  const InteractionOriginScope origin(runtime_state_.current_interaction_origin_, drag.source_event_.window_position, true);
-  if (canceled) EmitEvent<DragSourceEvents::Canceled>(node->event_bindings, drag.source_event_);
-  else EmitEvent<DragSourceEvents::Ended>(node->event_bindings,
-                                          DragDropResult{drag.source_event_, dropped,
-                                                         released_outside_application && !dropped});
-  runtime_state_.owner_.RequestFrame();
-}
 void detail::PointerInteraction::BeginDragDrop(PointerSession& session, DragSourceRecognitionState& recognition) {
   const DragEvent drag = recognition.recognizer->CurrentEvent();
   session.drag_drop = DragDropSession{
@@ -916,17 +938,17 @@ void detail::PointerInteraction::BeginDragDrop(PointerSession& session, DragSour
         DragPreviewPlacement(drag.window_position, drag_drop.preview_grab_offset)
     );
   }
-  const bool can_cross = recognition.source.scope == DragDropScope::Application &&
-                         drag.device_kind == PointerDeviceKind::Mouse &&
-                         session.initiating_button == PointerButton::Primary &&
-                         (session.pressed_buttons == PointerButton::Primary ||
-                          session.pressed_buttons == PointerButton::None);
-  if (!can_cross) {
+  const bool cross_window = recognition.source.scope == DragDropScope::Application &&
+                            drag.device_kind == PointerDeviceKind::Mouse;
+  const bool use_host = (cross_window || recognition.source.offer) &&
+                        session.initiating_button == PointerButton::Primary &&
+                        session.pressed_buttons == PointerButton::Primary;
+  if (!use_host) {
     drag_drop.target = ResolveDropTarget(drag_drop.payload_type, drag_drop.payload.get(), drag.window_position);
   }
-  const auto transport = can_cross
-      ? std::shared_ptr<WindowDrag>(new WindowDrag(runtime_state_.owner_, recognition, drag_drop))
-      : nullptr;
+  const auto transport = use_host ? std::shared_ptr<WindowDrag>(
+      new WindowDrag(runtime_state_.execution_->ui.lock(), drag_drop, recognition.source,
+                     std::move(preview_environment))) : nullptr;
 
   if (detail::MountedNode* source = FindNode(*runtime_state_.mounted_root_, recognition.extension.node_identity)) {
     EmitEvent<DragSourceEvents::Started>(source->event_bindings, drag);
@@ -1030,21 +1052,7 @@ void detail::PointerInteraction::UpdateDropTarget(PointerSession& session, const
 }
 
 void detail::PointerInteraction::AdvanceDragDrop(const FrameInfo& frame) {
-  std::erase_if(incoming_drags_, [](const auto& weak) { return weak.expired(); });
-  const auto incoming = incoming_drags_;
-  for (const auto& weak : incoming) {
-    if (const auto drag = weak.lock(); drag && drag->Active()) {
-      const auto receiver = drag->receiver_.lock();
-      if (receiver && receiver->ui_window == &runtime_state_.owner_) {
-        try {
-          drag->Refresh(false, &frame);
-        } catch (...) {
-          try { drag->Finish(true); } catch (...) {}
-          throw;
-        }
-      }
-    }
-  }
+  if (const auto drag = incoming_drag_.lock()) drag->Advance(frame);
   std::vector<std::int64_t> pointer_ids;
   pointer_ids.reserve(pointer_sessions_.size());
   for (const auto& [pointer_id, session] : pointer_sessions_) {
@@ -1219,7 +1227,9 @@ void detail::PointerInteraction::CancelDragDrop(PointerSession& session, const D
       if (auto* source = runtime_state_.mounted_root_ ?
               FindNode(*runtime_state_.mounted_root_, canceled.source.node_identity) : nullptr;
           source && FindExtension(*runtime_state_.mounted_root_, canceled.source)) {
-        EmitEvent<DragSourceEvents::Ended>(source->event_bindings, DragDropResult{canceled.drag, true});
+        EmitEvent<DragSourceEvents::Ended>(source->event_bindings, DragDropResult{
+            canceled.drag, true, false, canceled.window_drag->dropped_externally_,
+        });
       }
       return;
     }
@@ -1239,6 +1249,28 @@ void detail::PointerInteraction::CancelDragDrop(PointerSession& session, const D
   if (auto* source = runtime_state_.mounted_root_ ?
           FindNode(*runtime_state_.mounted_root_, canceled.source.node_identity) : nullptr) {
     EmitEvent<DragSourceEvents::Canceled>(source->event_bindings, drag);
+  }
+}
+
+void detail::PointerInteraction::CompleteWindowDrag(const WindowDrag& drag, bool canceled,
+                                                   bool released_outside_application) {
+  ExecutionGuard guard(runtime_state_.execution_);
+  const auto found = pointer_sessions_.find(drag.drag_.pointer_id);
+  if (found == pointer_sessions_.end() || !found->second.drag_drop ||
+      found->second.drag_drop->window_drag.get() != &drag) return;
+  const auto source = found->second.drag_drop->source;
+  pointer_sessions_.erase(found);
+  if (!runtime_state_.mounted_root_) return;
+  if (const auto* node = FindNode(*runtime_state_.mounted_root_, source.node_identity)) {
+    if (!FindExtension(*runtime_state_.mounted_root_, source)) return;
+    const InteractionOriginScope origin(runtime_state_.current_interaction_origin_, drag.drag_.window_position, true);
+    if (canceled) {
+      EmitEvent<DragSourceEvents::Canceled>(node->event_bindings, drag.drag_);
+    } else {
+      EmitEvent<DragSourceEvents::Ended>(node->event_bindings, DragDropResult{
+        drag.drag_, drag.dropped_, released_outside_application && !drag.dropped_, drag.dropped_externally_,
+      });
+    }
   }
 }
 
@@ -1807,13 +1839,14 @@ void detail::PointerInteraction::ApplyDragScroll(
   }
 }
 
-bool detail::PointerInteraction::FinishDragScroll(ScrollRecognitionState& scroll, Axis axis, ScrollPhase phase) {
+bool detail::PointerInteraction::FinishDragScroll(ScrollRecognitionState& scroll, Axis axis, ScrollPhase phase,
+                                                  float velocity) {
   bool settling = false;
   for (std::uint64_t identity : std::exchange(scroll.active_nodes[ScrollAxisIndex(axis)], {})) {
     if (auto* node = FindNode(*runtime_state_.mounted_root_, identity); node && IsScrollContainer(*node)) {
-      NotifyScrollNodeActivity(*node, axis, ScrollSource::Drag, phase, 0.0F);
-      if (node->scroll_state->Supports(axis)) {
-        settling |= node->scroll_state->Motion(axis).StartOverscrollSettlement(*node, axis);
+      NotifyScrollNodeActivity(*node, axis, ScrollSource::Drag, phase, 0.0F, velocity);
+      if (node->scroll_state->Supports(axis) && node->scroll_state->Motion(axis).overscroll_offset != 0.0F) {
+        settling |= node->scroll_state->Motion(axis).StartOverscrollSettlement(*node, axis, velocity);
       }
     }
   }
@@ -1867,7 +1900,8 @@ void detail::PointerInteraction::HandlePointerEvent(const PointerEvent& input_ev
   const PointerEvent event = NormalizePointerEvent(input_event);
   if (const auto active = pointer_sessions_.find(event.pointer_id);
       active != pointer_sessions_.end() && active->second.drag_drop && active->second.drag_drop->window_drag &&
-      event.type != PointerEventType::Cancel) {
+      (event.type != PointerEventType::Cancel || active->second.drag_drop->window_drag->lifted_)) {
+    // A system lift cancels the underlying touch. The drag delegate now owns terminal delivery.
     return;
   }
   auto interaction_origin = InteractionOriginScope(runtime_state_.current_interaction_origin_, event.position, true);
@@ -1916,6 +1950,7 @@ void detail::PointerInteraction::HandlePointerEvent(const PointerEvent& input_ev
         UpdatePointerCursor(std::nullopt);
       }
       if (event.type == PointerEventType::Down) {
+        CancelScrollInput();
         PointerSession session;
         session.down_position = event.position;
         session.last_position = event.position;
@@ -1952,6 +1987,164 @@ void detail::PointerInteraction::HandlePointerEvent(const PointerEvent& input_ev
     }
     if (event.type == PointerEventType::Up || event.type == PointerEventType::Cancel) {
       pointer_sessions_.erase(event.pointer_id);
+    }
+    throw;
+  }
+}
+
+void detail::PointerInteraction::CancelScrollInput() {
+  auto session = std::exchange(scroll_input_, {});
+  auto& root = runtime_state_.mounted_root_;
+  if (!root) return;
+  if (runtime_state_.scroll_motion_active_) CancelGestureMomentum(*root);
+  if (!session) return;
+
+  ScrollInputEvent cancel{
+      .position = session->last.position,
+      .modifiers = session->last.modifiers,
+      .kind = session->last.kind,
+      .phase = ScrollPhase::Cancel,
+  };
+  // An End handler may dismiss its own layer before the affected containers have finished.
+  FinishScrollInput(*session, cancel, {});
+  if (session->handler && session->last.phase != ScrollPhase::End) {
+    if (auto* node = FindNode(*root, session->handler)) {
+      HUXERUI_DISCARD(EmitEvent<ViewEvents::ScrollInput>(node->event_bindings, cancel));
+    }
+  }
+}
+
+void detail::PointerInteraction::FinishScrollInput(ScrollInputSession& session, const ScrollInputEvent& event,
+                                                    const std::vector<MountedNode*>& route) {
+  const bool gesture = event.kind == ScrollInputKind::Gesture;
+  const auto source = gesture ? ScrollSource::Gesture : ScrollSource::Momentum;
+  for (Axis axis : scroll_axes) {
+    const auto index = ScrollAxisIndex(axis);
+    const auto target = session.momentum_targets[index];
+    const float velocity = axis == Axis::Horizontal ? event.release_velocity.x : event.release_velocity.y;
+    for (auto identity : std::exchange(session.active_nodes[index], {})) {
+      auto* node = FindNode(*runtime_state_.mounted_root_, identity);
+      if (!node || !node->scroll_state || !node->scroll_state->Supports(axis)) continue;
+      const float speed = gesture && identity == target && event.phase == ScrollPhase::End ? velocity : 0.0F;
+      NotifyScrollNodeActivity(*node, axis, source, event.phase, 0.0F, speed);
+    }
+    if (!gesture || !target || event.phase != ScrollPhase::End || event.platform_momentum || velocity == 0.0F) {
+      continue;
+    }
+    const auto path = ScrollRouteTo(route, target);
+    if (!path.empty() && AllowsScrollSource(*path.back(), ScrollSource::Momentum) &&
+        StartScrollMomentum(path, axis, velocity, source)) {
+      runtime_state_.scroll_motion_active_ = true;
+      runtime_state_.owner_.RequestFrame();
+    }
+  }
+}
+
+Point detail::PointerInteraction::HandleScrollInput(const ScrollInputEvent& event) {
+  if (!std::isfinite(event.position.x) || !std::isfinite(event.position.y) || !std::isfinite(event.delta_x) ||
+      !std::isfinite(event.delta_y) || !std::isfinite(event.release_velocity.x) ||
+      !std::isfinite(event.release_velocity.y)) {
+    throw std::invalid_argument("HuxerUI scroll input values must be finite");
+  }
+  const bool wheel = event.kind == ScrollInputKind::Wheel;
+  const bool gesture = event.kind == ScrollInputKind::Gesture;
+  const bool begin = event.phase == ScrollPhase::Begin;
+  const bool end = event.phase == ScrollPhase::End;
+  if ((!wheel && !gesture && event.kind != ScrollInputKind::Momentum) ||
+      (wheel && event.phase != ScrollPhase::Update) ||
+      (!begin && !end && event.phase != ScrollPhase::Update && event.phase != ScrollPhase::Cancel)) {
+    throw std::invalid_argument("HuxerUI scroll input kind or phase is invalid");
+  }
+  auto& root = runtime_state_.mounted_root_;
+  if (!root) return {};
+
+  InteractionOriginScope origin(runtime_state_.current_interaction_origin_, event.position, true);
+  std::vector<MountedNode*> route;
+  MountedNode* handler = nullptr;
+  if (wheel || (gesture && begin)) {
+    CancelScrollInput();
+    if (!BuildScrollInputRoute(*root, event.position, route) || route.empty() ||
+        route.back()->kind == NodeKind::PlatformView) return {};
+    for (auto it = route.rbegin(); it != route.rend(); ++it) {
+      if ((*it)->interaction.enabled && HasEventBinding<ViewEvents::ScrollInput>((*it)->event_bindings)) {
+        handler = *it;
+        break;
+      }
+    }
+    if (gesture) {
+      while (!route.empty() && route.back() != handler && !IsScrollContainer(*route.back())) route.pop_back();
+      if (route.empty()) return {};
+      scroll_input_ = std::make_shared<ScrollInputSession>();
+      scroll_input_->handler = handler ? handler->identity : 0;
+      for (auto* node : route) {
+        scroll_input_->path.push_back(node->identity);
+        if (IsScrollContainer(*node)) StopScrollNodeMotion(*node);
+      }
+    }
+  } else {
+    // Only a matching platform continuation can resume an ended gesture. Never re-hit-test a late packet.
+    if (!scroll_input_) return {};
+    const auto& last = scroll_input_->last;
+    if (begin) {
+      if (last.kind != ScrollInputKind::Gesture || last.phase != ScrollPhase::End || !last.platform_momentum) return {};
+    } else if (last.kind != event.kind || last.phase == ScrollPhase::End) {
+      return {};
+    }
+    if (event.phase == ScrollPhase::Cancel) scroll_input_->last = event;
+    if (event.phase == ScrollPhase::Cancel || !ResolveScrollRoute(*root, *scroll_input_, &route)) {
+      CancelScrollInput();
+      return {};
+    }
+    if (scroll_input_->handler) handler = ScrollRouteTo(route, scroll_input_->handler).back();
+  }
+
+  // Input callbacks may synchronously dismiss their layer and cancel this session.
+  const auto session = scroll_input_;
+  if (session) session->last = event;
+  try {
+    const bool handled = handler && EmitEvent<ViewEvents::ScrollInput>(handler->event_bindings, event).value_or(false);
+    if (scroll_input_ != session) return {};
+    const auto apply = [&](Axis axis, float delta) {
+      if (wheel) {
+        if (handled || delta == 0.0F) return delta;
+        for (auto* node : route) {
+          if (node->interaction.enabled && IsScrollContainer(*node) && node->scroll_state->Supports(axis)) {
+            StopScrollNodeMotion(*node, axis);
+          }
+        }
+        return ApplyScrollTransaction(route, axis, delta, ScrollSource::Wheel);
+      }
+      const auto index = ScrollAxisIndex(axis);
+      auto& target = session->momentum_targets[index];
+      if (handled) {
+        if (delta != 0.0F || end) target = 0;
+        return delta;
+      }
+      if (delta == 0.0F) return 0.0F;
+      auto& active = session->active_nodes[index];
+      if (gesture) {
+        const float consumed = ApplyScrollTransaction(route, axis, delta, ScrollSource::Gesture, &active);
+        if (!active.empty()) target = active.back();
+        return consumed;
+      }
+      const auto path = ScrollRouteTo(route, target);
+      if (path.empty() || !AllowsScrollSource(*path.back(), ScrollSource::Momentum) ||
+          path.back()->reduced_motion || !ResolveScrollPhysics(*path.back()).fling_enabled) return 0.0F;
+      return ApplyScrollTransaction(path, axis, delta, ScrollSource::Momentum, &active);
+    };
+    const Point consumed{apply(Axis::Horizontal, event.delta_x), apply(Axis::Vertical, event.delta_y)};
+    if (session && end && scroll_input_ == session) {
+      if (!gesture || !event.platform_momentum) scroll_input_.reset();
+      FinishScrollInput(*session, event, route);
+    }
+    return consumed;
+  } catch (...) {
+    if (session && scroll_input_ == session) {
+      try {
+        CancelScrollInput();
+      } catch (...) {
+        // Preserve the original dispatch failure.
+      }
     }
     throw;
   }
@@ -1996,6 +2189,7 @@ bool detail::PointerInteraction::HandleTransformInput(const TransformInputEvent&
   }
 
   if (event.phase == TransformInputPhase::Begin) {
+    CancelScrollInput();
     if (transform_input_.has_value()) {
       CancelTransformInput();
     }
@@ -2199,6 +2393,7 @@ void detail::PointerInteraction::HandlePointerDown(const PointerEvent& event) {
   const auto build_route = secondary ? BuildContextMenuRoute : BuildPointerPressRoute;
   if (!build_route(*runtime_state_.mounted_root_, event.position, route) &&
       (event.device_kind != PointerDeviceKind::Touch || initiating_button != PointerButton::Primary)) {
+    CancelScrollInput();
     return;
   }
   if (!primary) {
@@ -2210,9 +2405,16 @@ void detail::PointerInteraction::HandlePointerDown(const PointerEvent& event) {
   for (detail::MountedNode* node : route) {
     if (primary && IsScrollContainer(*node)) {
       session.interrupted_momentum |= StopScrollNodeMotion(*node);
+      if (scroll_input_ && scroll_input_->last.kind == ScrollInputKind::Momentum) {
+        session.interrupted_momentum |= std::ranges::any_of(scroll_input_->active_nodes, [node](const auto& active) {
+          return std::ranges::find(active, node->identity) != active.end();
+        });
+      }
     }
     session.route.push_back(node->identity);
   }
+  // Test for interrupted inertia on the press route before canceling the full scroll session.
+  CancelScrollInput();
   session.down_position = event.position;
   session.last_position = event.position;
   session.device_kind = event.device_kind;
@@ -2586,12 +2788,13 @@ void detail::PointerInteraction::HandlePointerUp(const PointerEvent& event) {
       const bool both_axes = scroll->both_axes;
       for (Axis axis : ScrollAxes(scroll_axis, both_axes)) {
         auto& active_scroll = std::get<ScrollRecognitionState>(session.recognitions[*owner].state);
-        const bool settling = FinishDragScroll(active_scroll, axis, ScrollPhase::End);
+        auto& velocity = scroll_velocity[ScrollAxisIndex(axis)];
+        if (session.device_kind == PointerDeviceKind::Touch) {
+          velocity = EstimateScrollVelocity(session, axis, runtime_state_.owner_.Now());
+        }
+        if (FinishDragScroll(active_scroll, axis, ScrollPhase::End, velocity.value_or(0.0F))) velocity.reset();
         if (!continue_release()) {
           return;
-        }
-        if (!settling && session.device_kind == PointerDeviceKind::Touch) {
-          scroll_velocity[ScrollAxisIndex(axis)] = EstimateScrollVelocity(session, axis, runtime_state_.owner_.Now());
         }
       }
     } else {
@@ -2733,16 +2936,9 @@ void detail::PointerInteraction::HandlePointerUp(const PointerEvent& event) {
       if (!requested) {
         continue;
       }
-      const float velocity = ApplyPreFling(route, axis, *requested);
-      for (auto candidate = route.rbegin(); candidate != route.rend(); ++candidate) {
-        if (!AllowsScrollSource(**candidate, ScrollSource::Momentum) || !CanScrollNode(**candidate, axis, velocity)) {
-          continue;
-        }
-        if ((*candidate)->scroll_state->Motion(axis).StartMomentum(**candidate, axis, velocity)) {
-          runtime_state_.scroll_motion_active_ = true;
-          runtime_state_.owner_.RequestFrame();
-        }
-        break;
+      if (StartScrollMomentum(route, axis, *requested, ScrollSource::Drag)) {
+        runtime_state_.scroll_motion_active_ = true;
+        runtime_state_.owner_.RequestFrame();
       }
     }
   }
@@ -2886,21 +3082,15 @@ void detail::PointerInteraction::ClearHover() {
 }
 
 void detail::PointerInteraction::Disconnect() noexcept {
-  const auto incoming = incoming_drags_;
-  for (const auto& weak : incoming) {
-    if (const auto drag = weak.lock()) {
-      const auto receiver = drag->receiver_.lock();
-      if (receiver && receiver->ui_window == &runtime_state_.owner_) {
-        try { drag->ExitReceiver(false); } catch (...) {}
-      }
-    }
+  if (const auto drag = incoming_drag_.lock()) {
+    try { drag->ExitReceiver(false); } catch (...) {}
   }
-  incoming_drags_.clear();
   auto sessions = std::exchange(pointer_sessions_, {});
   for (auto& [pointer_id, session] : sessions) {
     if (session.drag_drop && session.drag_drop->window_drag) session.drag_drop->window_drag->Cancel();
   }
   pointer_hover_.reset();
+  scroll_input_.reset();
   transform_input_.reset();
 }
 
@@ -2914,9 +3104,12 @@ void detail::PointerInteraction::ValidateTargets() {
       pointer_hover_->event_nodes.clear();
       pointer_hover_->extensions.clear();
     }
+    scroll_input_.reset();
     transform_input_.reset();
     return;
   }
+  // Losing the target between Gesture End and Momentum Begin also ends ownership.
+  if (scroll_input_ && !ResolveScrollRoute(*runtime_state_.mounted_root_, *scroll_input_)) CancelScrollInput();
   std::vector<PointerEvent> cancellations;
   for (const auto& [pointer_id, session] : pointer_sessions_) {
     const bool references_inactive = std::ranges::any_of(session.route, [this](std::uint64_t identity) {
@@ -2978,7 +3171,9 @@ void detail::PointerInteraction::ValidateTargets() {
   }
 }
 
-void detail::PointerInteraction::DeactivateSubtree(const MountedNode& root) {
+void detail::PointerInteraction::DeactivateSubtree(MountedNode& root) {
+  if (scroll_input_ && ContainsNodeIdentity(root, scroll_input_->path.back())) CancelScrollInput();
+  if (runtime_state_.scroll_motion_active_) CancelGestureMomentum(root);
   std::vector<PointerEvent> cancellations;
   for (const auto& [pointer_id, session] : pointer_sessions_) {
     if (PointerSessionReferencesNode(session, root)) {

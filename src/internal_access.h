@@ -29,7 +29,7 @@ class Application;
 class SharedBounds;
 class SharedElement;
 class SharedTransitionScope;
-class TransitionSpec;
+class Transition;
 class View;
 }
 
@@ -37,6 +37,7 @@ namespace huxerui::detail {
 
 struct MountedNode;
 struct PathElement;
+struct ResolvedScrollPhysics;
 struct SharedMarkerData;
 class SharedTransitionCoordinator;
 struct VirtualCollectionSemantics;
@@ -101,7 +102,7 @@ struct InternalAccess {
   // Platform backends clear renderer caches before invalidating shared text geometry on the application thread.
   static void InvalidateTextMetrics(UiWindow& ui_window);
 #endif
-  static const ScrollPhysics& DefaultScrollPhysics(const UiWindow& ui_window) noexcept;
+  static const ResolvedScrollPhysics& DefaultScrollPhysics(const UiWindow& ui_window) noexcept;
 
   static void NotifyScrollActivity(UiWindow& ui_window, MountedNode& node, const ScrollActivity& activity);
 
@@ -130,9 +131,9 @@ struct InternalAccess {
 
 #pragma endregion
 
-#pragma region TransitionSpec
+#pragma region Transition
 
-  static bool HasTransitionPaint(const TransitionSpec& transition) noexcept;
+  static bool HasTransitionPaint(const Transition& transition) noexcept;
 
 #pragma endregion
 
@@ -195,7 +196,7 @@ struct InternalAccess {
 
   static std::optional<LayerOptions> EntryOptions(const LayerController& layers, LayerId id);
 
-  static std::shared_ptr<LayerTransitionState> Transition(const LayerController& layers, LayerId id);
+  static std::shared_ptr<LayerTransitionState> LayerTransitionFor(const LayerController& layers, LayerId id);
 
   static LayerController::DismissRequestResult RequestDismiss(const LayerController& layers, LayerId id);
 
@@ -218,7 +219,7 @@ struct InternalAccess {
 
   static const DropTargetCapability* GetDropTargetCapability(const NodeExtension& extension) noexcept;
 
-  static const FileDropTargetCapability* GetFileDropTargetCapability(const NodeExtension& extension) noexcept;
+  static const ExternalDropTargetCapability* GetExternalDropTargetCapability(const NodeExtension& extension) noexcept;
 
 #pragma endregion
 

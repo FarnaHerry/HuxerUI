@@ -13,9 +13,15 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <variant>
 #include <vector>
+
+#if defined(__APPLE__)
+#include <cerrno>
+#include <copyfile.h>
+#endif
 
 #include "ios_signing.h"
 #include "library_package.h"
@@ -66,15 +72,15 @@ constexpr std::string_view build_options =
     "[--java-home <path>] [--team <id>] [--sign-identity <name|sha1>] [--provisioning-profile <name|uuid>] "
     "[--no-shell] [-e|--example <name>]";
 constexpr std::string_view package_format_option =
-    " [-f|--format appimage|deb|rpm|development|ad-hoc|app-store|enterprise|xcarchive|simulator]"
+    " [-f|--format setup|zip|exe|dmg|app|appimage|deb|rpm|development|ad-hoc|app-store|enterprise|xcarchive|simulator]"
     " [--export-options <plist>]";
 constexpr std::string_view watch_option_help = "--watch rebuilds and relaunches the selected application after edits.\n";
 constexpr std::string_view sdk_option_help =
     "--sdk <path> selects an installed SDK or a HuxerUI source checkout for this invocation.\n";
 constexpr std::string_view sdk_commands =
     "  huxerui sdk list\n"
-    "  huxerui sdk use <version> [--yes]\n"
-    "  huxerui sdk update [--check] [--yes]\n";
+    "  huxerui sdk use <version> [--mirror <url|default>] [--yes]\n"
+    "  huxerui sdk update [--check] [--mirror <url|default>] [--yes]\n";
 
 void PrintBuildOptions(std::ostream& output) {
   output << "A project that declares both build systems builds with cmake; --build-system mcpp selects mcpp.\n"
@@ -93,7 +99,10 @@ void PrintBuildOptions(std::ostream& output) {
 }
 
 void PrintPackageOptions(std::ostream& output) {
-  output << "With Linux as the sole packaging platform, -f or --format selects appimage (default), deb, or rpm.\n"
+  output << "With Windows as the sole packaging platform, -f or --format selects setup (default), zip, or exe\n"
+         << "(a single Release executable with embedded resources and no private DLLs).\n"
+         << "With macOS as the sole packaging platform, -f or --format selects dmg (default), app, or zip.\n"
+         << "With Linux as the sole packaging platform, -f or --format selects appimage (default), deb, or rpm.\n"
          << "With iOS as the sole packaging platform, package archives for physical devices and exports an .ipa by\n"
          << "default; -f or --format selects development (default), ad-hoc, app-store, enterprise, xcarchive, or\n"
          << "simulator, and --export-options <plist> supplies a custom ExportOptions.plist.\n";
@@ -836,11 +845,42 @@ struct EnvironmentOptions {
   std::vector<BuildSystem> declared;
 };
 
+bool IsWindowsPackageFormat(std::string_view format) noexcept {
+  return format == "setup" || format == "zip" || format == "exe";
+}
+
+bool IsMacOSPackageFormat(std::string_view format) noexcept {
+  return format == "dmg" || format == "app" || format == "zip";
+}
+
 bool IsLinuxPackageFormat(std::string_view format) noexcept {
   return format == "appimage" || format == "deb" || format == "rpm";
 }
 
+bool IsPackageFormat(std::string_view format) noexcept {
+  return IsWindowsPackageFormat(format) || IsMacOSPackageFormat(format) || IsLinuxPackageFormat(format) ||
+         IsIosPackageFormat(format);
+}
+
 void ValidatePackageFormatPlatform(std::string_view format, std::span<const PlatformDriver* const> platforms) {
+  if (format == "zip") {
+    if (platforms.size() != 1 || (platforms.front()->Id() != "windows" && platforms.front()->Id() != "macos")) {
+      throw UsageError("--format zip requires Windows or macOS as the sole packaging platform");
+    }
+    return;
+  }
+  if (IsWindowsPackageFormat(format)) {
+    if (platforms.size() != 1 || platforms.front()->Id() != "windows") {
+      throw UsageError("--format " + std::string(format) + " requires Windows as the sole packaging platform");
+    }
+    return;
+  }
+  if (IsMacOSPackageFormat(format)) {
+    if (platforms.size() != 1 || platforms.front()->Id() != "macos") {
+      throw UsageError("--format " + std::string(format) + " requires macOS as the sole packaging platform");
+    }
+    return;
+  }
   if (IsLinuxPackageFormat(format)) {
     if (platforms.size() != 1 || platforms.front()->Id() != "linux") {
       throw UsageError("--format requires Linux as the sole packaging platform");
@@ -895,7 +935,7 @@ EnvironmentOptions ParseEnvironmentOptions(std::span<const std::string_view> arg
       options.request.device = value();
     } else if ((option == "--format" || option == "-f") && options.request.package_format.empty()) {
       options.request.package_format = value();
-      if (!IsLinuxPackageFormat(options.request.package_format) && !IsIosPackageFormat(options.request.package_format)) {
+      if (!IsPackageFormat(options.request.package_format)) {
         throw UsageError("unknown package format: " + options.request.package_format);
       }
     } else if (option == "--abi" && options.abis.empty()) {
@@ -1828,9 +1868,8 @@ BuildOptions ParseBuildOptions(std::span<const std::string_view> arguments, std:
         throw UsageError("--format may be specified only once");
       }
       const auto format = read_value();
-      if (!IsLinuxPackageFormat(format) && !IsIosPackageFormat(format)) {
-        throw UsageError("package format must be appimage, deb, or rpm on Linux, or development, ad-hoc, app-store, "
-                         "enterprise, xcarchive, or simulator on iOS");
+      if (!IsPackageFormat(format)) {
+        throw UsageError("unknown package format: " + std::string(format));
       }
       options.package_format = format;
     } else if (command == "package" && option == "--export-options") {
@@ -1920,6 +1959,9 @@ BuildOptions ParseBuildOptions(std::span<const std::string_view> arguments, std:
   }
   if (options.package_format && options.platforms && *options.platforms != "all") {
     ValidatePackageFormatPlatform(*options.package_format, ResolvePlatforms(*options.platforms));
+  }
+  if (options.package_format == "exe" && options.profile_explicit && options.profile != "release") {
+    throw UsageError("--format exe requires --config release");
   }
   if (options.ios_signing.export_options_plist && options.package_format &&
       (*options.package_format == "simulator" || *options.package_format == "xcarchive")) {
@@ -2135,6 +2177,8 @@ PlatformCommandContext MakeCommandContext(const Project& project, const Platform
     build_profile += "-profiling";
   }
   if (options.watch) build_profile += "-watch";
+  // Keep /MT objects and CMake settings separate from the default /MD build.
+  if (options.package_format == "exe") build_profile += "-mt";
   const std::filesystem::path build_directory =
       project.root / ".huxerui/build" / BuildHomeKey(huxerui_home) / build_variant / build_profile;
   EnvironmentRequest request;
@@ -2641,9 +2685,8 @@ void PublishPackageArtifacts(std::span<const PackageArtifact> artifacts, const s
 void PackagePlatform(const PlatformDriver& platform, std::span<const PlatformCommandContext> contexts,
                      const BuildOptions& options, std::ostream& output);
 
-/// Packages each platform: through its standard shell where it has one, and otherwise, or with `--no-shell`, with
-/// `mcpp pack` in the format the platform's distributable uses. Either way the artifacts are published below
-/// `dist/<platform>` through the same validated publication as the CMake path.
+/// Packages through the standard platform shell or `mcpp pack` and publishes the final artifacts
+/// under `dist/<platform>` using the same validation as the CMake path.
 int RunMcppPackage(const Project& project, BuildOptions& options, const std::filesystem::path& working_directory,
                    std::ostream& output, std::ostream& error) {
   auto [platforms, mcpp_options] = PrepareMcppBuild(project, options, {}, working_directory, error);
@@ -2655,7 +2698,16 @@ int RunMcppPackage(const Project& project, BuildOptions& options, const std::fil
       continue;
     }
     const std::string format = mcpp::PackageFormat(platform->Id(), options.package_format.value_or(""));
+    if (platform->Id() == "macos" && platform->SupportsCurrentHost()) {
+      if (format == "dmg" && !FindExecutable("hdiutil")) {
+        throw std::runtime_error("HuxerUI macOS packaging requires hdiutil on PATH");
+      }
+      if (format == "zip" && !FindExecutable("ditto")) {
+        throw std::runtime_error("HuxerUI macOS zip packaging requires ditto on PATH");
+      }
+    }
     mcpp_options.platform = platform->Id();
+    ExecuteCommands(mcpp::PreparePackCommands(mcpp_options, format), output, {});
     const ProcessCommand command = mcpp::PackCommand(mcpp_options, format);
     console.Step(output, "Packaging " + std::string(platform->Id()) + " (" + options.profile + ", " + format +
                              ") with mcpp");
@@ -2667,6 +2719,40 @@ int RunMcppPackage(const Project& project, BuildOptions& options, const std::fil
     }
     std::vector<PackageArtifact> artifacts;
     for (const mcpp::PackedArtifact& packed : mcpp::ParsePackArtifacts(result.output)) {
+      if (format == "exe") {
+        const auto manifest = detail::ReadFile(packed.path / "mcpp-package.json");
+        artifacts.push_back(detail::PackageWindowsExecutable(packed.path, detail::JsonString(manifest, "program"),
+                                                              project.root / ".huxerui/package/windows/release"));
+        continue;
+      }
+      if (platform->Id() == "macos" && (format == "dmg" || format == "zip")) {
+        const std::string manifest = detail::ReadFile(project.root / "mcpp.toml");
+        const std::string stem = mcpp::PackageArchiveStem(manifest, packed.path.stem().string());
+        const std::filesystem::path package_root = project.root / ".huxerui/package/macos" / options.profile;
+        std::filesystem::create_directories(package_root);
+        if (format == "dmg") {
+          const mcpp::PackageMetadata metadata = mcpp::ReadPackageMetadata(manifest, packed.path.stem().string());
+          artifacts.push_back(detail::PackageMacOSDiskImage({
+              project.root,
+              packed.path,
+              package_root / (stem + ".dmg"),
+              metadata.display_name,
+              metadata.version,
+          }));
+          continue;
+        }
+        const std::string archive_name = stem + ".zip";
+        const std::filesystem::path archive = package_root / archive_name;
+        std::error_code remove_error;
+        std::filesystem::remove(archive, remove_error);
+        ExecuteCommands(
+            std::array{ProcessCommand{
+                "ditto", {"-c", "-k", "--sequesterRsrc", "--keepParent", packed.path.string(), archive.string()},
+                package_root}},
+            output, {});
+        artifacts.push_back({archive, archive_name});
+        continue;
+      }
       if (format != "web") {
         artifacts.push_back({packed.path, packed.path.filename()});
         continue;
@@ -2720,18 +2806,39 @@ void CopyPackageArtifacts(std::span<const PackageArtifact> artifacts, const std:
             artifact.destination.end()) {
       throw std::logic_error("platform produced an invalid package destination");
     }
-    if (!std::filesystem::exists(artifact.source)) {
+    std::error_code status_error;
+    const std::filesystem::file_status status = std::filesystem::symlink_status(artifact.source, status_error);
+    if (status_error || status.type() == std::filesystem::file_type::not_found) {
       throw std::runtime_error("package artifact is missing: " + artifact.source.string());
     }
     const std::filesystem::path destination = destination_root / artifact.destination;
     std::filesystem::create_directories(destination.parent_path());
-    if (std::filesystem::is_directory(artifact.source)) {
+#if defined(__APPLE__)
+    if (std::filesystem::exists(std::filesystem::symlink_status(destination, status_error))) {
+      std::filesystem::remove_all(destination);
+    }
+    copyfile_flags_t flags = COPYFILE_ALL | COPYFILE_NOFOLLOW;
+    if (std::filesystem::is_directory(status)) {
+      flags |= COPYFILE_RECURSIVE;
+    }
+    if (copyfile(artifact.source.c_str(), destination.c_str(), nullptr, flags) != 0) {
+      throw std::system_error(errno, std::generic_category(),
+                              "cannot copy package artifact " + artifact.source.string());
+    }
+#else
+    if (std::filesystem::is_symlink(status)) {
+      if (std::filesystem::exists(std::filesystem::symlink_status(destination, status_error))) {
+        std::filesystem::remove(destination);
+      }
+      std::filesystem::copy_symlink(artifact.source, destination);
+    } else if (std::filesystem::is_directory(status)) {
       std::filesystem::copy(artifact.source, destination,
-                            std::filesystem::copy_options::recursive |
+                            std::filesystem::copy_options::recursive | std::filesystem::copy_options::copy_symlinks |
                                 std::filesystem::copy_options::overwrite_existing);
     } else {
       std::filesystem::copy_file(artifact.source, destination, std::filesystem::copy_options::overwrite_existing);
     }
+#endif
   }
 }
 
@@ -3208,6 +3315,89 @@ int RunOpen(std::span<const std::string_view> arguments, const std::filesystem::
   return 0;
 }
 
+std::string NormalizeSdkMirrorArgument(std::string_view raw) {
+  while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.front()))) {
+    raw.remove_prefix(1);
+  }
+  while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.back()))) {
+    raw.remove_suffix(1);
+  }
+  if (raw.size() == 7) {
+    bool is_default = true;
+    constexpr std::string_view keyword = "default";
+    for (std::size_t index = 0; index < keyword.size(); ++index) {
+      if (std::tolower(static_cast<unsigned char>(raw[index])) != keyword[index]) {
+        is_default = false;
+        break;
+      }
+    }
+    if (is_default) {
+      return "default";
+    }
+  }
+  constexpr std::string_view scheme = "https://";
+  if (!raw.starts_with(scheme)) {
+    throw UsageError("invalid --mirror value; expected an HTTPS releases URL or 'default'");
+  }
+  while (raw.size() > scheme.size() && raw.back() == '/') {
+    raw.remove_suffix(1);
+  }
+  const std::string_view rest = raw.substr(scheme.size());
+  if (rest.empty()) {
+    throw UsageError("invalid --mirror value; expected an HTTPS releases URL or 'default'");
+  }
+  const std::size_t slash = rest.find('/');
+  const std::string_view authority = slash == std::string_view::npos ? rest : rest.substr(0, slash);
+  const std::size_t colon = authority.find(':');
+  const std::string_view host = colon == std::string_view::npos ? authority : authority.substr(0, colon);
+  if (host.empty() || !std::isalnum(static_cast<unsigned char>(host.front())) ||
+      !std::isalnum(static_cast<unsigned char>(host.back()))) {
+    throw UsageError("invalid --mirror value; expected an HTTPS releases URL or 'default'");
+  }
+  for (const unsigned char ch : host) {
+    if (!std::isalnum(ch) && ch != '.' && ch != '-') {
+      throw UsageError("invalid --mirror value; expected an HTTPS releases URL or 'default'");
+    }
+  }
+  if (colon != std::string_view::npos) {
+    const std::string_view port = authority.substr(colon + 1);
+    if (port.empty() || port.size() > 5 ||
+        !std::ranges::all_of(port, [](unsigned char ch) { return std::isdigit(ch) != 0; })) {
+      throw UsageError("invalid --mirror value; expected an HTTPS releases URL or 'default'");
+    }
+    unsigned long port_value = 0;
+    for (const char ch : port) {
+      port_value = port_value * 10 + static_cast<unsigned long>(ch - '0');
+    }
+    if (port_value < 1 || port_value > 65535) {
+      throw UsageError("invalid --mirror value; expected an HTTPS releases URL or 'default'");
+    }
+  }
+  if (slash != std::string_view::npos) {
+    std::string_view path = rest.substr(slash + 1);
+    if (path.empty()) {
+      throw UsageError("invalid --mirror value; expected an HTTPS releases URL or 'default'");
+    }
+    while (true) {
+      const std::size_t next_slash = path.find('/');
+      const std::string_view segment = next_slash == std::string_view::npos ? path : path.substr(0, next_slash);
+      if (segment.empty() || segment == "." || segment == "..") {
+        throw UsageError("invalid --mirror value; expected an HTTPS releases URL or 'default'");
+      }
+      for (const unsigned char ch : segment) {
+        if (!std::isalnum(ch) && ch != '.' && ch != '_' && ch != '~' && ch != '-') {
+          throw UsageError("invalid --mirror value; expected an HTTPS releases URL or 'default'");
+        }
+      }
+      if (next_slash == std::string_view::npos) {
+        break;
+      }
+      path.remove_prefix(next_slash + 1);
+    }
+  }
+  return std::string(raw);
+}
+
 int RunSdk(std::span<const std::string_view> arguments, const SdkLocation& sdk, std::ostream& output) {
   if (arguments.empty() || (arguments.size() == 1 && (arguments[0] == "--help" || arguments[0] == "-h"))) {
     output << "Manage installed HuxerUI SDK versions.\n\nUsage:\n" << sdk_commands;
@@ -3221,6 +3411,7 @@ int RunSdk(std::span<const std::string_view> arguments, const SdkLocation& sdk, 
   }
   bool check = false;
   bool yes = false;
+  std::optional<std::string> mirror;
   std::string_view target_version;
   if (command == "use") {
     if (arguments.empty()) {
@@ -3239,16 +3430,23 @@ int RunSdk(std::span<const std::string_view> arguments, const SdkLocation& sdk, 
   } else if (command != "update") {
     throw UsageError("expected sdk list, sdk use <version>, or sdk update");
   }
-  for (const auto argument : arguments) {
+  for (std::size_t index = 0; index < arguments.size(); ++index) {
+    const std::string_view argument = arguments[index];
     if (command == "update" && argument == "--check" && !check) {
       check = true;
     } else if (argument == "--yes" && !yes) {
       yes = true;
+    } else if (argument == "--mirror" && !mirror) {
+      if (index + 1 >= arguments.size()) {
+        throw UsageError("--mirror requires an HTTPS releases URL or 'default'");
+      }
+      mirror = NormalizeSdkMirrorArgument(arguments[++index]);
     } else {
       throw UsageError("unknown or repeated sdk option: " + std::string(argument));
     }
   }
-  return RunSdkInstaller(sdk, command, target_version, check, yes, output);
+  return RunSdkInstaller(sdk, command, target_version, check, yes, output,
+                         mirror ? std::string_view(*mirror) : std::string_view{});
 }
 
 } // namespace

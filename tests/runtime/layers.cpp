@@ -31,7 +31,6 @@ State<int> layer_anchor_variant;
 State<bool> local_anchor_transform_changed;
 State<int> layer_environment_value;
 State<bool> layer_environment_provider_visible;
-State<bool> invalid_popup_motion;
 int layer_app_compositions = 0;
 int layer_background_clicks = 0;
 int popup_focus_clicks = 0;
@@ -76,6 +75,12 @@ View ParameterizedBottomSheetContent(BottomSheetContext context, std::string lab
 View ParameterizedPopupContent(PopupContext context, std::string label, int value) {
   layer_popup_context = context;
   return ParameterizedLayerContent(std::move(label), value);
+}
+
+const FlattenedScene& BuildSettledFrame(TestPlatform& platform, UiWindow& runtime) {
+  runtime.BuildFrame();
+  SettlePresentation(platform, runtime);
+  return runtime.BuildFrame();
 }
 
 View LayerApp() {
@@ -123,7 +128,6 @@ View LocalAnchorTransformApp() {
 View SectionMenuLayerApp() {
   MenuStyle style = MenuStyle::Default();
   style.separator_color = section_separator_color;
-  style.separator_mode = MenuSeparatorMode::BetweenSections;
   ThemeDefinition definition;
   definition.Set(style);
   return Theme {std::move(definition), LayerApp()};
@@ -131,12 +135,11 @@ View SectionMenuLayerApp() {
 
 View AnimatedPopupLayerApp() {
   PopupStyle style = PopupStyle::Default();
-  style.motion = PresentationMotion{
-      .initial_scale = 0.8F,
-      .slide_distance = 12.0F,
-      .enter = TweenSpec{.duration = 0.2, .easing = Easing::Linear},
-      .exit = TweenSpec{.duration = 0.2, .easing = Easing::Linear},
-  };
+  const auto effect = PresentationEffect{TweenSpec{0.2, Easing::Linear}}
+                          .Opacity(0.0F)
+                          .Offset({0.0F, -12.0F})
+                          .Scale(0.8F);
+  style.motion = PresentationMotion{.enter = effect, .exit = effect};
   ThemeDefinition definition;
   definition.Set(std::move(style));
   return Theme {std::move(definition), LayerApp()};
@@ -144,11 +147,8 @@ View AnimatedPopupLayerApp() {
 
 View AnimatedMenuLayerApp() {
   MenuStyle style = MenuStyle::Default();
-  style.motion = PresentationMotion{
-      .initial_scale = 0.9F,
-      .enter = TweenSpec{.duration = 0.2},
-      .exit = TweenSpec{.duration = 0.2},
-  };
+  const auto effect = PresentationEffect{TweenSpec{0.2}}.Opacity(0.0F).Scale(0.9F);
+  style.motion = PresentationMotion{.enter = effect, .exit = effect};
   ThemeDefinition definition;
   definition.Set(std::move(style));
   return Theme {std::move(definition), LayerApp()};
@@ -362,18 +362,6 @@ View InvalidBottomSheetShadowApp() {
   return Theme {std::move(definition), LayerApp()};
 }
 
-View InvalidPopupMotionApp() {
-  invalid_popup_motion = UseState(true);
-  if (!invalid_popup_motion.Get()) {
-    return LayerApp();
-  }
-  PopupStyle style = PopupStyle::Default();
-  style.motion = PresentationMotion{.initial_scale = 0.0F};
-  ThemeDefinition definition;
-  definition.Set(std::move(style));
-  return Theme {std::move(definition), LayerApp()};
-}
-
 } // namespace
 
 TEST_CASE("TestLayerMutationsDoNotRecomposeApplicationRoot") {
@@ -387,12 +375,12 @@ TEST_CASE("TestLayerMutationsDoNotRecomposeApplicationRoot") {
   REQUIRE(layer_app_compositions == 1);
 
   const LayerId popup = layer_popup->ShowAt({80.0F, 40.0F}, [] { return Text("detached popup"); });
-  const FlattenedScene& shown = runtime.BuildFrame();
+  const FlattenedScene& shown = BuildSettledFrame(platform, runtime);
   REQUIRE(ContainsText(shown, "detached popup"));
   REQUIRE(layer_app_compositions == 1);
 
   REQUIRE(layer_popup->Dismiss(popup));
-  const FlattenedScene& dismissed = runtime.BuildFrame();
+  const FlattenedScene& dismissed = BuildSettledFrame(platform, runtime);
   REQUIRE(!ContainsText(dismissed, "detached popup"));
   REQUIRE(layer_app_compositions == 1);
 }
@@ -456,7 +444,7 @@ TEST_CASE("TestPopupAndMenuHandlesReplaceTheirActiveEntries") {
   const LayerId first_popup = layer_popup->ShowAt({80.0F, 40.0F}, [] { return Text("first popup"); });
   runtime.BuildFrame();
   const LayerId second_popup = layer_popup->ShowAt({80.0F, 40.0F}, [] { return Text("second popup"); });
-  const FlattenedScene& popup_replaced = runtime.BuildFrame();
+  const FlattenedScene& popup_replaced = BuildSettledFrame(platform, runtime);
   REQUIRE(!ContainsText(popup_replaced, "first popup"));
   REQUIRE(ContainsText(popup_replaced, "second popup"));
   REQUIRE(!layer_popup->Dismiss(first_popup));
@@ -466,7 +454,7 @@ TEST_CASE("TestPopupAndMenuHandlesReplaceTheirActiveEntries") {
   const LayerId first_menu = layer_menu->ShowAt({80.0F, 40.0F}, TestMenu("first menu"));
   runtime.BuildFrame();
   const LayerId second_menu = layer_menu->ShowAt({80.0F, 40.0F}, TestMenu("second menu"));
-  const FlattenedScene& menu_replaced = runtime.BuildFrame();
+  const FlattenedScene& menu_replaced = BuildSettledFrame(platform, runtime);
   REQUIRE(!ContainsText(menu_replaced, "first menu"));
   REQUIRE(ContainsText(menu_replaced, "second menu"));
   REQUIRE(!layer_menu->Dismiss(first_menu));
@@ -483,7 +471,7 @@ TEST_CASE("TestLayerStackIdentityDoesNotCollideWithViewKeys") {
   REQUIRE(ContainsText(initial, "keyed application"));
 
   layer_popup->ShowAt({80.0F, 40.0F}, [] { return Text("key-safe popup"); });
-  const FlattenedScene& shown = runtime.BuildFrame();
+  const FlattenedScene& shown = BuildSettledFrame(platform, runtime);
   REQUIRE(ContainsText(shown, "keyed application"));
   REQUIRE(ContainsText(shown, "key-safe popup"));
 }
@@ -572,6 +560,13 @@ TEST_CASE("TestAnchoredPresentationRejectsInvalidGeometry") {
   REQUIRE_THROWS_AS(layer_menu->Show(*layer_menu_target, {MenuItem("", [] {})}), std::invalid_argument);
   REQUIRE_THROWS_AS(
       layer_menu->Show(*layer_menu_target, TestMenu("menu"), MenuOptions{.width = 0.0F}), std::invalid_argument);
+  REQUIRE_THROWS_AS(
+      layer_menu->Show(*layer_menu_target, TestMenu("menu"), MenuOptions{.max_height = 0.0F}), std::invalid_argument);
+  REQUIRE_THROWS_AS(
+      layer_menu->Show(*layer_menu_target, TestMenu("menu"), MenuOptions{.max_height = -10.0F}), std::invalid_argument);
+  REQUIRE_THROWS_AS(
+      layer_menu->Show(*layer_menu_target, TestMenu("menu"), MenuOptions{.max_height = infinity}),
+      std::invalid_argument);
 }
 
 TEST_CASE("TestPresentationStylesRejectInvalidShadowsBeforeAttachingLayers") {
@@ -593,21 +588,10 @@ TEST_CASE("TestPresentationStylesRejectInvalidShadowsBeforeAttachingLayers") {
     REQUIRE_THROWS_AS(layer_bottom_sheet->Show([] { return Text("sheet"); }), std::invalid_argument);
   }
 
-  {
-    layer_popup.reset();
-    TestPlatform platform;
-    UiWindow runtime{InvalidPopupMotionApp, platform};
-    runtime.SetWindowMetrics({.viewport = {200.0F, 120.0F}});
-    runtime.BuildFrame();
-    const PopupHandle invalid_popup = *layer_popup;
-    REQUIRE_THROWS_AS(invalid_popup.Show(*layer_popup_target, [] { return Text("popup"); }), std::invalid_argument);
-
-    invalid_popup_motion = false;
-    runtime.BuildFrame();
-    const LayerId popup = layer_popup->Show(*layer_popup_target, [] { return Text("popup"); });
-    runtime.BuildFrame();
-    REQUIRE_THROWS_AS(invalid_popup.Update(popup, [] { return Text("updated"); }), std::invalid_argument);
-  }
+  REQUIRE_THROWS_AS(PresentationEffect{}.Scale(0.0F), std::invalid_argument);
+  REQUIRE_THROWS_AS(PresentationEffect{}.Opacity(1.1F), std::invalid_argument);
+  REQUIRE_THROWS_AS(PresentationEffect{}.Rotation(5.0F, TweenSpec{-1.0}), std::invalid_argument);
+  REQUIRE_THROWS_AS(PresentationEffect{SpringSpec{.damping_ratio = 0.0F}}, std::invalid_argument);
 }
 
 TEST_CASE("TestAnchoredPresentationClampsOversizedViewportMargin") {
@@ -649,7 +633,7 @@ TEST_CASE("TestAnchoredPresentationAlignsAndOffsetsFromAnchor") {
           .offset = {5.0F, 3.0F},
       }
   );
-  const std::optional<Rect> bounds = FindPresentedRectWithColor(runtime.BuildFrame(), popup_color);
+  const std::optional<Rect> bounds = FindPresentedRectWithColor(BuildSettledFrame(platform, runtime), popup_color);
   REQUIRE(bounds.has_value());
   REQUIRE(*bounds == Rect{65.0F, 37.0F, 20.0F, 10.0F});
   REQUIRE(layer_popup->Dismiss(popup));
@@ -675,7 +659,7 @@ TEST_CASE("TestAnchoredPresentationKeepsHostCoordinatesInsideSafeArea") {
           .offset = {5.0F, 3.0F},
       }
   );
-  const std::optional<Rect> bounds = FindPresentedRectWithColor(runtime.BuildFrame(), popup_color);
+  const std::optional<Rect> bounds = FindPresentedRectWithColor(BuildSettledFrame(platform, runtime), popup_color);
   REQUIRE(bounds.has_value());
   REQUIRE(*bounds == Rect{75.0F, 57.0F, 20.0F, 10.0F});
 }
@@ -700,7 +684,7 @@ TEST_CASE("TestMenuSectionsAndSubmenusUseSemanticEntries") {
           }
       ),
   });
-  const FlattenedScene& root_menu = runtime.BuildFrame();
+  const FlattenedScene& root_menu = BuildSettledFrame(platform, runtime);
   REQUIRE(ContainsText(root_menu, "Rename"));
   const DrawRectCommand* separator = nullptr;
   for (const PaintCommand& command : root_menu.Commands()) {
@@ -718,21 +702,21 @@ TEST_CASE("TestMenuSectionsAndSubmenusUseSemanticEntries") {
   REQUIRE(submenu_item->y - first_item->y < 80.0F);
 
   ClickAt(runtime, {submenu_item->x + submenu_item->width * 0.5F, submenu_item->y + submenu_item->height * 0.5F}, 131);
-  const FlattenedScene& submenu = runtime.BuildFrame();
+  const FlattenedScene& submenu = BuildSettledFrame(platform, runtime);
   std::optional<Rect> archive = FindPresentedTextRect(submenu, "Archive");
   REQUIRE(archive.has_value());
 
   REQUIRE(runtime.HandleBack());
-  const FlattenedScene& root_after_back = runtime.BuildFrame();
+  const FlattenedScene& root_after_back = BuildSettledFrame(platform, runtime);
   REQUIRE(ContainsText(root_after_back, "Rename"));
   REQUIRE(!ContainsText(root_after_back, "Archive"));
 
   ClickAt(runtime, {submenu_item->x + submenu_item->width * 0.5F, submenu_item->y + submenu_item->height * 0.5F}, 132);
-  archive = FindPresentedTextRect(runtime.BuildFrame(), "Archive");
+  archive = FindPresentedTextRect(BuildSettledFrame(platform, runtime), "Archive");
   REQUIRE(archive.has_value());
 
   ClickAt(runtime, {archive->x + archive->width * 0.5F, archive->y + archive->height * 0.5F}, 133);
-  const FlattenedScene& dismissed = runtime.BuildFrame();
+  const FlattenedScene& dismissed = BuildSettledFrame(platform, runtime);
   REQUIRE(popup_focus_clicks == 1);
   REQUIRE(!ContainsText(dismissed, "Rename"));
   REQUIRE(!ContainsText(dismissed, "Archive"));
@@ -760,10 +744,10 @@ TEST_CASE("TestSubmenuLeavesItsParentInteractiveAndOutsideDismissesTheCascade") 
     });
   };
   show_menu();
-  const std::optional<Rect> more = FindPresentedTextRect(runtime.BuildFrame(), "More");
+  const std::optional<Rect> more = FindPresentedTextRect(BuildSettledFrame(platform, runtime), "More");
   REQUIRE(more.has_value());
   ClickAt(runtime, {more->x + more->width * 0.5F, more->y + more->height * 0.5F}, 134);
-  const FlattenedScene& submenu = runtime.BuildFrame();
+  const FlattenedScene& submenu = BuildSettledFrame(platform, runtime);
   REQUIRE(ContainsText(submenu, "Child action"));
 
   const std::optional<Rect> parent_action = FindPresentedTextRect(submenu, "Close chain");
@@ -773,22 +757,22 @@ TEST_CASE("TestSubmenuLeavesItsParentInteractiveAndOutsideDismissesTheCascade") 
       {parent_action->x + parent_action->width * 0.5F, parent_action->y + parent_action->height * 0.5F},
       135
   );
-  const FlattenedScene& parent_dismissed = runtime.BuildFrame();
+  const FlattenedScene& parent_dismissed = BuildSettledFrame(platform, runtime);
   REQUIRE(parent_menu_clicks == 1);
   REQUIRE(!ContainsText(parent_dismissed, "Close chain"));
   REQUIRE(!ContainsText(parent_dismissed, "Child action"));
 
   show_menu();
-  const std::optional<Rect> reopened_more = FindPresentedTextRect(runtime.BuildFrame(), "More");
+  const std::optional<Rect> reopened_more = FindPresentedTextRect(BuildSettledFrame(platform, runtime), "More");
   REQUIRE(reopened_more.has_value());
   ClickAt(
       runtime,
       {reopened_more->x + reopened_more->width * 0.5F, reopened_more->y + reopened_more->height * 0.5F},
       136
   );
-  REQUIRE(ContainsText(runtime.BuildFrame(), "Child action"));
+  REQUIRE(ContainsText(BuildSettledFrame(platform, runtime), "Child action"));
   ClickAt(runtime, {1.0F, 1.0F}, 137);
-  const FlattenedScene& outside_dismissed = runtime.BuildFrame();
+  const FlattenedScene& outside_dismissed = BuildSettledFrame(platform, runtime);
   REQUIRE(!ContainsText(outside_dismissed, "Close chain"));
   REQUIRE(!ContainsText(outside_dismissed, "Child action"));
 }
@@ -807,7 +791,7 @@ TEST_CASE("TestMenuCheckedAndDisabledItemsKeepTheirSemantics") {
       MenuItem("Checked", [] {}).Checked(true),
       MenuItem("Disabled", [] { ++parent_menu_clicks; }).Enabled(false),
   });
-  const FlattenedScene& shown = runtime.BuildFrame();
+  const FlattenedScene& shown = BuildSettledFrame(platform, runtime);
   REQUIRE(ContainsText(shown, "Checked"));
   REQUIRE_FALSE(ContainsText(shown, "\xE2\x9C\x93"));
   REQUIRE(FindPresentedStrokePathRect(shown, MenuStyle::Default().icon_tint).has_value());
@@ -856,14 +840,14 @@ TEST_CASE("TestMenuSectionMarksThemedSeparatorBoundaries") {
       MenuItem("First", [] {}),
       MenuItem("Second", [] {}),
   });
-  REQUIRE(FindRectWithColor(runtime.BuildFrame(), section_separator_color) == nullptr);
+  REQUIRE(FindRectWithColor(BuildSettledFrame(platform, runtime), section_separator_color) == nullptr);
 
   layer_menu->Show(*layer_menu_target, {
       MenuItem("First", [] {}),
       MenuSection{},
       MenuItem("Second", [] {}),
   });
-  REQUIRE(FindRectWithColor(runtime.BuildFrame(), section_separator_color) != nullptr);
+  REQUIRE(FindRectWithColor(BuildSettledFrame(platform, runtime), section_separator_color) != nullptr);
 }
 
 TEST_CASE("TestThemedPopupMotionAnimatesEnterExitAndPreservesOpenStateOnUpdate") {
@@ -1003,7 +987,7 @@ TEST_CASE("TestMenuUsesNaturalOrExplicitSurfaceWidthAndOptionalImages") {
       MenuItem(icon, "With icon", [] {}),
       MenuItem("No icon", [] {}),
   });
-  const FlattenedScene& natural = runtime.BuildFrame();
+  const FlattenedScene& natural = BuildSettledFrame(platform, runtime);
   const auto natural_surface = FindPresentedRectWithColor(natural, *MenuStyle::Default().surface.background);
   REQUIRE(natural_surface.has_value());
   REQUIRE(natural_surface->width >= MenuStyle::Default().minimum_width);
@@ -1019,14 +1003,14 @@ TEST_CASE("TestMenuUsesNaturalOrExplicitSurfaceWidthAndOptionalImages") {
   const std::optional<Rect> plain_label = FindPresentedTextRect(natural, "No icon");
   REQUIRE(icon_label.has_value());
   REQUIRE(plain_label.has_value());
-  REQUIRE(plain_label->x < icon_label->x);
+  REQUIRE(plain_label->x == Catch::Approx(icon_label->x));
   REQUIRE(std::ranges::any_of(natural.Commands(), [](const PaintCommand& command) {
     return std::holds_alternative<huxerui::DrawImageCommand>(command);
   }));
 
   layer_menu->Show(*layer_menu_target, TestMenu("Fixed width"), MenuOptions{.width = 240.0F});
   const std::optional<Rect> fixed_surface =
-      FindPresentedRectWithColor(runtime.BuildFrame(), *MenuStyle::Default().surface.background);
+      FindPresentedRectWithColor(BuildSettledFrame(platform, runtime), *MenuStyle::Default().surface.background);
   REQUIRE(fixed_surface.has_value());
   REQUIRE(fixed_surface->width == Catch::Approx(240.0F));
 
@@ -1035,7 +1019,7 @@ TEST_CASE("TestMenuUsesNaturalOrExplicitSurfaceWidthAndOptionalImages") {
       {MenuItem("Fixed submenu", std::vector<MenuEntry>{MenuItem("Child", [] {})})},
       MenuOptions{.width = 240.0F}
   );
-  const FlattenedScene& fixed_submenu = runtime.BuildFrame();
+  const FlattenedScene& fixed_submenu = BuildSettledFrame(platform, runtime);
   const std::optional<Rect> submenu_label = FindPresentedTextRect(fixed_submenu, "Fixed submenu");
   const std::optional<Rect> submenu_arrow =
       FindPresentedStrokePathRect(fixed_submenu, MenuStyle::Default().icon_tint);
@@ -1044,7 +1028,7 @@ TEST_CASE("TestMenuUsesNaturalOrExplicitSurfaceWidthAndOptionalImages") {
   REQUIRE(submenu_arrow->x > fixed_surface->x + fixed_surface->width * 0.75F);
 
   layer_menu->Show(*layer_menu_target, {MenuItem("Natural submenu", std::vector<MenuEntry>{MenuItem("Child", [] {})})});
-  const FlattenedScene& natural_submenu = runtime.BuildFrame();
+  const FlattenedScene& natural_submenu = BuildSettledFrame(platform, runtime);
   const std::optional<Rect> natural_submenu_surface =
       FindPresentedRectWithColor(natural_submenu, *MenuStyle::Default().surface.background);
   const std::optional<Rect> natural_submenu_arrow =
@@ -1053,6 +1037,91 @@ TEST_CASE("TestMenuUsesNaturalOrExplicitSurfaceWidthAndOptionalImages") {
   REQUIRE(natural_submenu_surface->width < 300.0F);
   REQUIRE(natural_submenu_arrow.has_value());
   REQUIRE(natural_submenu_arrow->x > natural_submenu_surface->x + natural_submenu_surface->width * 0.75F);
+}
+
+TEST_CASE("TestMenuAlignsIconsLabelsAndTrailingChecksAcrossSections") {
+  layer_menu.reset();
+  TestPlatform platform;
+  platform.platform_resources = BuiltinTestResources();
+  UiWindow runtime{LayerApp, platform};
+  runtime.SetWindowMetrics({.viewport = {520.0F, 360.0F}});
+  runtime.BuildFrame();
+
+  const MenuStyle style = MenuStyle::Default();
+  const auto show = [&](bool checked, MenuOptions options = {}) -> const FlattenedScene& {
+    layer_menu->Show(*layer_menu_target, {
+        MenuItem("Plain", [] {}).Shortcut(Key::P, {.control = true}),
+        MenuSection{},
+        MenuItem(MenuTestIcon(), "Show toolbar", [] {}).Checked(checked).Shortcut(Key::T, {.control = true}),
+        MenuItem(MenuTestIcon(), "Other", [] {}).IconTint(menu_icon_override).Checked(false),
+    }, options);
+    return BuildSettledFrame(platform, runtime);
+  };
+
+  const auto& off = show(false);
+  const auto off_surface = FindPresentedRectWithColor(off, *style.surface.background);
+  const auto off_shortcut = FindPresentedTextRect(off, "Ctrl+T");
+  REQUIRE(off_surface);
+  REQUIRE(off_shortcut);
+  CHECK_FALSE(FindPresentedStrokePathRect(off, style.icon_tint));
+
+  const auto& on = show(true);
+  const auto surface = FindPresentedRectWithColor(on, *style.surface.background);
+  const auto icon = FindPresentedRectWithColor(on, style.icon_tint);
+  const auto other_icon = FindPresentedRectWithColor(on, menu_icon_override);
+  const auto plain = FindPresentedTextRect(on, "Plain");
+  const auto label = FindPresentedTextRect(on, "Show toolbar");
+  const auto other = FindPresentedTextRect(on, "Other");
+  const auto shortcut = FindPresentedTextRect(on, "Ctrl+T");
+  const auto plain_shortcut = FindPresentedTextRect(on, "Ctrl+P");
+  const auto check = FindPresentedStrokePathRect(on, style.icon_tint);
+  REQUIRE(surface);
+  REQUIRE(icon);
+  REQUIRE(other_icon);
+  REQUIRE(plain);
+  REQUIRE(label);
+  REQUIRE(other);
+  REQUIRE(shortcut);
+  REQUIRE(plain_shortcut);
+  REQUIRE(check);
+  CHECK(surface->width == Catch::Approx(off_surface->width));
+  CHECK(icon->x == Catch::Approx(other_icon->x));
+  CHECK(label->x == Catch::Approx(plain->x));
+  CHECK(label->x == Catch::Approx(other->x));
+  CHECK(shortcut->x == Catch::Approx(off_shortcut->x));
+  CHECK(shortcut->x + shortcut->width == Catch::Approx(plain_shortcut->x + plain_shortcut->width));
+  CHECK(check->x > shortcut->x + shortcut->width);
+
+  const auto& narrow = show(true, {.width = 240.0F});
+  const auto narrow_label = FindPresentedTextRect(narrow, "Show toolbar");
+  const auto narrow_shortcut = FindPresentedTextRect(narrow, "Ctrl+T");
+  REQUIRE(narrow_label);
+  REQUIRE(narrow_shortcut);
+  CHECK(narrow_label->x + narrow_label->width + style.shortcut_spacing <= narrow_shortcut->x);
+}
+
+TEST_CASE("TestMenuCheckedSubmenuKeepsItsTrailingArrow") {
+  layer_menu.reset();
+  TestPlatform platform;
+  platform.platform_resources = BuiltinTestResources();
+  UiWindow runtime{LayerApp, platform};
+  runtime.SetWindowMetrics({.viewport = {520.0F, 240.0F}});
+  runtime.BuildFrame();
+
+  layer_menu->Show(*layer_menu_target, {MenuItem("More", TestMenu("Child")).Checked(true)});
+  const auto& scene = BuildSettledFrame(platform, runtime);
+  const auto label = FindPresentedTextRect(scene, "More");
+  const auto tint = MenuStyle::Default().icon_tint;
+  const auto check = FindPresentedStrokePathRect(scene, tint);
+  REQUIRE(label);
+  REQUIRE(check);
+  CHECK(check->x > label->x + label->width);
+  CHECK(std::ranges::count_if(scene.Commands(), [tint](const PaintCommand& command) {
+    const auto* path = std::get_if<StrokePathCommand>(&command);
+    return path && BrushIsColor(path->brush, tint);
+  }) == 2);
+  ClickAt(runtime, {label->x + label->width * 0.5F, label->y + label->height * 0.5F}, 139);
+  CHECK(ContainsText(BuildSettledFrame(platform, runtime), "Child"));
 }
 
 TEST_CASE("TestMenuVectorIconsUseThemedAndItemTint") {
@@ -1067,13 +1136,183 @@ TEST_CASE("TestMenuVectorIconsUseThemedAndItemTint") {
       MenuItem(MenuTestIcon(), "Themed icon", [] {}),
       MenuItem(MenuTestIcon(), "Override icon", [] {}).IconTint(menu_icon_override),
   });
-  const FlattenedScene& shown = runtime.BuildFrame();
+  const FlattenedScene& shown = BuildSettledFrame(platform, runtime);
   REQUIRE(FindPresentedRectWithColor(shown, MenuStyle::Default().icon_tint).has_value());
   REQUIRE(FindPresentedRectWithColor(shown, menu_icon_override).has_value());
 
   const ImageAsset raster = ImageAsset::FromEncoded(MakeTestPng(16, 16));
   layer_menu->Show(*layer_menu_target, {MenuItem(raster, "Raster icon", [] {}).IconTint(menu_icon_override)});
   REQUIRE_THROWS_AS(runtime.BuildFrame(), std::invalid_argument);
+}
+
+TEST_CASE("TestMenuCapsToViewportAndScrollsVerticallyWithoutAffectingShortMenus") {
+  layer_menu.reset();
+
+  TestPlatform platform;
+  platform.platform_resources = BuiltinTestResources();
+  UiWindow runtime{LayerApp, platform};
+  runtime.SetWindowMetrics({
+      .viewport = {320.0F, 200.0F},
+      .safe_area = {.top = 12.0F, .right = 0.0F, .bottom = 16.0F, .left = 0.0F},
+  });
+  runtime.BuildFrame();
+
+  layer_menu->Show(*layer_menu_target, {
+      MenuItem("Short A", [] {}),
+      MenuItem("Short B", [] {}),
+  }, MenuOptions{.viewport_margin = 10.0F});
+  const FlattenedScene& short_scene = BuildSettledFrame(platform, runtime);
+  const std::optional<Rect> short_surface =
+      FindPresentedRectWithColor(short_scene, *MenuStyle::Default().surface.background);
+  REQUIRE(short_surface.has_value());
+  CHECK(short_surface->height < 110.0F);
+
+  int activated = -1;
+  std::vector<MenuEntry> tall_entries;
+  for (int i = 0; i < 12; ++i) {
+    tall_entries.emplace_back(MenuItem("Entry " + std::to_string(i), [&, i] { activated = i; }));
+  }
+  layer_menu->Show(*layer_menu_target, std::move(tall_entries), MenuOptions{.viewport_margin = 10.0F});
+  const FlattenedScene& initial_tall = BuildSettledFrame(platform, runtime);
+  const std::optional<Rect> tall_surface =
+      FindPresentedRectWithColor(initial_tall, *MenuStyle::Default().surface.background);
+  REQUIRE(tall_surface.has_value());
+  CHECK(tall_surface->y == Catch::Approx(22.0F));
+  CHECK(tall_surface->height == Catch::Approx(152.0F));
+
+  // Wheel input outside the menu hits the root barrier and does not scroll the menu.
+  CHECK(runtime.HandleScrollInput({.position = {300.0F, 180.0F}, .delta_y = 120.0F}) == Point{});
+
+  const Point menu_center{
+      tall_surface->x + tall_surface->width * 0.5F,
+      tall_surface->y + tall_surface->height * 0.5F,
+  };
+  // Pointer press on a partially visible item does not auto-scroll the item away before release.
+  CHECK(runtime.HandleScrollInput({.position = menu_center, .delta_y = 20.0F}).y == Catch::Approx(20.0F));
+  const FlattenedScene& partially_scrolled = BuildSettledFrame(platform, runtime);
+  const std::optional<Rect> partial_item = FindPresentedTextRect(partially_scrolled, "Entry 4");
+  REQUIRE(partial_item.has_value());
+  const Point partial_press{menu_center.x, tall_surface->y + tall_surface->height - 6.0F};
+  runtime.HandlePointerEvent({
+      PointerEventType::Down, 239, partial_press, PointerDeviceKind::Mouse, PointerButton::Primary,
+      PointerButton::Primary,
+  });
+  const FlattenedScene& during_press = runtime.BuildFrame();
+  const std::optional<Rect> partial_during_press = FindPresentedTextRect(during_press, "Entry 4");
+  REQUIRE(partial_during_press.has_value());
+  CHECK(partial_during_press->y == Catch::Approx(partial_item->y));
+  runtime.HandlePointerEvent({PointerEventType::Cancel, 239, partial_press, PointerDeviceKind::Mouse});
+
+  CHECK(runtime.HandleScrollInput({.position = menu_center, .delta_y = 500.0F}).y > 0.0F);
+  const FlattenedScene& scrolled = BuildSettledFrame(platform, runtime);
+  const std::optional<Rect> last_item = FindPresentedTextRect(scrolled, "Entry 11");
+  REQUIRE(last_item.has_value());
+  CHECK(last_item->y >= tall_surface->y);
+  CHECK(last_item->y + last_item->height <= tall_surface->y + tall_surface->height);
+
+  ClickAt(runtime, {last_item->x + last_item->width * 0.5F, last_item->y + last_item->height * 0.5F}, 240);
+  const FlattenedScene& after_click = BuildSettledFrame(platform, runtime);
+  CHECK(activated == 11);
+  CHECK_FALSE(ContainsText(after_click, "Entry 11"));
+}
+
+TEST_CASE("TestMenuMaxHeightKeyboardNavigationAndSubmenuScrollDismissal") {
+  static std::optional<MenuHandle> themed_menu;
+  static std::optional<ViewHandle> themed_target;
+  static State<std::optional<float>> style_max_height;
+  themed_menu.reset();
+  themed_target.reset();
+
+  TestPlatform platform;
+  platform.platform_resources = BuiltinTestResources();
+  UiWindow runtime([]() -> View {
+    style_max_height = UseState<std::optional<float>>(110.0F);
+    MenuStyle style = MenuStyle::Default();
+    style.maximum_height = style_max_height.Get();
+    style.motion = std::nullopt;
+    return Theme {
+      ThemeDefinition{}.Set(style),
+      Scope([]() -> View {
+        themed_menu = UseMenu();
+        themed_target = UseViewHandle();
+        return Button("Menu trigger").With(Frame{80.0F, 28.0F}, *themed_target);
+      }),
+    };
+  }, platform);
+  runtime.SetWindowMetrics({.viewport = {420.0F, 300.0F}});
+  runtime.BuildFrame();
+
+  int activated = -1;
+  const auto make_entries = [&] {
+    std::vector<MenuEntry> sub_items;
+    for (int j = 0; j < 8; ++j) {
+      sub_items.emplace_back(MenuItem("Sub " + std::to_string(j), [&, j] { activated = 100 + j; }));
+    }
+    std::vector<MenuEntry> entries;
+    entries.emplace_back(MenuItem("Submenu", std::move(sub_items)));
+    for (int i = 1; i < 9; ++i) {
+      entries.emplace_back(MenuItem("Action " + std::to_string(i), [&, i] { activated = i; }));
+    }
+    return entries;
+  };
+
+  // Theme MenuStyle::maximum_height caps the surface when MenuOptions::max_height is unset.
+  themed_menu->Show(*themed_target, make_entries());
+  const std::optional<Rect> style_capped =
+      FindPresentedRectWithColor(runtime.BuildFrame(), *MenuStyle::Default().surface.background);
+  REQUIRE(style_capped.has_value());
+  CHECK(style_capped->height == Catch::Approx(110.0F));
+
+  // MenuOptions::max_height overrides MenuStyle::maximum_height for that request.
+  themed_menu->Show(*themed_target, make_entries(), MenuOptions{.max_height = 132.0F});
+  const FlattenedScene& options_scene = runtime.BuildFrame();
+  const std::optional<Rect> options_capped =
+      FindPresentedRectWithColor(options_scene, *MenuStyle::Default().surface.background);
+  REQUIRE(options_capped.has_value());
+  CHECK(options_capped->height == Catch::Approx(132.0F));
+
+  // ArrowRight opens the submenu; ArrowLeft closes the submenu without closing the root menu.
+  REQUIRE(runtime.HandleKeyEvent({KeyEventType::Down, Key::ArrowRight}));
+  const FlattenedScene& submenu_open = runtime.BuildFrame();
+  REQUIRE(ContainsText(submenu_open, "Sub 0"));
+  REQUIRE(runtime.HandleKeyEvent({KeyEventType::Down, Key::ArrowLeft}));
+  const FlattenedScene& submenu_closed = runtime.BuildFrame();
+  CHECK_FALSE(ContainsText(submenu_closed, "Sub 0"));
+  REQUIRE(ContainsText(submenu_closed, "Submenu"));
+
+  // Reopen the submenu, verify scrolling inside the submenu keeps it open, and scrolling the parent closes it.
+  REQUIRE(runtime.HandleKeyEvent({KeyEventType::Down, Key::ArrowRight}));
+  const FlattenedScene& submenu_reopened = runtime.BuildFrame();
+  const std::optional<Rect> sub_zero = FindPresentedTextRect(submenu_reopened, "Sub 0");
+  REQUIRE(sub_zero.has_value());
+  CHECK(runtime.HandleScrollInput({.position = {sub_zero->x + 10.0F, sub_zero->y + 10.0F}, .delta_y = 300.0F}).y >
+        0.0F);
+  CHECK(ContainsText(runtime.BuildFrame(), "Sub 7"));
+
+  const Point parent_point{options_capped->x + 16.0F, options_capped->y + options_capped->height - 16.0F};
+  CHECK(runtime.HandleScrollInput({.position = parent_point, .delta_y = 80.0F}).y > 0.0F);
+  const FlattenedScene& after_parent_scroll = runtime.BuildFrame();
+  CHECK_FALSE(ContainsText(after_parent_scroll, "Sub 7"));
+  CHECK(ContainsText(after_parent_scroll, "Action 3"));
+
+  // ArrowDown navigates to the offscreen bottom action, reveals it into view, and Enter activates it.
+  for (int step = 0; step < 8; ++step) {
+    REQUIRE(runtime.HandleKeyEvent({KeyEventType::Down, Key::ArrowDown}));
+  }
+  const FlattenedScene& revealed = runtime.BuildFrame();
+  const std::optional<Rect> action_eight = FindPresentedTextRect(revealed, "Action 8");
+  REQUIRE(action_eight.has_value());
+  CHECK(action_eight->y >= options_capped->y);
+  CHECK(action_eight->y + action_eight->height <= options_capped->y + options_capped->height);
+
+  REQUIRE(runtime.HandleKeyEvent({KeyEventType::Down, Key::Enter}));
+  runtime.BuildFrame();
+  CHECK(activated == 8);
+
+  // Invalid MenuStyle::maximum_height throws std::invalid_argument.
+  style_max_height = 0.0F;
+  runtime.BuildFrame();
+  REQUIRE_THROWS_AS(themed_menu->Show(*themed_target, TestMenu("Invalid style max height")), std::invalid_argument);
 }
 
 TEST_CASE("TestBottomSheetPlacementContextAndBackDismissal") {
@@ -1153,6 +1392,35 @@ TEST_CASE("TestMaterialBottomSheetPlacesItsDragHandleWithVerticalPadding") {
   REQUIRE(handle->height == style.drag_handle_size.height);
   REQUIRE(handle->y - surface->y == style.drag_handle_padding.top);
   REQUIRE(content->y - (handle->y + handle->height) == style.drag_handle_padding.bottom);
+}
+
+TEST_CASE("Bottom sheet drag return can animate independently of entry") {
+  TestPlatform platform;
+  UiWindow runtime{[]() -> View {
+    auto style = BottomSheetStyle::Default();
+    style.enter = SnapSpec{};
+    style.settle_motion = TweenSpec{.duration = 0.2, .easing = Easing::Linear};
+    return Theme {ThemeDefinition{}.Set(style), Scope(BottomSheetThemeContent)};
+  }, platform};
+  runtime.SetWindowMetrics({.viewport = {240.0F, 180.0F}});
+  runtime.BuildFrame();
+  layer_bottom_sheet->Show([] { return Spacer().With(Frame{.height = 80.0F}); });
+  const auto style = BottomSheetStyle::Default();
+  const auto handle = [&] {
+    return FindPresentedRectWithColor(runtime.BuildFrame(), style.drag_handle, style.drag_handle_size).value();
+  };
+  const Rect initial = handle();
+  const Point start{initial.x + initial.width * 0.5F, initial.y + initial.height * 0.5F};
+  const Point end{start.x, start.y + 24.0F};
+  runtime.HandlePointerEvent({PointerEventType::Down, 1, start, PointerDeviceKind::Touch});
+  runtime.HandlePointerEvent({PointerEventType::Move, 1, end, PointerDeviceKind::Touch});
+  REQUIRE(handle().y == Catch::Approx(initial.y + 24.0F));
+  runtime.HandlePointerEvent({PointerEventType::Up, 1, end, PointerDeviceKind::Touch});
+  runtime.BuildFrame();
+  platform.AdvanceTime(0.1);
+  REQUIRE(handle().y == Catch::Approx(initial.y + 12.0F));
+  platform.AdvanceTime(0.1);
+  REQUIRE(handle().y == Catch::Approx(initial.y));
 }
 
 TEST_CASE("TestMaterialBottomSheetDragHandleMovesSettlesCancelsAndDismisses") {
@@ -1294,6 +1562,62 @@ TEST_CASE("TestBottomSheetDragUsesDismissRequestCallback") {
   REQUIRE(settled_surface->y == Catch::Approx(initial_surface->y));
 }
 
+TEST_CASE("Dialog tracks reverse without jumping and keep the barrier until the scrim settles", "[layers]") {
+  TestPlatform platform;
+  UiWindow runtime{[]() -> View {
+    DialogStyle style;
+    style.scrim = Color::Rgb(0, 0, 0, 0.8F);
+    style.motion = PresentationMotion{
+        .enter = PresentationEffect{TweenSpec{0.4, Easing::Linear}}
+                     .Opacity(0.0F, TweenSpec{0.2, Easing::Linear})
+                     .Offset({0.0F, 20.0F}),
+        .exit = PresentationEffect{TweenSpec{0.15, Easing::Linear}}.Opacity(0.0F).Offset({0.0F, -10.0F}),
+    };
+    style.scrim_motion = ScrimMotion{TweenSpec{0.4, Easing::Linear}, TweenSpec{0.5, Easing::Linear}};
+    ThemeDefinition definition;
+    definition.Set(std::move(style));
+    return Theme {std::move(definition), LayerApp()};
+  }, platform};
+  runtime.SetWindowMetrics({.viewport = {320.0F, 240.0F}});
+  runtime.BuildFrame();
+
+  const auto content = [] { return Text("timed"); };
+  const LayerId dialog = layer_dialogs->Show(content);
+  runtime.BuildFrame();
+  platform.AdvanceTime(0.1);
+  const auto& entering = runtime.BuildFrame();
+  const auto* label = FindMountedText(*detail::InternalAccess::MountedRoot(runtime.CoreRuntime()), "timed");
+  REQUIRE(label != nullptr);
+  const Rect before = label->PresentationBounds();
+  CHECK(label->PresentationOpacity() == Catch::Approx(0.5F));
+  CHECK(RectAlpha(entering, {0.0F, 0.0F, 320.0F, 240.0F}).value() == Catch::Approx(0.2F));
+  REQUIRE(layer_dialogs->Dismiss(dialog));
+  runtime.BuildFrame();
+  label = FindMountedText(*detail::InternalAccess::MountedRoot(runtime.CoreRuntime()), "timed");
+  REQUIRE(label != nullptr);
+  CHECK(label->PresentationBounds() == before);
+  CHECK(label->PresentationOpacity() == Catch::Approx(0.5F));
+
+  platform.AdvanceTime(0.08);
+  runtime.BuildFrame();
+  REQUIRE(layer_dialogs->Update(dialog, content));
+  runtime.BuildFrame();
+  SettlePresentation(platform, runtime);
+  const auto* reopened = FindMountedText(*detail::InternalAccess::MountedRoot(runtime.CoreRuntime()), "timed");
+  REQUIRE(reopened != nullptr);
+  CHECK(reopened->PresentationOpacity() == 1.0F);
+  REQUIRE(layer_dialogs->Dismiss(dialog));
+  runtime.BuildFrame();
+  platform.AdvanceTime(0.25);
+  const auto& closing = runtime.BuildFrame();
+  CHECK(RectAlpha(closing, {0.0F, 0.0F, 320.0F, 240.0F}).value() == Catch::Approx(0.4F));
+  const int clicks = layer_background_clicks;
+  ClickAt(runtime, {30.0F, 15.0F});
+  CHECK(layer_background_clicks == clicks);
+  SettlePresentation(platform, runtime);
+  CHECK_FALSE(layer_dialogs->Update(dialog, content));
+}
+
 TEST_CASE("TestCapturedReducedMotionSettlesBothLayerAndPresentationMotionImmediately") {
   layer_dialogs.reset();
 
@@ -1362,7 +1686,7 @@ TEST_CASE("TestBackPassesThroughNotificationLayers") {
   runtime.BuildFrame();
 
   REQUIRE(runtime.HandleBack());
-  const FlattenedScene& dismissed = runtime.BuildFrame();
+  const FlattenedScene& dismissed = BuildSettledFrame(platform, runtime);
   REQUIRE(!ContainsText(dismissed, "dialog below toast"));
   REQUIRE(ContainsText(dismissed, "toast above dialog"));
 }
@@ -1414,16 +1738,16 @@ TEST_CASE("TestPopupContextAndMenuActionDismissTheirOwnLayers") {
     layer_popup_context = context;
     return Text("context popup");
   });
-  REQUIRE(ContainsText(runtime.BuildFrame(), "context popup"));
+  REQUIRE(ContainsText(BuildSettledFrame(platform, runtime), "context popup"));
   REQUIRE(layer_popup_context->Id() == popup);
   REQUIRE(layer_popup_context->Dismiss());
-  REQUIRE(!ContainsText(runtime.BuildFrame(), "context popup"));
+  REQUIRE(!ContainsText(BuildSettledFrame(platform, runtime), "context popup"));
 
   const LayerId menu = layer_menu->Show(*layer_menu_target, TestMenu("context menu", [] { ++popup_focus_clicks; }));
-  REQUIRE(ContainsText(runtime.BuildFrame(), "context menu"));
+  REQUIRE(ContainsText(BuildSettledFrame(platform, runtime), "context menu"));
   runtime.HandleKeyEvent({KeyEventType::Down, Key::Enter});
   REQUIRE(popup_focus_clicks == 1);
-  REQUIRE(!ContainsText(runtime.BuildFrame(), "context menu"));
+  REQUIRE(!ContainsText(BuildSettledFrame(platform, runtime), "context menu"));
   REQUIRE(!layer_menu->Dismiss(menu));
   REQUIRE(layer_app_compositions == 1);
 }
@@ -1441,7 +1765,7 @@ TEST_CASE("TestAnchoredPopupTracksPresentationBounds") {
   layer_popup->Show(*layer_popup_target, [popup_color] {
     return Text("anchored popup").With(huxerui::Frame{50.0F, 20.0F}, huxerui::Background{popup_color});
   });
-  const std::optional<Rect> initial_bounds = FindPresentedRectWithColor(runtime.BuildFrame(), popup_color);
+  const auto initial_bounds = FindPresentedRectWithColor(BuildSettledFrame(platform, runtime), popup_color);
   REQUIRE(initial_bounds.has_value());
 
   layer_anchor_offset = 50.0F;
@@ -1450,7 +1774,7 @@ TEST_CASE("TestAnchoredPopupTracksPresentationBounds") {
   REQUIRE(moved_bounds->x == initial_bounds->x + 30.0F);
 
   ClickAt(runtime, {190.0F, 110.0F}, 121);
-  REQUIRE(!ContainsText(runtime.BuildFrame(), "anchored popup"));
+  REQUIRE(!ContainsText(BuildSettledFrame(platform, runtime), "anchored popup"));
 }
 
 TEST_CASE("TestPopupTracksAndUpdatesNodeLocalAnchorBoundsWithoutReplacingContent") {
@@ -1476,7 +1800,7 @@ TEST_CASE("TestPopupTracksAndUpdatesNodeLocalAnchorBoundsWithoutReplacingContent
           .viewport_margin = 0.0F,
       }
   );
-  const std::optional<Rect> initial_bounds = FindPresentedRectWithColor(runtime.BuildFrame(), popup_color);
+  const auto initial_bounds = FindPresentedRectWithColor(BuildSettledFrame(platform, runtime), popup_color);
   REQUIRE(initial_bounds == Rect{30.0F, 19.0F, 20.0F, 10.0F});
   REQUIRE(local_anchor_content_compositions == 1);
 
@@ -1507,7 +1831,7 @@ TEST_CASE("TestPopupTracksAndUpdatesNodeLocalAnchorBoundsWithoutReplacingContent
       std::string{"local popup"},
       7
   );
-  REQUIRE(ContainsText(runtime.BuildFrame(), "local popup 7"));
+  REQUIRE(ContainsText(BuildSettledFrame(platform, runtime), "local popup 7"));
   REQUIRE(layer_popup->Dismiss(bound_factory));
 }
 
@@ -1533,7 +1857,7 @@ TEST_CASE("TestPopupLocalAnchorFollowsTheCurrentResolvedTransform") {
           .viewport_margin = 0.0F,
       }
   );
-  const std::optional<Rect> initial_popup = FindPresentedRectWithColor(runtime.BuildFrame(), popup_color);
+  const auto initial_popup = FindPresentedRectWithColor(BuildSettledFrame(platform, runtime), popup_color);
   const detail::MountedNode* mounted_anchor = runtime.RootNode();
   REQUIRE(mounted_anchor != nullptr);
   const Rect initial_anchor = mounted_anchor->LocalToWindowBounds(local_anchor);
@@ -1558,11 +1882,12 @@ TEST_CASE("TestAnchoredPresentationDismissesWhenAnchorUnmounts") {
   runtime.BuildFrame();
 
   const LayerId popup = layer_popup->Show(*layer_popup_target, [] { return Text("attached popup"); });
-  REQUIRE(ContainsText(runtime.BuildFrame(), "attached popup"));
+  REQUIRE(ContainsText(BuildSettledFrame(platform, runtime), "attached popup"));
 
   layer_anchor_visible = false;
-  REQUIRE(!ContainsText(runtime.BuildFrame(), "attached popup"));
+  runtime.BuildFrame();
   REQUIRE(!layer_popup->Dismiss(popup));
+  REQUIRE(!ContainsText(BuildSettledFrame(platform, runtime), "attached popup"));
 }
 
 TEST_CASE("TestLocalAnchoredPresentationDismissesWhenAnchorUnmounts") {
@@ -1575,11 +1900,12 @@ TEST_CASE("TestLocalAnchoredPresentationDismissesWhenAnchorUnmounts") {
 
   const LayerId popup = layer_popup->ShowAtAnchor(
       *layer_popup_target, {5.0F, 5.0F, 20.0F, 10.0F}, [] { return Text("local attached popup"); });
-  REQUIRE(ContainsText(runtime.BuildFrame(), "local attached popup"));
+  REQUIRE(ContainsText(BuildSettledFrame(platform, runtime), "local attached popup"));
 
   layer_anchor_visible = false;
-  REQUIRE(!ContainsText(runtime.BuildFrame(), "local attached popup"));
+  runtime.BuildFrame();
   REQUIRE(!layer_popup->Dismiss(popup));
+  REQUIRE(!ContainsText(BuildSettledFrame(platform, runtime), "local attached popup"));
 }
 
 TEST_CASE("TestAnchoredPresentationFollowsViewHandleAcrossReplacement") {
@@ -1590,7 +1916,7 @@ TEST_CASE("TestAnchoredPresentationFollowsViewHandleAcrossReplacement") {
 
   const LayerId popup = layer_popup->Show(
       *layer_popup_target, [] { return Text("attached popup"); }, PopupOptions{.viewport_margin = 0.0F});
-  const auto initial = FindPresentedTextRect(runtime.BuildFrame(), "attached popup");
+  const auto initial = FindPresentedTextRect(BuildSettledFrame(platform, runtime), "attached popup");
   REQUIRE(initial);
 
   layer_anchor_variant = 1;
@@ -1616,7 +1942,7 @@ TEST_CASE("TestNestedAnchorsSettleInOneFrame") {
   runtime.BuildFrame();
   REQUIRE(nested_menu.has_value());
   nested_menu->Show(*nested_menu_target, TestMenu("nested menu"));
-  const std::optional<Rect> initial_bounds = FindPresentedRectWithColor(runtime.BuildFrame(), nested_menu_color);
+  const auto initial_bounds = FindPresentedRectWithColor(BuildSettledFrame(platform, runtime), nested_menu_color);
   REQUIRE(initial_bounds.has_value());
 
   layer_anchor_offset = 50.0F;
@@ -1633,11 +1959,11 @@ TEST_CASE("TestPopupAndMenuShareAViewHandle") {
 
   const auto popup = layer_popup->Show(*layer_popup_target, [] { return Text("shared target popup"); });
   const auto menu = layer_menu->Show(*layer_popup_target, TestMenu("shared target menu"));
-  REQUIRE(ContainsText(runtime.BuildFrame(), "shared target popup"));
+  REQUIRE(ContainsText(BuildSettledFrame(platform, runtime), "shared target popup"));
   REQUIRE(ContainsText(runtime.BuildFrame(), "shared target menu"));
 
   REQUIRE(layer_popup->Dismiss(popup));
-  const auto& frame = runtime.BuildFrame();
+  const auto& frame = BuildSettledFrame(platform, runtime);
   REQUIRE_FALSE(ContainsText(frame, "shared target popup"));
   REQUIRE(ContainsText(frame, "shared target menu"));
   REQUIRE(layer_menu->Dismiss(menu));
@@ -1656,13 +1982,13 @@ TEST_CASE("TestMenuTrapsFocusAndDismissesOnBack") {
       MenuItem("first menu item", [] { ++popup_focus_clicks; }),
       MenuItem("second menu item", [] {}),
   });
-  REQUIRE(ContainsText(runtime.BuildFrame(), "first menu item"));
+  REQUIRE(ContainsText(BuildSettledFrame(platform, runtime), "first menu item"));
 
   runtime.HandleKeyEvent({KeyEventType::Down, Key::Enter});
   REQUIRE(popup_focus_clicks == 1);
 
   runtime.HandleKeyEvent({KeyEventType::Down, Key::Escape});
-  REQUIRE(!ContainsText(runtime.BuildFrame(), "first menu item"));
+  REQUIRE(!ContainsText(BuildSettledFrame(platform, runtime), "first menu item"));
 }
 
 TEST_CASE("TestPopupRetainsAnchorFocusOnlyForNonFocusableContent") {
@@ -1694,7 +2020,7 @@ TEST_CASE("TestPopupRetainsAnchorFocusOnlyForNonFocusableContent") {
           .retain_anchor_focus = true,
       }
   );
-  const std::optional<Rect> retained = FindPresentedTextRect(runtime.BuildFrame(), "retained popup");
+  const std::optional<Rect> retained = FindPresentedTextRect(BuildSettledFrame(platform, runtime), "retained popup");
   REQUIRE(retained.has_value());
   ClickAt(runtime, {retained->x + retained->width * 0.5F, retained->y + retained->height * 0.5F}, 141);
   REQUIRE(find_semantic(*runtime.BuildCommit().semantic_frame, "popup anchor").focused);
@@ -2154,12 +2480,12 @@ TEST_CASE("TestDebugLayoutGuidesFollowScrollClipsAndDoNotRequestFramesOrConsumeC
     return Text("popup content").With(Padding{13.0F});
   });
   REQUIRE(popup_id != LayerId{});
-  const auto& popup = runtime.BuildFrame();
+  const auto& popup = BuildSettledFrame(platform, runtime);
   REQUIRE(ContainsText(popup, "popup content"));
   REQUIRE(padding_guides(popup) == application_padding);
 
   REQUIRE(layer_popup->Dismiss(popup_id));
-  runtime.BuildFrame();
+  BuildSettledFrame(platform, runtime);
   ClickAt(runtime, {25.0F, 20.0F});
   REQUIRE(layer_background_clicks == 1);
   REQUIRE(layer_app_compositions == 1);

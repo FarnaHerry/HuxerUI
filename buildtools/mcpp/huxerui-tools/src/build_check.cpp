@@ -11,12 +11,14 @@
 // payloads -- because they compile against different C libraries.
 
 import std;
-import huxerui.rules.sources;
+import huxerui.build.support;
 import tomlplusplus;
+
+#include "cmake_list.h"
 
 namespace {
 
-namespace sources = huxerui::rules::sources;
+namespace support = huxerui::build::support;
 
 std::vector<std::string> failures;
 
@@ -52,7 +54,7 @@ std::set<std::string> expand(const std::filesystem::path& root,
             const bool negated = glob.starts_with("!");
             const std::string_view pattern =
                 negated ? std::string_view(glob).substr(1) : std::string_view(glob);
-            if (sources::matches(pattern, rel)) (negated ? dropped : kept).insert(rel);
+            if (support::matches(pattern, rel)) (negated ? dropped : kept).insert(rel);
         }
     }
     for (const std::string& d : dropped) kept.erase(d);
@@ -108,6 +110,23 @@ void check_core_sources(const std::filesystem::path& root, const toml::table& ma
     if (expand(root, { glob }).empty()) fail("core source glob '" + glob + "' matches no file");
 }
 
+void check_testing_sources(const std::filesystem::path& root, const toml::table& manifest) {
+    const auto* testing = manifest["features"]["testing"].as_table();
+    const auto cmake = read(root / "cmake/HuxerUITesting.cmake");
+    const auto entries = cmake_list(cmake, "add_library(huxerui_testing STATIC");
+    if (!testing || entries.empty()) {
+        fail("cannot find the testing sources in mcpp.toml or HuxerUITesting.cmake");
+        return;
+    }
+    std::set<std::string> expected{"modules/testing.cppm"};
+    constexpr std::string_view prefix = "${HUXERUI_PROJECT_DIR}/";
+    for (const auto& entry : entries)
+        expected.insert(entry.starts_with(prefix) ? entry.substr(prefix.size()) : entry);
+    const auto actual = expand(root, string_array(*testing, "sources"));
+    if (expected != actual)
+        fail("testing sources differ: expected " + join(expected) + ", found " + join(actual));
+}
+
 void check_platform(const std::filesystem::path& root, const toml::table& manifest,
                     std::string_view cmake_file, std::string_view selector) {
     const std::string text = read(root / "cmake" / "platform" / std::string(cmake_file));
@@ -118,7 +137,7 @@ void check_platform(const std::filesystem::path& root, const toml::table& manife
 
     // --- sources -----------------------------------------------------------
     std::set<std::string> from_cmake;
-    for (const std::string& entry : sources::cmake_list(text, "HUXERUI_PLATFORM_SOURCE_FILES")) {
+    for (const std::string& entry : cmake_list(text, "HUXERUI_PLATFORM_SOURCE_FILES")) {
         static constexpr std::string_view kPrefix = "${HUXERUI_PROJECT_DIR}/";
         from_cmake.insert(entry.starts_with(kPrefix) ? entry.substr(kPrefix.size()) : entry);
     }
@@ -142,7 +161,7 @@ void check_platform(const std::filesystem::path& root, const toml::table& manife
 
     // --- libraries ---------------------------------------------------------
     const std::vector<std::string> cmake_libraries =
-        sources::cmake_list(text, "HUXERUI_PLATFORM_LINK_LIBRARIES");
+        cmake_list(text, "HUXERUI_PLATFORM_LINK_LIBRARIES");
     if (selector == "windows") {
         std::set<std::string> declared;
         if (const toml::table* runtime = (*target)["runtime"].as_table()) {
@@ -200,7 +219,7 @@ void check_platform(const std::filesystem::path& root, const toml::table& manife
 
     // --- defines -----------------------------------------------------------
     std::set<std::string> cmake_defines;
-    for (const std::string& d : sources::cmake_list(text, "HUXERUI_PLATFORM_COMPILE_DEFINITIONS")) {
+    for (const std::string& d : cmake_list(text, "HUXERUI_PLATFORM_COMPILE_DEFINITIONS")) {
         if (!d.starts_with("$")) cmake_defines.insert(d);
     }
     if (!cmake_defines.empty()) {
@@ -358,6 +377,7 @@ int main(int argc, char** argv) {
 
     check_standard(root, manifest);
     check_core_sources(root, manifest);
+    check_testing_sources(root, manifest);
     check_platform(root, manifest, "Linux.cmake", "cfg(all(os = \"linux\", not(env = \"android\")))");
     check_platform(root, manifest, "Windows.cmake", "windows");
     check_platform(root, manifest, "MacOS.cmake", "macos");

@@ -97,6 +97,8 @@ TEST_CASE("HuxerUICliCreatesModulesApplications") {
 
   const std::string manifest = Read(project / "mcpp.toml");
   REQUIRE(manifest.find("name     = \"Sample-App\"") != std::string::npos);
+  REQUIRE(manifest.find("resources = \"resources\"") != std::string::npos);
+  REQUIRE(Read(project / "build.mcpp").find("huxerui::rules::configure()") != std::string::npos);
   REQUIRE(manifest.find("kind = \"app\"") != std::string::npos);
   REQUIRE(manifest.find("main = \"platform/linux/main.cpp\"") != std::string::npos);
   REQUIRE(manifest.find("main = \"platform/windows/main.cpp\"") != std::string::npos);
@@ -192,7 +194,8 @@ TEST_CASE("HuxerUICliCreatesLibrariesForEveryBuildSystemByDefault") {
   const std::string manifest = Read(project / "mcpp.toml");
   // The package is named after the project, whichever build systems the library declares.
   REQUIRE(manifest.find("name     = \"data-grid\"") != std::string::npos);
-  REQUIRE(manifest.find("library   = \"DataGrid::DataGrid\"") != std::string::npos);
+  REQUIRE(manifest.find("library            = \"DataGrid::DataGrid\"") != std::string::npos);
+  REQUIRE(manifest.find("resource_namespace = \"datagrid\"") != std::string::npos);
   REQUIRE(manifest.find("kind = \"lib\"") != std::string::npos);
   REQUIRE(manifest.find("include_dirs = [\"include\"]") != std::string::npos);
   // The headers are also a module named after the package, `data_grid` with the dash a module name cannot hold,
@@ -464,7 +467,7 @@ TEST_CASE("HuxerUICliCreatesSelectedPlatformShells") {
   REQUIRE(std::filesystem::is_regular_file(project / "src/app.cpp"));
   REQUIRE(std::filesystem::is_directory(project / "resources/images"));
   REQUIRE(std::filesystem::is_directory(project / "resources/raw"));
-  REQUIRE(std::filesystem::is_regular_file(project / "resources/strings/default.properties"));
+  REQUIRE(std::filesystem::is_regular_file(project / "resources/strings/common.properties"));
   REQUIRE(std::filesystem::is_regular_file(
       project / ".agents/skills/huxerui-app-development/SKILL.md"
   ));
@@ -722,6 +725,7 @@ TEST_CASE("HuxerUICliAllowsHuxerUILibraryTargetPrefixes") {
     REQUIRE(std::filesystem::is_regular_file(library / "include/huxerui/camera.h"));
     REQUIRE(Read(library / "CMakeLists.txt").find(
                 "add_library(" + std::string(target) + " ALIAS huxerui_camera)") != std::string::npos);
+    REQUIRE(Read(library / "mcpp.toml").find("resource_namespace = \"huxerui_camera\"") != std::string::npos);
     const auto project_template = huxerui::cli::LoadProjectTemplate(huxerui::cli::DiscoverProject(library));
     const auto* identity = std::get_if<huxerui::cli::LibraryTemplateContext>(&project_template);
     REQUIRE(identity != nullptr);
@@ -1133,22 +1137,30 @@ TEST_CASE("HuxerUICliStagesTransitiveHuxerUILibrariesAndBundledBinaries") {
   REQUIRE_THROWS(ParseBuiltLibraryMetadata("schema=1\ntarget=a\nartifact=b\nbundled_target=MODULE\tx\t0\tf\t\tf\n"));
   REQUIRE_THROWS(ParseBuiltLibraryMetadata("schema=1\ntarget=a\nartifact=b\nbundled_target=SHARED\tx\t2\tf\t\tf\n"));
 
-  // Root CMakeLists.txt renders URL+TAG, URL+COMMIT, and pre-declared local target checks after configure_library.
+  // Root CMakeLists.txt renders guarded URL reuse-or-fetch blocks and pre-declared local target checks.
   const std::string root_cmake =
       RenderPrebuiltLibraryRootCMake("media_suite", "Acme::MediaSuite", complex_meta.huxerui_libraries);
   const std::size_t configure_pos = root_cmake.find("huxerui_configure_library(media_suite)");
   const std::size_t open_ui_pos = root_cmake.find(
-      "huxerui_use_library(media_suite PUBLIC\n"
-      "        TARGET OpenUi::OpenUi\n"
-      "        URL \"https://github.com/acme/open-ui.git\"\n"
-      "        TAG \"v1.4.0\"\n"
-      ")");
+      "if (TARGET OpenUi::OpenUi)\n"
+      "    huxerui_use_library(media_suite PUBLIC TARGET OpenUi::OpenUi)\n"
+      "else ()\n"
+      "    huxerui_use_library(media_suite PUBLIC\n"
+      "            TARGET OpenUi::OpenUi\n"
+      "            URL \"https://github.com/acme/open-ui.git\"\n"
+      "            TAG \"v1.4.0\"\n"
+      "    )\n"
+      "endif ()");
   const std::size_t core_math_pos = root_cmake.find(
-      "huxerui_use_library(media_suite\n"
-      "        TARGET CoreMath::CoreMath\n"
-      "        URL \"https://github.com/acme/core-math.git\"\n"
-      "        COMMIT \"0123456789abcdef0123456789abcdef01234567\"\n"
-      ")");
+      "if (TARGET CoreMath::CoreMath)\n"
+      "    huxerui_use_library(media_suite TARGET CoreMath::CoreMath)\n"
+      "else ()\n"
+      "    huxerui_use_library(media_suite\n"
+      "            TARGET CoreMath::CoreMath\n"
+      "            URL \"https://github.com/acme/core-math.git\"\n"
+      "            COMMIT \"0123456789abcdef0123456789abcdef01234567\"\n"
+      "    )\n"
+      "endif ()");
   const std::size_t local_guard_pos = root_cmake.find("if (NOT TARGET LocalBase::LocalBase)");
   const std::size_t local_use_pos =
       root_cmake.find("huxerui_use_library(media_suite\n        TARGET LocalBase::LocalBase\n)");

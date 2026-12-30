@@ -137,7 +137,7 @@ public:
       return;
     }
     const Rect frame = node.Bounds();
-    const Rect pill{
+    Rect pill{
         frame.x + glider_x_.Value(),
         frame.y + glider_y_,
         std::max(0.0F, glider_width_.Value()),
@@ -146,15 +146,16 @@ public:
     if (pill.width <= 0.0F || pill.height <= 0.0F) {
       return;
     }
+    if (style_.selection_animation) {
+      pill = detail::SelectionIndicatorBounds(pill, glider_x_, *style_.selection_animation);
+    }
     const CornerRadii radii = style_.segment_corner_radii.value_or(style_.corner_radii);
     if (style_.selected_shadow.has_value() && style_.selected_shadow->color.alpha > 0.0F) {
       const Shadow& s = *style_.selected_shadow;
       context.DrawShadow(pill, s.color, s.offset, s.blur_radius, s.spread, radii);
     }
     detail::PaintVisualFill(context, pill, style_.selected_background, radii);
-    if (style_.selected_border.width > 0.0F && style_.selected_border.color.alpha > 0.0F) {
-      context.DrawBorder(pill, style_.selected_border.color, StrokeStyle{.width = style_.selected_border.width}, radii);
-    }
+    detail::PaintSurfaceBorder(context, pill, style_.selected_border, radii);
   }
 
   bool OnKey(ViewNode& node, const KeyEvent& event) override {
@@ -373,9 +374,12 @@ private:
       spec->layout_values.insert_or_assign(typeid(SegmentedButtonBorderWidth), detail::MakeErasedLayoutValue(0.0F));
     } else {
       spec->properties.clip_children = true;
+      const float seam_overlap =
+          std::max(0.0F, std::max(std::min(style.border.widths.left, style.border.widths.right),
+                                  std::min(style.selected_border.widths.left, style.selected_border.widths.right)));
       spec->layout_values.insert_or_assign(
           typeid(SegmentedButtonBorderWidth),
-          detail::MakeErasedLayoutValue(std::max(0.0F, std::max(style.border.width, style.selected_border.width)))
+          detail::MakeErasedLayoutValue(seam_overlap)
       );
     }
     spec->modifiers.push_back(detail::MakeModifierSpec(SegmentedButtonBehavior{

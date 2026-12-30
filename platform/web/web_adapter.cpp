@@ -26,6 +26,8 @@
 
 #include <huxerui/web/platform_registry.h>
 
+#include "runtime/gesture_internal.h"
+#include "application/application_internal.h"
 #include "runtime/mounted_node_internal.h"
 #include "internal_access.h"
 #include "application/platform_frame_internal.h"
@@ -157,6 +159,8 @@ EM_JS(emscripten::EM_VAL, CreateWebSurface, (const char* selector, float fallbac
   root.style.contain = "layout paint style";
   root.style.outline = "none";
   root.style.touchAction = "none";
+  // Keep ResizeObserver's inlineSize/blockSize mapped to physical width/height inside vertical writing-mode hosts.
+  root.style.writingMode = "horizontal-tb";
 
   const canvas = document.createElement("canvas");
   canvas.setAttribute("aria-hidden", "true");
@@ -222,6 +226,8 @@ EM_JS(
           suppressedKeyUps : new Set(),
           resizeObserver : null,
           resolutionQuery : null,
+          logicalWidth : 0,
+          logicalHeight : 0,
           frameTimer : 0,
           frameDeadline : Infinity,
           animationFrame : 0,
@@ -272,8 +278,10 @@ EM_JS(
         };
         const position = (event) => {
           const bounds = root.getBoundingClientRect();
-          const scaleX = bounds.width > 0 ? root.clientWidth / bounds.width : 1;
-          const scaleY = bounds.height > 0 ? root.clientHeight / bounds.height : 1;
+          const logicalWidth = session.logicalWidth > 0 ? session.logicalWidth : root.clientWidth;
+          const logicalHeight = session.logicalHeight > 0 ? session.logicalHeight : root.clientHeight;
+          const scaleX = bounds.width > 0 ? (logicalWidth > 0 ? logicalWidth / bounds.width : 1) : 1;
+          const scaleY = bounds.height > 0 ? (logicalHeight > 0 ? logicalHeight / bounds.height : 1) : 1;
           return [ (event.clientX - bounds.left) * scaleX, (event.clientY - bounds.top) * scaleY ];
         };
         const platformToken = (target) => {
@@ -290,7 +298,7 @@ EM_JS(
         const changedButton = (button) => [1, 4, 2, 8, 16][button] || 0;
         const sendPointer = (event, type) => {
           const point = position(event);
-          Module._huxerui_web_pointer(session_id, type, event.pointerId, point[0], point[1],
+          return Module._huxerui_web_pointer(session_id, type, event.pointerId, point[0], point[1],
               pointerKind(event.pointerType), type === 0 || type === 1 ? changedButton(event.button) : 0,
               type === 3 ? 0 : event.buttons & 31, !!event.shiftKey, !!event.ctrlKey, !!event.altKey, !!event.metaKey);
         };
@@ -301,68 +309,87 @@ EM_JS(
               !!event.metaKey);
         };
 
-        let fileDrag = 0;
-        let fileDragSequence = 0;
-        let fileDragDepth = 0;
-        const leaveFiles = () => {
-          if (fileDrag) {
-            const previous = fileDrag;
-            fileDrag = 0;
-            Module._huxerui_web_file_drag(session_id, previous, 2, 0, 0, Emval.toHandle(null));
+        let candidate = null;
+        let dragging = false;
+        const disarm = () => {
+          candidate = null;
+          root.draggable = false;
+        };
+        listen(root, "dragstart", (event) => {
+          if (candidate === null) return;
+          dragging = !!Module._huxerui_web_begin_drag(session_id, candidate, Emval.toHandle(event.dataTransfer));
+          if (!dragging) event.preventDefault();
+          disarm();
+        });
+        listen(root, "dragend", (event) => {
+          if (dragging) {
+            dragging = false;
+            Module._huxerui_web_end_drag(session_id, event.dataTransfer.dropEffect === "copy");
+          }
+          disarm();
+        });
+        let externalDrag = 0;
+        let externalDragSequence = 0;
+        let externalDragDepth = 0;
+        const leaveDrop = () => {
+          if (externalDrag) {
+            const previous = externalDrag;
+            externalDrag = 0;
+            Module._huxerui_web_external_drag(session_id, previous, 2, 0, 0, Emval.toHandle(null));
           }
         };
-        const offerFiles = (event) => {
+        const offerDrop = (event) => {
           const transfer = event.dataTransfer;
           const point = position(event);
           const token = platformToken(event.target);
           const allowed = transfer && (transfer.effectAllowed === "all" || transfer.effectAllowed === "uninitialized" ||
               transfer.effectAllowed.toLowerCase().includes("copy"));
-          if (!allowed || !Array.from(transfer.types || []).includes("Files") ||
+          if (!allowed ||
               (token && platformViewWins(token, point))) {
-            leaveFiles();
+            leaveDrop();
             return false;
           }
-          const phase = fileDrag ? 1 : 0;
-          if (!fileDrag) {
-            fileDrag = ++fileDragSequence;
+          const phase = externalDrag ? 1 : 0;
+          if (!externalDrag) {
+            externalDrag = ++externalDragSequence;
           }
-          return Module._huxerui_web_file_drag(
-              session_id, fileDrag, phase, point[0], point[1], Emval.toHandle(transfer)
+          return Module._huxerui_web_external_drag(
+              session_id, externalDrag, phase, point[0], point[1], Emval.toHandle(transfer)
           );
         };
         listen(root, "dragenter", (event) => {
-          ++fileDragDepth;
-          if (offerFiles(event)) {
+          ++externalDragDepth;
+          if (offerDrop(event)) {
             event.preventDefault();
             event.dataTransfer.dropEffect = "copy";
           }
         });
         listen(root, "dragover", (event) => {
-          if (offerFiles(event)) {
+          if (offerDrop(event)) {
             event.preventDefault();
             event.dataTransfer.dropEffect = "copy";
           }
         });
         listen(root, "dragleave", (event) => {
-          fileDragDepth = Math.max(0, fileDragDepth - 1);
-          if (!fileDragDepth && !(event.relatedTarget instanceof Node && root.contains(event.relatedTarget))) {
-            leaveFiles();
+          externalDragDepth = Math.max(0, externalDragDepth - 1);
+          if (!externalDragDepth && !(event.relatedTarget instanceof Node && root.contains(event.relatedTarget))) {
+            leaveDrop();
           }
         });
         listen(root, "drop", (event) => {
-          if (offerFiles(event)) {
+          if (offerDrop(event)) {
             const point = position(event);
             event.preventDefault();
-            const accepted = Module._huxerui_web_file_drag(
-                session_id, fileDrag, 3, point[0], point[1], Emval.toHandle(event.dataTransfer)
+            const accepted = Module._huxerui_web_external_drag(
+                session_id, externalDrag, 3, point[0], point[1], Emval.toHandle(event.dataTransfer)
             );
             event.dataTransfer.dropEffect = accepted ? "copy" : "none";
           }
-          fileDragDepth = 0;
-          leaveFiles();
+          externalDragDepth = 0;
+          leaveDrop();
         });
-        listen(window, "dragend", () => { fileDragDepth = 0; leaveFiles(); });
-        listen(window, "blur", () => { fileDragDepth = 0; leaveFiles(); });
+        listen(window, "dragend", () => { externalDragDepth = 0; leaveDrop(); });
+        listen(window, "blur", () => { disarm(); externalDragDepth = 0; leaveDrop(); });
 
         listen(
             root,
@@ -386,8 +413,13 @@ EM_JS(
                           root.setPointerCapture(event.pointerId);
                         } catch (_) {
                         }
-                        sendPointer(event, 0);
-                        event.preventDefault();
+                        // Canceling either default prevents WebKit from starting a native drag.
+                        if (sendPointer(event, 0) && event.isPrimary) {
+                          candidate = event.pointerId;
+                          root.draggable = true;
+                        } else {
+                          event.preventDefault();
+                        }
                         event.stopPropagation();
                       },
             true
@@ -407,7 +439,7 @@ EM_JS(
                           return;
                         }
                         sendPointer(event, 2);
-                        event.preventDefault();
+                        if (candidate !== event.pointerId) event.preventDefault();
                         event.stopPropagation();
                       },
             true
@@ -434,6 +466,7 @@ EM_JS(
                         if (owner === false || (owner === undefined && token && platformViewWins(token, position(event)))) {
                           return;
                         }
+                        if (candidate === event.pointerId) disarm();
                         sendPointer(event, 1);
                         event.preventDefault();
                         event.stopPropagation();
@@ -451,6 +484,7 @@ EM_JS(
                         if (owner === false || (owner === undefined && token && platformViewWins(token, position(event)))) {
                           return;
                         }
+                        if (candidate === event.pointerId) disarm();
                         sendPointer(event, 3);
                         event.preventDefault();
                         event.stopPropagation();
@@ -610,6 +644,7 @@ EM_JS(
                         if (token && platformViewWins(token, point)) {
                           return;
                         }
+                        // WheelEvent exposes units but no reliable gesture or inertia boundaries.
                         const unit = event.deltaMode === WheelEvent.DOM_DELTA_LINE
                                                               ? 16
                                                               : event.deltaMode === WheelEvent.DOM_DELTA_PAGE
@@ -823,20 +858,81 @@ EM_JS(
           });
         }, true);
 
+        const readBoxSize = (box) => {
+          const item = Array.isArray(box) ? box[0] : box;
+          if (!item) {
+            return null;
+          }
+          const width = Number(item.inlineSize);
+          const height = Number(item.blockSize);
+          return Number.isFinite(width) && Number.isFinite(height) ? [ Math.max(0, width), Math.max(0, height) ] : null;
+        };
+        let hasObservedSize = false;
+        let observedCssWidth = 0;
+        let observedCssHeight = 0;
+        let observedDeviceWidth = 0;
+        let observedDeviceHeight = 0;
+        let observedBoundsWidth = 0;
+        let observedBoundsHeight = 0;
+        let observedDpr = 0;
         const resize = () => {
           if (!root.isConnected) {
             return;
           }
           const bounds = root.getBoundingClientRect();
-          Module._huxerui_web_resize(
-              session_id,
-              Math.max(0, bounds.width),
-              Math.max(0, bounds.height),
-              Math.max(1, window.devicePixelRatio || 1)
-          );
+          const boundsWidth = Math.max(0, bounds.width);
+          const boundsHeight = Math.max(0, bounds.height);
+          const dpr = Math.max(1, window.devicePixelRatio || 1);
+          // window.resize and resolution media queries can fire before ResizeObserver delivers the updated box entry.
+          const boundsMatches =
+              hasObservedSize && Math.abs(observedBoundsWidth - boundsWidth) <= 0.01 &&
+              Math.abs(observedBoundsHeight - boundsHeight) <= 0.01;
+          const dprMatches = boundsMatches && Math.abs(observedDpr - dpr) <= 0.001;
+          const cssWidth = boundsMatches ? observedCssWidth : boundsWidth;
+          const cssHeight = boundsMatches ? observedCssHeight : boundsHeight;
+          const pixelWidth = dprMatches && cssWidth > 0 && cssHeight > 0 ? observedDeviceWidth : 0;
+          const pixelHeight = dprMatches && cssWidth > 0 && cssHeight > 0 ? observedDeviceHeight : 0;
+          session.logicalWidth = cssWidth;
+          session.logicalHeight = cssHeight;
+          Module._huxerui_web_resize(session_id, cssWidth, cssHeight, dpr, pixelWidth, pixelHeight);
         };
-        session.resizeObserver = new ResizeObserver(resize);
-        session.resizeObserver.observe(root);
+        session.resizeObserver = new ResizeObserver((entries) => {
+          for (const entry of entries) {
+            if (entry.target !== root) {
+              continue;
+            }
+            const bounds = root.getBoundingClientRect();
+            observedBoundsWidth = Math.max(0, bounds.width);
+            observedBoundsHeight = Math.max(0, bounds.height);
+            observedDpr = Math.max(1, window.devicePixelRatio || 1);
+            const contentBox = readBoxSize(entry.contentBoxSize);
+            if (contentBox) {
+              observedCssWidth = contentBox[0];
+              observedCssHeight = contentBox[1];
+            } else if (entry.contentRect) {
+              observedCssWidth = Math.max(0, entry.contentRect.width);
+              observedCssHeight = Math.max(0, entry.contentRect.height);
+            } else {
+              observedCssWidth = observedBoundsWidth;
+              observedCssHeight = observedBoundsHeight;
+            }
+            const deviceBox = readBoxSize(entry.devicePixelContentBoxSize);
+            if (deviceBox && deviceBox[0] > 0 && deviceBox[1] > 0) {
+              observedDeviceWidth = Math.round(deviceBox[0]);
+              observedDeviceHeight = Math.round(deviceBox[1]);
+            } else {
+              observedDeviceWidth = 0;
+              observedDeviceHeight = 0;
+            }
+            hasObservedSize = true;
+          }
+          resize();
+        });
+        try {
+          session.resizeObserver.observe(root, {box : "device-pixel-content-box"});
+        } catch (_) {
+          session.resizeObserver.observe(root);
+        }
         const updateFullscreen = () => {
           Module._huxerui_web_fullscreen_changed(session_id, root.getRootNode().fullscreenElement === root);
           resize();
@@ -1071,9 +1167,9 @@ private:
 
   bool SupportsSynchronousText() const noexcept override { return false; }
 
-  Task<bool> WriteItemAsync(ClipboardItem item) override { return WriteWebClipboardAsync(item); }
+  Task<bool> WriteItemAsync(TransferItem item) override { return WriteWebClipboardAsync(item); }
 
-  Task<IoResult<ClipboardItem>> ReadItemAsync(ClipboardReadOptions options) override {
+  Task<IoResult<TransferItem>> ReadItemAsync(TransferFormats options) override {
     return ReadWebClipboardAsync(options);
   }
 
@@ -1282,25 +1378,35 @@ public:
     return CreateWebFilePickerTransport();
   }
 
-  void Resize(float width, float height, float display_scale) {
-    const Size viewport{std::max(0.0F, width), std::max(0.0F, height)};
-    display_scale = std::max(1.0F, display_scale);
-    if (viewport == viewport_ && display_scale == configuration_.display_scale) {
+  void Resize(float width, float height, float display_scale, std::uint32_t pixel_width = 0,
+              std::uint32_t pixel_height = 0) {
+    const WebViewportMetrics resolved =
+        ResolveWebViewportMetrics({width, height}, display_scale, pixel_width, pixel_height);
+    if (has_viewport_metrics_ && resolved == viewport_metrics_) {
       return;
     }
-    viewport_ = viewport;
+    const bool viewport_changed = !has_viewport_metrics_ || resolved.viewport != viewport_;
+    const bool scale_changed = !has_viewport_metrics_ || resolved.display_scale != configuration_.display_scale;
+    has_viewport_metrics_ = true;
+    viewport_metrics_ = resolved;
+    viewport_ = resolved.viewport;
     capture_ready_ = false;
-    renderer_.SetViewport(viewport_, display_scale);
+    renderer_.SetViewport(resolved.viewport, resolved.display_scale, resolved.pixel_width, resolved.pixel_height);
     if (platform_views_) {
-      platform_views_->SetViewport(viewport_, display_scale);
+      platform_views_->SetViewport(resolved.viewport, resolved.display_scale, resolved.pixel_width,
+                                   resolved.pixel_height);
     }
     ResourceConfiguration configuration = configuration_;
-    configuration.display_scale = display_scale;
+    configuration.display_scale = resolved.display_scale;
     configuration_ = configuration;
     if (IsInitialized()) {
-      UiWindow::SetWindowMetrics({.viewport = viewport_});
-      UiWindow::UpdateResourceConfiguration(configuration);
-      // Resizing clears the canvas even when no component observes the new viewport class.
+      if (viewport_changed) {
+        UiWindow::SetWindowMetrics({.viewport = viewport_});
+      }
+      if (scale_changed) {
+        UiWindow::UpdateResourceConfiguration(configuration);
+      }
+      // Resizing updates the backing store even when no component observes the new viewport class.
       RequestFrameAt(Now());
     }
   }
@@ -1340,25 +1446,65 @@ public:
     return bitmap.HasValue() ? Capture::Success(std::move(bitmap)) : Capture::Failure(SnapshotError::BackendFailure);
   }
 
-  bool HandleFileDrag(std::uint32_t session, int phase, Point position, const val& transfer) {
+  bool BeginContentDrag(std::int32_t pointer, val transfer) {
+    auto drag = WindowDrag::Lift(*this, pointer);
+    if (!drag) return false;
+    if (!drag->Offer() || !drag->Offer()->Content()) {
+      drag->Finish(false);
+      return false;
+    }
+    const auto& item = *drag->Offer()->Content();
+    transfer.set("effectAllowed", std::string("copy"));
+    if (item.html) transfer.call<void>("setData", std::string("text/html"), *item.html);
+    if (item.uri) transfer.call<void>("setData", std::string("text/uri-list"), item.uri->ToString());
+    for (const auto& [mime, bytes] : item.custom_formats) {
+      std::string text;
+      if (!bytes.empty()) text.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+      if (TransferText(text).Succeeded()) transfer.call<void>("setData", mime, text);
+    }
+    if (item.text || item.uri) {
+      transfer.call<void>("setData", std::string("text/plain"), item.text ? *item.text : item.uri->ToString());
+    }
+    outgoing_drag_ = std::move(drag);
+    return true;
+  }
+
+  void EndContentDrag(bool copied) {
+    if (auto drag = std::exchange(outgoing_drag_, {})) {
+      if (copied) drag->FinishCopy();
+      else drag->Finish(false);
+    }
+  }
+
+  bool HandleExternalDrag(std::uint32_t session, int phase, Point position, const val& transfer) {
     if (!IsInitialized()) {
       return false;
     }
+    if (auto drag = outgoing_drag_) {
+      if (phase == 2) {
+        drag->Leave(*this);
+        return false;
+      }
+      return phase == 3 ? drag->Drop(*this, position) : drag->Move(*this, position);
+    }
     if (phase == 2) {
-      UiWindow::HandleFileDragExited(session);
+      UiWindow::HandleExternalDragExited(session);
       return false;
     }
     if (transfer.isNull() || transfer.isUndefined()) {
       return false;
     }
-    auto offer = ReadWebFileDropOffer(transfer);
+    DropFormats formats;
+    auto offer = ReadWebExternalDropOffer(transfer, formats);
     switch (phase) {
     case 0:
-      return UiWindow::HandleFileDragEntered(session, std::move(offer), position);
+      return UiWindow::HandleExternalDragEntered(session, std::move(offer), position, std::move(formats));
     case 1:
-      return UiWindow::HandleFileDragMoved(session, std::move(offer), position);
+      return UiWindow::HandleExternalDragMoved(session, std::move(offer), position, std::move(formats));
     case 3:
-      return UiWindow::HandleFileDrop(session, std::move(offer), position, CaptureWebFileDrop(transfer));
+      return UiWindow::HandleExternalDrop(session, std::move(offer), position,
+          [&](auto done) { return CaptureWebFileDrop(transfer)(std::move(done)); },
+          [&](const auto& requested) { return CaptureWebContent(transfer, requested); }, std::move(formats));
     default:
       return false;
     }
@@ -1440,11 +1586,14 @@ private:
   WebTextInput text_input_;
   val host_;
   val root_;
+  std::shared_ptr<WindowDrag> outgoing_drag_;
   val base_canvas_;
   bool capture_ready_ = false;
   std::unique_ptr<WebPlatformViews> platform_views_;
   FrameCoordinator frame_coordinator_;
+  WebViewportMetrics viewport_metrics_{};
   Size viewport_;
+  bool has_viewport_metrics_ = false;
   bool platform_ready_ = false;
 };
 
@@ -1580,10 +1729,10 @@ EMSCRIPTEN_KEEPALIVE void huxerui_web_frame(std::uintptr_t session_id) {
   huxerui::detail::DispatchWebSession(session_id, "frame", [](auto& platform) { platform.Frame(); });
 }
 
-EMSCRIPTEN_KEEPALIVE void
-huxerui_web_resize(std::uintptr_t session_id, float width, float height, float display_scale) {
+EMSCRIPTEN_KEEPALIVE void huxerui_web_resize(std::uintptr_t session_id, float width, float height, float display_scale,
+                                             std::uint32_t pixel_width, std::uint32_t pixel_height) {
   huxerui::detail::DispatchWebSession(session_id, "resize", [=](auto& platform) {
-    platform.Resize(width, height, display_scale);
+    platform.Resize(width, height, display_scale, pixel_width, pixel_height);
   });
 }
 
@@ -1648,10 +1797,11 @@ EMSCRIPTEN_KEEPALIVE void huxerui_web_fonts_changed() {
   }
 }
 
-EMSCRIPTEN_KEEPALIVE void huxerui_web_pointer(std::uintptr_t session_id, int type, std::int32_t pointer_id, float x,
+EMSCRIPTEN_KEEPALIVE bool huxerui_web_pointer(std::uintptr_t session_id, int type, std::int32_t pointer_id, float x,
     float y, int device_kind, std::uint32_t changed_button, std::uint32_t pressed_buttons, bool shift, bool control,
     bool alt, bool meta) {
-  huxerui::detail::DispatchWebSession(session_id, "pointer input", [=](auto& platform) {
+  bool candidate = false;
+  huxerui::detail::DispatchWebSession(session_id, "pointer input", [&](auto& platform) {
     platform.HandlePointer({
         static_cast<huxerui::PointerEventType>(std::clamp(type, 0, 3)),
         pointer_id,
@@ -1661,7 +1811,31 @@ EMSCRIPTEN_KEEPALIVE void huxerui_web_pointer(std::uintptr_t session_id, int typ
         static_cast<huxerui::PointerButton>(pressed_buttons & 31U),
         {shift, control, alt, meta},
     });
+    if (type == 0) {
+      if (const auto* item = huxerui::detail::WindowDrag::PendingContent(platform, pointer_id)) {
+        candidate = item->text || item->html || item->uri ||
+                    std::ranges::any_of(item->custom_formats, [](const auto& entry) {
+                      const auto& data = entry.second;
+                      return data.empty() || huxerui::detail::TransferText(
+                          std::string(reinterpret_cast<const char*>(data.data()), data.size())).Succeeded();
+                    });
+      }
+    }
   });
+  return candidate;
+}
+
+EMSCRIPTEN_KEEPALIVE bool huxerui_web_begin_drag(std::uintptr_t session_id, int pointer, emscripten::EM_VAL handle) {
+  const auto transfer = emscripten::val::take_ownership(handle);
+  bool accepted = false;
+  huxerui::detail::DispatchWebSession(session_id, "begin drag", [&](auto& platform) {
+    accepted = platform.BeginContentDrag(pointer, transfer);
+  });
+  return accepted;
+}
+
+EMSCRIPTEN_KEEPALIVE void huxerui_web_end_drag(std::uintptr_t session_id, bool copied) {
+  huxerui::detail::DispatchWebSession(session_id, "end drag", [&](auto& platform) { platform.EndContentDrag(copied); });
 }
 
 EMSCRIPTEN_KEEPALIVE bool huxerui_web_wheel(std::uintptr_t session_id, float x, float y, float delta_x, float delta_y,
@@ -1690,12 +1864,12 @@ EMSCRIPTEN_KEEPALIVE bool huxerui_web_transform(std::uintptr_t session_id, int p
   return handled;
 }
 
-EMSCRIPTEN_KEEPALIVE bool huxerui_web_file_drag(std::uintptr_t session_id, std::uint32_t drag, int phase,
+EMSCRIPTEN_KEEPALIVE bool huxerui_web_external_drag(std::uintptr_t session_id, std::uint32_t drag, int phase,
                                               float x, float y, emscripten::EM_VAL transfer_handle) {
   const auto transfer = emscripten::val::take_ownership(transfer_handle);
   bool accepted = false;
-  huxerui::detail::DispatchWebSession(session_id, "file drop", [&](auto& platform) {
-    accepted = platform.HandleFileDrag(drag, phase, {x, y}, transfer);
+  huxerui::detail::DispatchWebSession(session_id, "external drop", [&](auto& platform) {
+    accepted = platform.HandleExternalDrag(drag, phase, {x, y}, transfer);
   });
   return accepted;
 }

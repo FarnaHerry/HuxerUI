@@ -1157,4 +1157,237 @@ TEST_CASE("ShadowModifierRejectsInvalidValues") {
   rejects(Shadow{.color = Color::Black(), .spread = nan});
 }
 
+TEST_CASE("BorderPaintsInForegroundAfterClippedChildrenAndReusesContentOnBorderChange") {
+  static State<Color> border_color;
+  static constexpr Color card_background = Color::Rgb(248, 250, 252);
+  static constexpr Color header_background = Color::Rgb(30, 41, 59);
+  static constexpr Color initial_border = Color::Rgb(148, 163, 184);
+  static constexpr Color updated_border = Color::Rgb(37, 99, 235);
+  static constexpr Color overlay_color = Color::Rgb(16, 185, 129);
+  static constexpr Color focus_color = Color::Rgb(245, 158, 11);
+
+  TestPlatform platform;
+  UiWindow runtime(
+      []() -> View {
+        border_color = UseState(initial_border);
+        ThemeSpec spec = HuxerLightThemeSpec();
+        spec.interactions.focus_ring = FocusRing{focus_color, 2.0F, 3.0F};
+        return Theme {
+          ThemeDefinition{spec},
+          Stack {
+            Column {
+              Spacer().With(Frame{120.0F, 36.0F}, Background{header_background}),
+            }.With(
+                Frame{120.0F, 80.0F},
+                Background{card_background},
+                Border{border_color, 1.0F},
+                CornerRadius{12.0F},
+                ClipChildren{},
+                Focusable{},
+                OverflowPaint{overlay_color}
+            ),
+          },
+        };
+      },
+      platform
+  );
+  runtime.SetWindowMetrics({.viewport = {160.0F, 120.0F}});
+  runtime.BuildFrame();
+  runtime.HandleKeyEvent(KeyEvent{.type = KeyEventType::Down, .key = Key::Tab});
+  const FlattenedScene& focused = runtime.BuildFrame();
+
+  std::optional<std::size_t> card_fill_index;
+  std::optional<std::size_t> push_clip_index;
+  std::optional<std::size_t> header_fill_index;
+  std::optional<std::size_t> pop_clip_index;
+  std::optional<std::size_t> border_index;
+  std::optional<std::size_t> above_content_index;
+  std::optional<std::size_t> focus_ring_index;
+  const auto& commands = focused.Commands();
+  for (std::size_t i = 0; i < commands.size(); ++i) {
+    if (const auto* rect = std::get_if<DrawRectCommand>(&commands[i])) {
+      if (BrushIsColor(rect->brush, card_background)) {
+        card_fill_index = i;
+      } else if (BrushIsColor(rect->brush, header_background)) {
+        header_fill_index = i;
+      } else if (BrushIsColor(rect->brush, overlay_color)) {
+        above_content_index = i;
+      }
+    } else if (const auto* clip = std::get_if<PushClipCommand>(&commands[i]);
+               clip && clip->rect == Rect{0.0F, 0.0F, 120.0F, 80.0F} && clip->corner_radii == CornerRadii{12.0F}) {
+      push_clip_index = i;
+    } else if (std::holds_alternative<PopClipCommand>(commands[i]) && push_clip_index && !pop_clip_index) {
+      pop_clip_index = i;
+    } else if (const auto* border = std::get_if<DrawBorderCommand>(&commands[i])) {
+      if (border->color == initial_border) {
+        border_index = i;
+      } else if (border->color == focus_color) {
+        focus_ring_index = i;
+      }
+    }
+  }
+
+  REQUIRE(card_fill_index.has_value());
+  REQUIRE(push_clip_index.has_value());
+  REQUIRE(header_fill_index.has_value());
+  REQUIRE(pop_clip_index.has_value());
+  REQUIRE(border_index.has_value());
+  REQUIRE(above_content_index.has_value());
+  REQUIRE(focus_ring_index.has_value());
+  CHECK(*card_fill_index < *push_clip_index);
+  CHECK(*push_clip_index < *header_fill_index);
+  CHECK(*header_fill_index < *pop_clip_index);
+  CHECK(*pop_clip_index < *border_index);
+  CHECK(*border_index < *above_content_index);
+  CHECK(*above_content_index < *focus_ring_index);
+
+  const auto* stack_node = runtime.RootNode()->children.front().get();
+  REQUIRE(stack_node != nullptr);
+  REQUIRE_FALSE(stack_node->children.empty());
+  const auto* card_node = stack_node->children.front().get();
+  REQUIRE(card_node != nullptr);
+  const std::uint64_t content_revision = card_node->render_node.content.Revision();
+  const std::uint64_t foreground_revision = card_node->render_node.foreground.Revision();
+  CHECK_FALSE(std::ranges::any_of(card_node->render_node.content.Commands(), [](const PaintCommand& command) {
+    return std::holds_alternative<DrawBorderCommand>(command);
+  }));
+
+  border_color = updated_border;
+  const FlattenedScene& updated = runtime.BuildFrame();
+  CHECK(card_node->render_node.content.Revision() == content_revision);
+  CHECK(card_node->render_node.foreground.Revision() > foreground_revision);
+  CHECK(FindBorderWithColor(updated, updated_border) != nullptr);
+  CHECK(FindBorderWithColor(updated, initial_border) == nullptr);
+}
+
+TEST_CASE("ImageBorderPaintsAboveBitmapContent") {
+  static constexpr Color border_color = Color::Rgb(59, 130, 246);
+  TestPlatform platform;
+  UiWindow runtime(
+      []() -> View {
+        Bitmap bitmap = Bitmap::FromRgba8(2, 2, std::vector<std::byte>(16, std::byte{0xFF}));
+        return Image(std::move(bitmap))
+            .Fit(ImageFit::Cover)
+            .With(Frame{48.0F, 48.0F}, CornerRadius{10.0F}, Border{border_color, 1.0F});
+      },
+      platform
+  );
+  runtime.SetWindowMetrics({.viewport = {80.0F, 80.0F}});
+  const FlattenedScene& scene = runtime.BuildFrame();
+
+  std::optional<std::size_t> image_index;
+  std::optional<std::size_t> border_index;
+  const auto& commands = scene.Commands();
+  for (std::size_t i = 0; i < commands.size(); ++i) {
+    if (std::holds_alternative<DrawImageCommand>(commands[i])) {
+      image_index = i;
+    } else if (const auto* border = std::get_if<DrawBorderCommand>(&commands[i]);
+               border && border->color == border_color) {
+      border_index = i;
+    }
+  }
+  REQUIRE(image_index.has_value());
+  REQUIRE(border_index.has_value());
+  CHECK(*image_index < *border_index);
+}
+
+TEST_CASE("PerEdgeBordersPaintExpectedPrimitivesAndInterpolateInIndication") {
+  static constexpr Color accent = Color::Rgb(59, 130, 246);
+  static constexpr Color bottom_color = Color::Rgb(220, 38, 38);
+
+  CHECK(Border(accent, 2.0F).IsUniform());
+  CHECK_FALSE(Border::Left(accent, 3.0F).IsUniform());
+  CHECK(Border::Horizontal(accent, 2.0F).widths == EdgeInsets{.right = 2.0F, .left = 2.0F});
+  CHECK(Border::Vertical(accent, 2.0F).widths == EdgeInsets{.top = 2.0F, .bottom = 2.0F});
+  CHECK_FALSE(Border(accent, 0.0F).IsVisible());
+  {
+    TestPlatform invalid_platform;
+    REQUIRE_THROWS_AS(
+        (UiWindow{[]() -> View { return Column {}.With(Border::Left(accent, -1.0F)); }, invalid_platform}.BuildFrame()),
+        std::invalid_argument
+    );
+  }
+  {
+    TestPlatform invalid_platform;
+    REQUIRE_THROWS_AS(
+        (UiWindow{
+             []() -> View {
+               return Column {}.With(
+                   Border(accent, EdgeInsets{0.0F, std::numeric_limits<float>::quiet_NaN(), 0.0F, 0.0F})
+               );
+             },
+             invalid_platform}
+             .BuildFrame()),
+        std::invalid_argument
+    );
+  }
+
+  TestPlatform platform;
+  UiWindow runtime(
+      []() -> View {
+        return Stack {
+          Column {
+            // Single straight left edge -> unclipped DrawRectCommand.
+            Column {}.With(Frame{80.0F, 24.0F}, Border::Left(accent, 3.0F)),
+            // Single rounded bottom edge -> PushClipCommand + DrawRectCommand + PopClipCommand.
+            Column {}.With(Frame{80.0F, 24.0F}, CornerRadius{8.0F}, Border::Bottom(bottom_color, 2.0F)),
+            // Multi-edge rounded border -> EvenOdd FillPathCommand.
+            Column {}.With(
+                Frame{80.0F, 24.0F},
+                CornerRadius{8.0F},
+                Border(Color::Rgb(16, 185, 129), EdgeInsets{.top = 1.0F, .left = 4.0F})
+            ),
+            // Interactive View animating from left border to bottom border on press.
+            Column {}
+                .OnClick([] {})
+                .With(
+                    Frame{80.0F, 24.0F},
+                    Border::Left(accent, 4.0F),
+                    Indication{
+                        .press = IndicationLayer{
+                            .border = Border::Bottom(bottom_color, 2.0F),
+                            .enter = TweenSpec{0.2, Easing::Linear},
+                        },
+                    }
+                ),
+          }.With(Spacing(4.0F)),
+        }.With(Align(HorizontalAlignment::Start, VerticalAlignment::Start));
+      },
+      platform
+  );
+  runtime.SetWindowMetrics({.viewport = {160.0F, 160.0F}});
+  const FlattenedScene& scene = runtime.BuildFrame();
+
+  const DrawRectCommand* left_bar = FindRectWithColor(scene, accent);
+  REQUIRE(left_bar != nullptr);
+  CHECK(left_bar->rect == Rect{0.0F, 0.0F, 3.0F, 24.0F});
+
+  const DrawRectCommand* bottom_bar = FindRectWithColor(scene, bottom_color);
+  REQUIRE(bottom_bar != nullptr);
+  CHECK(bottom_bar->rect == Rect{0.0F, 22.0F, 80.0F, 2.0F});
+
+  const bool has_multi_edge_ring = std::ranges::any_of(scene.Commands(), [](const PaintCommand& command) {
+    const auto* fill = std::get_if<FillPathCommand>(&command);
+    return fill != nullptr && fill->fill_rule == PathFillRule::EvenOdd &&
+           BrushIsColor(fill->brush, Color::Rgb(16, 185, 129));
+  });
+  CHECK(has_multi_edge_ring);
+
+  // Press the 4th item (y = 3 * 28 = 84..108) and advance halfway through its 0.2s linear transition.
+  runtime.HandlePointerEvent(PointerEvent{PointerEventType::Down, 1, {20.0F, 96.0F}});
+  runtime.BuildFrame();
+  platform.AdvanceTime(0.1);
+  runtime.BuildFrame();
+
+  REQUIRE_FALSE(runtime.RootNode()->children.empty());
+  const auto* column_node = runtime.RootNode()->children.front().get();
+  REQUIRE(column_node->children.size() == 4);
+  const auto& animated_border = column_node->children[3]->resolved_surface.border;
+  REQUIRE(animated_border.has_value());
+  CHECK(animated_border->widths.left == Catch::Approx(2.0F));
+  CHECK(animated_border->widths.bottom == Catch::Approx(1.0F));
+  CHECK(animated_border->widths.top == Catch::Approx(0.0F));
+  CHECK(animated_border->widths.right == Catch::Approx(0.0F));
+}
+
 } // namespace huxerui::test
