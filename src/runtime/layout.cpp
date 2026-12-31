@@ -501,13 +501,17 @@ Size MeasureWithLayoutDescriptor(MountedNode& node, const Constraints& constrain
 
 void LayoutPlacedChildren(MountedNode& node, Point content_origin) {
   for (const auto& placement : node.layout_placements) {
-    LayoutNode(
-        static_cast<MountedNode&>(*placement.child),
-        {
-            content_origin.x + placement.offset.x,
-            content_origin.y + placement.offset.y,
-        }
-    );
+    auto& child = static_cast<MountedNode&>(*placement.child);
+    if (placement.size) {
+      if (!child.measured_safe_area) {
+        throw std::logic_error("HuxerUI sized placement requires a measured child");
+      }
+      // The requested outer size fixes both limits, even when only the minimum changes.
+      const auto [width, height] = *placement.size;
+      MeasureNode(child, {width, width, height, height}, *node.ui_window, *child.measured_safe_area,
+                  child.measured_title_bar ? &*child.measured_title_bar : nullptr);
+    }
+    LayoutNode(child, {content_origin.x + placement.offset.x, content_origin.y + placement.offset.y});
   }
 }
 
@@ -595,14 +599,10 @@ Size MeasureNode(MountedNode& node, const Constraints& constraints, UiWindow& ui
       content_size = MeasureTextContent(node, ui_window, content_constraints);
     }
     break;
-  case NodeKind::Button:
-    content_size =
-        ui_window.MeasureText(node.text, node.properties.text_style, std::numeric_limits<float>::infinity(),
-                             node.properties.text_layout_options).size;
-    break;
   case NodeKind::IconButton:
     content_size = MeasureLabelContent(node, ui_window, content_constraints);
     break;
+  case NodeKind::Button:
   case NodeKind::Chip:
     if (node.image_properties.HasValue()) {
       content_size = MeasureLabelContent(node, ui_window, content_constraints);

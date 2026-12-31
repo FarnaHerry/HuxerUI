@@ -7,7 +7,7 @@ Its purpose is to stop repeated audits and accidental re-submission of behavior 
 
 - Upstream remote: `upstream` (`https://github.com/HuxerUI/HuxerUI.git`).
 - Fork integration branch: `farna/main`.
-- Last merged upstream commit: `7be80e97` (0.9.7), integrated on 2026-12-30.
+- Last merged upstream commit: `dce45190` (after 0.9.7), integrated on 2026-12-31.
 - Last full audit date: 2026-12-15.
 
 Line numbers and commit SHAs in this document are evidence at the baseline.
